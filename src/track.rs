@@ -2,10 +2,11 @@
 //! arc-length table so position/tangent can be queried by distance `s` (metres).
 
 use bevy::math::Vec3;
+use bevy::prelude::Resource;
 
 const SAMPLES_PER_SEGMENT: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Resource)]
 pub struct Track {
     /// (cumulative arc length, position) pairs; first entry is (0, p0), last is (length, p0).
     table: Vec<(f32, Vec3)>,
@@ -62,6 +63,30 @@ impl Track {
         (b - a).normalize_or_zero()
     }
 
+    /// Horizontal unit vector pointing to the right of the direction of travel.
+    pub fn right(&self, s: f32) -> Vec3 {
+        self.tangent(s).cross(Vec3::Y).normalize_or_zero()
+    }
+
+    /// Test route: a ~1.2 km oval with a gentle bend, minimum radius >= 100 m.
+    pub fn demo_loop() -> Self {
+        // Ellipse (a = 240 m, b = 180 m, end radius ~135 m) with a mild bend on the south side.
+        let pts: Vec<Vec3> = (0..12)
+            .map(|k| {
+                let a = std::f32::consts::TAU * k as f32 / 12.0;
+                let bend = if k == 4 {
+                    3.0
+                } else if k == 5 {
+                    -3.0
+                } else {
+                    0.0
+                };
+                Vec3::new(240.0 * a.cos(), 0.0, 180.0 * a.sin() + bend)
+            })
+            .collect();
+        Self::closed_loop(&pts)
+    }
+
     /// Finds the table segment containing `s`; returns its endpoints and the lerp factor.
     fn segment(&self, s: f32) -> (Vec3, Vec3, f32) {
         let s = self.wrap(s);
@@ -72,7 +97,11 @@ impl Track {
         let (d0, a) = self.table[idx - 1];
         let (d1, b) = self.table[idx];
         let span = d1 - d0;
-        let f = if span > f32::EPSILON { (s - d0) / span } else { 0.0 };
+        let f = if span > f32::EPSILON {
+            (s - d0) / span
+        } else {
+            0.0
+        };
         (a, b, f.clamp(0.0, 1.0))
     }
 }
@@ -145,5 +174,47 @@ mod tests {
         }
         // Continuity across the closing seam.
         assert!(track.tangent(l - 0.01).dot(track.tangent(0.01)) > 0.999);
+    }
+
+    #[test]
+    fn right_is_horizontal_unit_and_perpendicular() {
+        let track = circle(100.0, 8);
+        for i in 0..50 {
+            let s = i as f32 * 10.0;
+            let (t, r) = (track.tangent(s), track.right(s));
+            assert!((r.length() - 1.0).abs() < 1e-4);
+            assert!(r.y.abs() < 1e-5);
+            assert!(t.dot(r).abs() < 1e-4);
+        }
+        // Heading -Z with Y up: right is +X.
+        let straight = Track::closed_loop(&[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -100.0),
+            Vec3::new(100.0, 0.0, -100.0),
+            Vec3::new(100.0, 0.0, 0.0),
+        ]);
+        assert!(straight.right(10.0).dot(Vec3::X) > 0.9);
+    }
+
+    #[test]
+    fn demo_loop_has_gentle_curves() {
+        let track = Track::demo_loop();
+        let l = track.length();
+        assert!(l > 1000.0 && l < 1500.0, "length {l}");
+        let mut min_r = f32::MAX;
+        let mut s = 0.0;
+        while s < l {
+            let (a, b, c) = (
+                track.position(s - 5.0),
+                track.position(s),
+                track.position(s + 5.0),
+            );
+            let area = 0.5 * (b - a).cross(c - a).length();
+            if area > 1e-6 {
+                min_r = min_r.min(a.distance(b) * b.distance(c) * a.distance(c) / (4.0 * area));
+            }
+            s += 1.0;
+        }
+        assert!(min_r >= 100.0, "min radius {min_r}");
     }
 }

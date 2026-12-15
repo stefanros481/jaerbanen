@@ -1,5 +1,6 @@
 #[allow(dead_code)]
 mod track;
+mod track_mesh;
 
 use bevy::prelude::*;
 
@@ -20,17 +21,24 @@ fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
-    // Ground
+    let track = track::Track::demo_loop();
+    track_mesh::spawn_track(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        &track,
+    );
+    let start = track.position(0.0);
+    let forward = track.tangent(0.0);
+
+    // Ground (just below the ballast base to avoid z-fighting)
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(500.0, 500.0))),
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(1500.0, 1500.0))),
         MeshMaterial3d(materials.add(Color::srgb(0.25, 0.4, 0.2))),
-    ));
-    // Placeholder cube until the train exists
-    commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(2.0, 2.0, 8.0))),
-        MeshMaterial3d(materials.add(Color::srgb(0.7, 0.1, 0.1))),
-        Transform::from_xyz(0.0, 1.0, 0.0),
+        Transform::from_xyz(0.0, -0.06, 0.0),
     ));
     // Sun
     commands.spawn((
@@ -43,6 +51,8 @@ fn setup(
     // Camera
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(-15.0, 8.0, 20.0).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
+        Transform::from_translation(start - forward * 20.0 + Vec3::Y * 5.0)
+            .looking_at(start + forward * 40.0, Vec3::Y),
     ));
+    commands.insert_resource(track);
 }
