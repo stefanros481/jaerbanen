@@ -1,0 +1,149 @@
+//! Closed track centreline: a uniform Catmull-Rom spline pre-sampled into an
+//! arc-length table so position/tangent can be queried by distance `s` (metres).
+
+use bevy::math::Vec3;
+
+const SAMPLES_PER_SEGMENT: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct Track {
+    /// (cumulative arc length, position) pairs; first entry is (0, p0), last is (length, p0).
+    table: Vec<(f32, Vec3)>,
+    length: f32,
+}
+
+impl Track {
+    /// Builds a closed loop through `control_points` (at least 4).
+    pub fn closed_loop(control_points: &[Vec3]) -> Self {
+        let n = control_points.len();
+        assert!(n >= 4, "a closed track needs at least 4 control points");
+
+        let mut table = Vec::with_capacity(n * SAMPLES_PER_SEGMENT + 1);
+        let mut s = 0.0;
+        let mut prev = control_points[0];
+        table.push((0.0, prev));
+
+        for i in 0..n {
+            let p0 = control_points[(i + n - 1) % n];
+            let p1 = control_points[i];
+            let p2 = control_points[(i + 1) % n];
+            let p3 = control_points[(i + 2) % n];
+            for k in 1..=SAMPLES_PER_SEGMENT {
+                let t = k as f32 / SAMPLES_PER_SEGMENT as f32;
+                let p = catmull_rom(p0, p1, p2, p3, t);
+                s += p.distance(prev);
+                table.push((s, p));
+                prev = p;
+            }
+        }
+
+        Self { table, length: s }
+    }
+
+    /// Total loop length in metres.
+    pub fn length(&self) -> f32 {
+        self.length
+    }
+
+    /// Wraps any distance (including negative) into `[0, length)`.
+    pub fn wrap(&self, s: f32) -> f32 {
+        s.rem_euclid(self.length)
+    }
+
+    /// Position on the centreline at distance `s` along the loop.
+    pub fn position(&self, s: f32) -> Vec3 {
+        let (a, b, f) = self.segment(s);
+        a.lerp(b, f)
+    }
+
+    /// Unit tangent (direction of increasing `s`) at distance `s`.
+    pub fn tangent(&self, s: f32) -> Vec3 {
+        let (a, b, _) = self.segment(s);
+        (b - a).normalize_or_zero()
+    }
+
+    /// Finds the table segment containing `s`; returns its endpoints and the lerp factor.
+    fn segment(&self, s: f32) -> (Vec3, Vec3, f32) {
+        let s = self.wrap(s);
+        let idx = self
+            .table
+            .partition_point(|&(d, _)| d <= s)
+            .clamp(1, self.table.len() - 1);
+        let (d0, a) = self.table[idx - 1];
+        let (d1, b) = self.table[idx];
+        let span = d1 - d0;
+        let f = if span > f32::EPSILON { (s - d0) / span } else { 0.0 };
+        (a, b, f.clamp(0.0, 1.0))
+    }
+}
+
+fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    fn circle(radius: f32, count: usize) -> Track {
+        let pts: Vec<Vec3> = (0..count)
+            .map(|i| {
+                let a = TAU * i as f32 / count as f32;
+                Vec3::new(radius * a.cos(), 0.0, radius * a.sin())
+            })
+            .collect();
+        Track::closed_loop(&pts)
+    }
+
+    #[test]
+    fn circle_length_matches_circumference() {
+        let track = circle(100.0, 8);
+        let expected = TAU * 100.0;
+        assert!(
+            (track.length() - expected).abs() / expected < 0.01,
+            "length {} vs {}",
+            track.length(),
+            expected
+        );
+    }
+
+    #[test]
+    fn loop_closes_and_wraps() {
+        let track = circle(100.0, 8);
+        let l = track.length();
+        assert!(track.position(0.0).distance(track.position(l)) < 1e-3);
+        assert!(track.position(10.0).distance(track.position(10.0 + l)) < 1e-3);
+        assert!(track.position(-5.0).distance(track.position(l - 5.0)) < 1e-3);
+    }
+
+    #[test]
+    fn distance_along_track_is_arc_length() {
+        let track = circle(100.0, 8);
+        let (a, b) = (track.position(50.0), track.position(51.0));
+        // Chord of a 1 m arc on a ~100 m radius curve is ~1 m.
+        assert!((a.distance(b) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tangent_is_unit_and_continuous() {
+        let track = circle(100.0, 8);
+        let l = track.length();
+        let mut prev = track.tangent(0.0);
+        let mut s = 0.5;
+        while s < l {
+            let t = track.tangent(s);
+            assert!((t.length() - 1.0).abs() < 1e-4, "not unit at s={s}");
+            assert!(prev.dot(t) > 0.999, "kink at s={s}: {}", prev.dot(t));
+            prev = t;
+            s += 0.5;
+        }
+        // Continuity across the closing seam.
+        assert!(track.tangent(l - 0.01).dot(track.tangent(0.01)) > 0.999);
+    }
+}
