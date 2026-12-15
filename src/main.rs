@@ -1,4 +1,7 @@
+mod controls;
+mod hud;
 mod mesh_data;
+mod physics;
 #[allow(dead_code)]
 mod track;
 mod track_mesh;
@@ -15,10 +18,18 @@ fn main() {
             }),
             ..default()
         }))
-        .add_systems(Startup, setup)
+        .init_resource::<controls::Controls>()
+        .add_systems(Startup, (setup, hud::spawn_hud))
         .add_systems(
             Update,
-            (train::advance_train, train::place_vehicles, follow_camera).chain(),
+            (
+                controls::read_keyboard,
+                train::drive_train,
+                train::place_vehicles,
+                follow_camera,
+                hud::update_hud,
+            )
+                .chain(),
         )
         .run();
 }
@@ -39,13 +50,13 @@ fn setup(
     );
     let train = train::Train {
         head_s: 130.0,
-        speed: 8.0, // temporary demo creep until the physics/controls step
+        speed: 0.0,
     };
     train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 
     // Ground (just below the ballast base to avoid z-fighting)
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(1500.0, 1500.0))),
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(3200.0, 3200.0))),
         MeshMaterial3d(materials.add(Color::srgb(0.25, 0.4, 0.2))),
         Transform::from_xyz(0.0, -0.06, 0.0),
     ));

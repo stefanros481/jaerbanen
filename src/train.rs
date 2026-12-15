@@ -6,7 +6,9 @@
 
 use bevy::prelude::*;
 
+use crate::controls::Controls;
 use crate::mesh_data::MeshData;
+use crate::physics::{MAX_DT, step_speed};
 use crate::track::Track;
 use crate::track_mesh::{GAUGE, RAIL_TOP};
 
@@ -231,7 +233,7 @@ pub fn carriage_data() -> VehicleData {
                 Vec3::new(x + 0.01, 3.0, z + 0.9),
             );
         }
-        for z in [-10.6_f32, 10.6] {
+        for z in [-11.0_f32, 11.0] {
             d.dark.push_aabb(
                 Vec3::new(x - 0.015, 1.1, z - 0.6),
                 Vec3::new(x + 0.015, 3.2, z + 0.6),
@@ -266,11 +268,30 @@ pub struct Vehicle {
     pub bogie_half: f32,
 }
 
-/// Distance along the track of the front of the locomotive, and its speed.
+/// Distance along the track of the front of the locomotive, and its signed speed
+/// along +s in m/s (negative when reversing).
 #[derive(Resource, Debug)]
 pub struct Train {
     pub head_s: f32,
     pub speed: f32,
+}
+
+impl Train {
+    /// Track distance of the end of the train that leads in direction `dir` (+1 / -1).
+    pub fn leading_s(&self, dir: f32) -> f32 {
+        if dir >= 0.0 {
+            self.head_s
+        } else {
+            self.head_s - train_length()
+        }
+    }
+}
+
+/// Total length of the consist including coupling gaps (m).
+pub fn train_length() -> f32 {
+    consist_vehicles()
+        .last()
+        .map_or(0.0, |v| v.centre_offset + v.length / 2.0)
 }
 
 /// Vehicle specs in order from the head: (length, bogie half spacing).
@@ -375,9 +396,16 @@ pub fn spawn_train(
     }
 }
 
-/// Temporary demo creep; replaced by the physics/controls step.
-pub fn advance_train(time: Res<Time>, track: Res<Track>, mut train: ResMut<Train>) {
-    train.head_s = track.wrap(train.head_s + train.speed * time.delta_secs());
+/// Steps the dynamics and moves the head of the train along the track.
+pub fn drive_train(
+    time: Res<Time>,
+    track: Res<Track>,
+    controls: Res<Controls>,
+    mut train: ResMut<Train>,
+) {
+    let dt = time.delta_secs().min(MAX_DT);
+    train.speed = step_speed(train.speed, &controls.drive_input(), dt);
+    train.head_s = track.wrap(train.head_s + train.speed * dt);
 }
 
 pub fn place_vehicles(
@@ -463,6 +491,18 @@ mod tests {
                 .count();
             assert!(contacts >= 8, "contacts {contacts}");
         }
+    }
+
+    #[test]
+    fn train_length_includes_all_vehicles_and_gaps() {
+        let expected = LOCO_LENGTH + CARRIAGES as f32 * (CARRIAGE_LENGTH + COUPLING_GAP);
+        assert!((train_length() - expected).abs() < 1e-4);
+        let train = Train {
+            head_s: 500.0,
+            speed: 0.0,
+        };
+        assert_eq!(train.leading_s(1.0), 500.0);
+        assert!((train.leading_s(-1.0) - (500.0 - expected)).abs() < 1e-4);
     }
 
     #[test]

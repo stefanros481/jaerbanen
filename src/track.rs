@@ -68,20 +68,36 @@ impl Track {
         self.tangent(s).cross(Vec3::Y).normalize_or_zero()
     }
 
-    /// Test route: a ~1.2 km oval with a gentle bend, minimum radius >= 100 m.
+    /// Radius of curvature in metres at distance `s` (circumradius of the points at
+    /// `s - 5`, `s`, `s + 5`); `f32::INFINITY` on a straight.
+    pub fn curve_radius(&self, s: f32) -> f32 {
+        let (a, b, c) = (
+            self.position(s - 5.0),
+            self.position(s),
+            self.position(s + 5.0),
+        );
+        let area = 0.5 * (b - a).cross(c - a).length();
+        if area < 1e-6 {
+            f32::INFINITY
+        } else {
+            a.distance(b) * b.distance(c) * a.distance(c) / (4.0 * area)
+        }
+    }
+
+    /// Test route: a ~3.6 km oval with a gentle bend, minimum radius >= 300 m.
     pub fn demo_loop() -> Self {
-        // Ellipse (a = 240 m, b = 180 m, end radius ~135 m) with a mild bend on the south side.
+        // Ellipse (a = 720 m, b = 540 m, end radius ~405 m) with a mild bend on the south side.
         let pts: Vec<Vec3> = (0..12)
             .map(|k| {
                 let a = std::f32::consts::TAU * k as f32 / 12.0;
                 let bend = if k == 4 {
-                    3.0
+                    9.0
                 } else if k == 5 {
-                    -3.0
+                    -9.0
                 } else {
                     0.0
                 };
-                Vec3::new(240.0 * a.cos(), 0.0, 180.0 * a.sin() + bend)
+                Vec3::new(720.0 * a.cos(), 0.0, 540.0 * a.sin() + bend)
             })
             .collect();
         Self::closed_loop(&pts)
@@ -200,21 +216,33 @@ mod tests {
     fn demo_loop_has_gentle_curves() {
         let track = Track::demo_loop();
         let l = track.length();
-        assert!(l > 1000.0 && l < 1500.0, "length {l}");
-        let mut min_r = f32::MAX;
-        let mut s = 0.0;
-        while s < l {
-            let (a, b, c) = (
-                track.position(s - 5.0),
-                track.position(s),
-                track.position(s + 5.0),
-            );
-            let area = 0.5 * (b - a).cross(c - a).length();
-            if area > 1e-6 {
-                min_r = min_r.min(a.distance(b) * b.distance(c) * a.distance(c) / (4.0 * area));
-            }
-            s += 1.0;
+        assert!(l > 3000.0 && l < 4500.0, "length {l}");
+        let min_r = (0..l as usize)
+            .map(|i| track.curve_radius(i as f32))
+            .fold(f32::MAX, f32::min);
+        assert!(min_r >= 300.0, "min radius {min_r}");
+    }
+
+    #[test]
+    fn curve_radius_matches_circle() {
+        // Many points so the spline is very close to a true circle.
+        let track = circle(100.0, 32);
+        for i in 0..20 {
+            let r = track.curve_radius(i as f32 * 30.0);
+            assert!((r - 100.0).abs() < 2.0, "radius {r}");
         }
-        assert!(min_r >= 100.0, "min radius {min_r}");
+    }
+
+    #[test]
+    fn curve_radius_is_large_on_long_sides() {
+        let track = Track::closed_loop(&[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -1000.0),
+            Vec3::new(1000.0, 0.0, -1000.0),
+            Vec3::new(1000.0, 0.0, 0.0),
+        ]);
+        // A 4-point Catmull-Rom is never perfectly straight; the radius must
+        // at least be large mid-side.
+        assert!(track.curve_radius(500.0) > 500.0);
     }
 }
