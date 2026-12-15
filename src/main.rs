@@ -1,6 +1,8 @@
+mod mesh_data;
 #[allow(dead_code)]
 mod track;
 mod track_mesh;
+mod train;
 
 use bevy::prelude::*;
 
@@ -14,6 +16,10 @@ fn main() {
             ..default()
         }))
         .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (train::advance_train, train::place_vehicles, follow_camera).chain(),
+        )
         .run();
 }
 
@@ -31,8 +37,11 @@ fn setup(
         &mut images,
         &track,
     );
-    let start = track.position(0.0);
-    let forward = track.tangent(0.0);
+    let train = train::Train {
+        head_s: 130.0,
+        speed: 8.0, // temporary demo creep until the physics/controls step
+    };
+    train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 
     // Ground (just below the ballast base to avoid z-fighting)
     commands.spawn((
@@ -48,11 +57,25 @@ fn setup(
         },
         Transform::from_xyz(30.0, 50.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    // Camera
-    commands.spawn((
-        Camera3d::default(),
-        Transform::from_translation(start - forward * 20.0 + Vec3::Y * 5.0)
-            .looking_at(start + forward * 40.0, Vec3::Y),
-    ));
+    // Camera (positioned every frame by `follow_camera`)
+    commands.spawn(Camera3d::default());
     commands.insert_resource(track);
+    commands.insert_resource(train);
+}
+
+/// Temporary demo camera: rides alongside the locomotive so the train stays in view.
+/// Replaced by the chase camera in a later step.
+fn follow_camera(
+    train: Res<train::Train>,
+    track: Res<track::Track>,
+    mut camera: Single<&mut Transform, With<Camera3d>>,
+) {
+    let (pos, rot) = train::vehicle_pose(
+        &track,
+        train.head_s - train::LOCO_LENGTH / 2.0,
+        train::LOCO_BOGIE_HALF,
+    );
+    let eye = pos + rot * Vec3::new(14.0, 5.0, 8.0);
+    let target = pos + rot * Vec3::new(0.0, 2.0, 22.0);
+    **camera = Transform::from_translation(eye).looking_at(target, Vec3::Y);
 }

@@ -1,0 +1,552 @@
+//! Procedural train: a modern electric locomotive and carriages, placed on the track
+//! by their bogie positions so the vehicles follow curves.
+//!
+//! Vehicle-local axes: +X right, +Y up, front = -Z. The origin is on the rail head,
+//! centred between the two bogies, so `y = 0` is the top of the rails.
+
+use bevy::prelude::*;
+
+use crate::mesh_data::MeshData;
+use crate::track::Track;
+use crate::track_mesh::{GAUGE, RAIL_TOP};
+
+const WHEEL_RADIUS: f32 = 0.46;
+const WHEEL_WIDTH: f32 = 0.13;
+const FLANGE_RADIUS: f32 = 0.50;
+const FLANGE_WIDTH: f32 = 0.03;
+const WHEELBASE: f32 = 2.6;
+const BODY_FLOOR: f32 = 1.0;
+const COUPLING_GAP: f32 = 1.0;
+const CARRIAGES: usize = 4;
+
+pub const LOCO_LENGTH: f32 = 20.0;
+pub const LOCO_BOGIE_HALF: f32 = 6.0;
+pub const CARRIAGE_LENGTH: f32 = 24.0;
+pub const CARRIAGE_BOGIE_HALF: f32 = 8.5;
+
+/// One mesh per material so each vehicle needs only four draw calls.
+#[derive(Default, Debug)]
+pub struct VehicleData {
+    pub paint: MeshData,
+    pub accent: MeshData,
+    pub dark: MeshData,
+    pub steel: MeshData,
+}
+
+impl VehicleData {
+    #[cfg(test)]
+    pub fn all(&self) -> [&MeshData; 4] {
+        [&self.paint, &self.accent, &self.dark, &self.steel]
+    }
+
+    #[cfg(test)]
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        self.all()
+            .iter()
+            .filter(|m| !m.positions.is_empty())
+            .map(|m| m.bounds())
+            .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |a, b| {
+                (a.0.min(b.0), a.1.max(b.1))
+            })
+    }
+}
+
+/// Wheelsets, axles and the frame for one bogie centred at `z` (steel + dark meshes).
+fn push_bogie(data: &mut VehicleData, z: f32) {
+    let wheel_x = GAUGE / 2.0;
+    let flange_off = WHEEL_WIDTH / 2.0 + FLANGE_WIDTH / 2.0;
+    for axle in [-WHEELBASE / 2.0, WHEELBASE / 2.0] {
+        let zc = z + axle;
+        data.steel
+            .push_cylinder(Vec3::new(0.0, WHEEL_RADIUS, zc), Vec3::X, 0.08, GAUGE, 12);
+        for side in [-1.0_f32, 1.0] {
+            data.steel.push_cylinder(
+                Vec3::new(side * wheel_x, WHEEL_RADIUS, zc),
+                Vec3::X,
+                WHEEL_RADIUS,
+                WHEEL_WIDTH,
+                24,
+            );
+            // Flange sits on the inner (gauge) side of the tread.
+            data.steel.push_cylinder(
+                Vec3::new(side * (wheel_x - flange_off), WHEEL_RADIUS, zc),
+                Vec3::X,
+                FLANGE_RADIUS,
+                FLANGE_WIDTH,
+                24,
+            );
+        }
+    }
+    // Bogie frame between the wheels.
+    data.dark.push_aabb(
+        Vec3::new(-0.55, 0.55, z - WHEELBASE / 2.0 - 0.4),
+        Vec3::new(0.55, 0.85, z + WHEELBASE / 2.0 + 0.4),
+    );
+}
+
+/// Buffers and a central coupler at one end (`dir` = -1 front, +1 rear).
+fn push_end_gear(data: &mut VehicleData, half_length: f32, dir: f32) {
+    let z0 = dir * half_length;
+    for side in [-0.9_f32, 0.9] {
+        let (a, b) = (z0, z0 + dir * 0.4);
+        data.steel.push_aabb(
+            Vec3::new(side - 0.12, BODY_FLOOR + 0.05, a.min(b)),
+            Vec3::new(side + 0.12, BODY_FLOOR + 0.29, a.max(b)),
+        );
+    }
+    let (a, b) = (z0, z0 + dir * 0.5);
+    data.dark.push_aabb(
+        Vec3::new(-0.12, BODY_FLOOR - 0.15, a.min(b)),
+        Vec3::new(0.12, BODY_FLOOR + 0.05, a.max(b)),
+    );
+}
+
+/// Modern electric locomotive, 20 m, 3.0 m wide, 4.2 m above the rail head.
+pub fn locomotive_data() -> VehicleData {
+    let mut d = VehicleData::default();
+    let (half_l, half_w) = (LOCO_LENGTH / 2.0, 1.5);
+    let roof = 3.7;
+
+    // Body: side profile in (z, y), extruded across x. Raked nose at both ends.
+    let nose_base = 2.0;
+    let nose_top_z = half_l - 1.8;
+    let profile = [
+        Vec2::new(-half_l, BODY_FLOOR),
+        Vec2::new(half_l, BODY_FLOOR),
+        Vec2::new(half_l, nose_base),
+        Vec2::new(nose_top_z, roof),
+        Vec2::new(-nose_top_z, roof),
+        Vec2::new(-half_l, nose_base),
+    ];
+    d.paint
+        .push_prism(&profile, Vec3::Z, Vec3::Y, Vec3::X, -half_w, half_w);
+
+    // Windscreens on both sloped noses.
+    for end in [-1.0_f32, 1.0] {
+        let lo = Vec2::new(end * half_l, nose_base);
+        let hi = Vec2::new(end * nose_top_z, roof);
+        let along = (hi - lo).normalize();
+        let mut out = Vec2::new(-along.y, along.x);
+        if out.y < 0.0 {
+            out = -out;
+        }
+        let mid = (lo + hi) * 0.5 + out * 0.03;
+        let slope_len = (hi - lo).length();
+        let to3 = |p: Vec2| Vec3::new(0.0, p.y, p.x);
+        let y_axis = to3(along).normalize();
+        let z_axis = to3(out).normalize();
+        d.dark.push_oriented_box(
+            Vec3::new(0.0, mid.y, mid.x),
+            [Vec3::X, y_axis, z_axis],
+            Vec3::new(1.15, slope_len * 0.35, 0.03),
+        );
+    }
+
+    // Cab side windows, ventilation grilles and a livery stripe on both sides.
+    for side in [-1.0_f32, 1.0] {
+        let x = side * (half_w + 0.01);
+        for z in [-7.4_f32, 7.4] {
+            d.dark.push_aabb(
+                Vec3::new(x - 0.01, 2.5, z - 0.6),
+                Vec3::new(x + 0.01, 3.3, z + 0.6),
+            );
+        }
+        for i in 0..5 {
+            let z = -4.8 + 2.4 * i as f32;
+            d.dark.push_aabb(
+                Vec3::new(x - 0.01, 1.7, z - 0.7),
+                Vec3::new(x + 0.01, 3.1, z + 0.7),
+            );
+        }
+        d.accent.push_aabb(
+            Vec3::new(x - 0.015, 1.25, -half_l + 0.1),
+            Vec3::new(x + 0.015, 1.5, half_l - 0.1),
+        );
+    }
+
+    // Roof: vents and a folded pantograph.
+    for z in [-5.0_f32, -2.5, 0.0, 4.5] {
+        d.dark.push_aabb(
+            Vec3::new(-0.7, roof, z - 0.5),
+            Vec3::new(0.7, roof + 0.25, z + 0.5),
+        );
+    }
+    d.steel
+        .push_aabb(Vec3::new(-0.5, roof, 1.6), Vec3::new(0.5, roof + 0.1, 3.4));
+    for side in [-0.35_f32, 0.35] {
+        d.steel.push_beam(
+            Vec3::new(side, roof + 0.1, 1.9),
+            Vec3::new(side, roof + 0.45, 3.1),
+            0.08,
+            0.06,
+        );
+    }
+    d.steel.push_aabb(
+        Vec3::new(-0.9, roof + 0.45, 2.75),
+        Vec3::new(0.9, 4.2, 3.05),
+    );
+
+    // Underfloor equipment, headlights, end gear and bogies.
+    d.dark
+        .push_aabb(Vec3::new(-1.1, 0.65, -3.5), Vec3::new(1.1, BODY_FLOOR, 3.5));
+    for end in [-1.0_f32, 1.0] {
+        for side in [-0.8_f32, 0.8] {
+            d.accent.push_aabb(
+                Vec3::new(side - 0.15, 1.35, end * (half_l + 0.02) - 0.02),
+                Vec3::new(side + 0.15, 1.6, end * (half_l + 0.02) + 0.02),
+            );
+        }
+        push_end_gear(&mut d, half_l, end);
+    }
+    for z in [-LOCO_BOGIE_HALF, LOCO_BOGIE_HALF] {
+        push_bogie(&mut d, z);
+    }
+    d
+}
+
+/// Passenger carriage, 24 m, 2.9 m wide, 3.8 m above the rail head.
+pub fn carriage_data() -> VehicleData {
+    let mut d = VehicleData::default();
+    let (half_l, half_w) = (CARRIAGE_LENGTH / 2.0, 1.45);
+    let roof = 3.8;
+
+    // Cross-section in (x, y) with chamfered roof, extruded along z.
+    let profile = [
+        Vec2::new(-half_w, BODY_FLOOR),
+        Vec2::new(half_w, BODY_FLOOR),
+        Vec2::new(half_w, 3.1),
+        Vec2::new(1.0, roof),
+        Vec2::new(-1.0, roof),
+        Vec2::new(-half_w, 3.1),
+    ];
+    d.paint
+        .push_prism(&profile, Vec3::X, Vec3::Y, Vec3::Z, -half_l, half_l);
+
+    for side in [-1.0_f32, 1.0] {
+        let x = side * (half_w + 0.01);
+        for i in 0..8 {
+            let z = -9.1 + 2.6 * i as f32;
+            d.dark.push_aabb(
+                Vec3::new(x - 0.01, 2.0, z - 0.9),
+                Vec3::new(x + 0.01, 3.0, z + 0.9),
+            );
+        }
+        for z in [-10.6_f32, 10.6] {
+            d.dark.push_aabb(
+                Vec3::new(x - 0.015, 1.1, z - 0.6),
+                Vec3::new(x + 0.015, 3.2, z + 0.6),
+            );
+        }
+        d.accent.push_aabb(
+            Vec3::new(x - 0.015, 1.25, -half_l + 0.1),
+            Vec3::new(x + 0.015, 1.55, half_l - 0.1),
+        );
+    }
+
+    // Roof air-conditioning strip, underfloor equipment, end gear and bogies.
+    d.dark
+        .push_aabb(Vec3::new(-0.6, roof, -8.0), Vec3::new(0.6, roof + 0.2, 8.0));
+    d.dark
+        .push_aabb(Vec3::new(-1.1, 0.65, -4.5), Vec3::new(1.1, BODY_FLOOR, 4.5));
+    for end in [-1.0_f32, 1.0] {
+        push_end_gear(&mut d, half_l, end);
+    }
+    for z in [-CARRIAGE_BOGIE_HALF, CARRIAGE_BOGIE_HALF] {
+        push_bogie(&mut d, z);
+    }
+    d
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct Vehicle {
+    /// Distance from the head of the train back to this vehicle's centre.
+    pub centre_offset: f32,
+    #[allow(dead_code)] // read by tests; needed for coupler placement later
+    pub length: f32,
+    pub bogie_half: f32,
+}
+
+/// Distance along the track of the front of the locomotive, and its speed.
+#[derive(Resource, Debug)]
+pub struct Train {
+    pub head_s: f32,
+    pub speed: f32,
+}
+
+/// Vehicle specs in order from the head: (length, bogie half spacing).
+fn consist() -> Vec<(f32, f32)> {
+    let mut v = vec![(LOCO_LENGTH, LOCO_BOGIE_HALF)];
+    v.extend(std::iter::repeat_n(
+        (CARRIAGE_LENGTH, CARRIAGE_BOGIE_HALF),
+        CARRIAGES,
+    ));
+    v
+}
+
+/// Builds the consist with each vehicle's centre offset behind the head.
+pub fn consist_vehicles() -> Vec<Vehicle> {
+    let mut offset = 0.0;
+    consist()
+        .into_iter()
+        .map(|(length, bogie_half)| {
+            let v = Vehicle {
+                centre_offset: offset + length / 2.0,
+                length,
+                bogie_half,
+            };
+            offset += length + COUPLING_GAP;
+            v
+        })
+        .collect()
+}
+
+/// World pose of a vehicle whose centre is at distance `s_centre` along the track.
+/// The body sits midway between its two bogies and points along the line joining them.
+pub fn vehicle_pose(track: &Track, s_centre: f32, bogie_half: f32) -> (Vec3, Quat) {
+    let lift = Vec3::Y * RAIL_TOP;
+    let front = track.position(s_centre + bogie_half) + lift;
+    let rear = track.position(s_centre - bogie_half) + lift;
+    let forward = (front - rear).normalize_or_zero();
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    let rotation = Quat::from_mat3(&Mat3::from_cols(right, Vec3::Y, -forward));
+    ((front + rear) * 0.5, rotation)
+}
+
+pub fn spawn_train(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &Track,
+    train: &Train,
+) {
+    let mut paint = |c: Color, metallic: f32, rough: f32| {
+        materials.add(StandardMaterial {
+            base_color: c,
+            metallic,
+            perceptual_roughness: rough,
+            ..default()
+        })
+    };
+    let loco_paint = paint(Color::srgb(0.08, 0.18, 0.45), 0.3, 0.45);
+    let loco_accent = paint(Color::srgb(0.95, 0.75, 0.10), 0.1, 0.5);
+    let car_paint = paint(Color::srgb(0.78, 0.80, 0.83), 0.3, 0.45);
+    let car_accent = paint(Color::srgb(0.08, 0.18, 0.45), 0.1, 0.5);
+    let dark = paint(Color::srgb(0.04, 0.05, 0.07), 0.2, 0.2);
+    let steel = paint(Color::srgb(0.40, 0.41, 0.43), 0.9, 0.4);
+
+    let mut add = |d: MeshData| meshes.add(d.into_mesh());
+    let loco = locomotive_data();
+    let loco_handles = [
+        add(loco.paint),
+        add(loco.accent),
+        add(loco.dark),
+        add(loco.steel),
+    ];
+    let car = carriage_data();
+    let car_handles = [
+        add(car.paint),
+        add(car.accent),
+        add(car.dark),
+        add(car.steel),
+    ];
+
+    for (i, vehicle) in consist_vehicles().into_iter().enumerate() {
+        let (handles, mats) = if i == 0 {
+            (&loco_handles, [&loco_paint, &loco_accent, &dark, &steel])
+        } else {
+            (&car_handles, [&car_paint, &car_accent, &dark, &steel])
+        };
+        let (pos, rot) = vehicle_pose(
+            track,
+            train.head_s - vehicle.centre_offset,
+            vehicle.bogie_half,
+        );
+        commands
+            .spawn((
+                vehicle,
+                Transform::from_translation(pos).with_rotation(rot),
+                Visibility::default(),
+            ))
+            .with_children(|parent| {
+                for (h, m) in handles.iter().zip(mats) {
+                    parent.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.clone())));
+                }
+            });
+    }
+}
+
+/// Temporary demo creep; replaced by the physics/controls step.
+pub fn advance_train(time: Res<Time>, track: Res<Track>, mut train: ResMut<Train>) {
+    train.head_s = track.wrap(train.head_s + train.speed * time.delta_secs());
+}
+
+pub fn place_vehicles(
+    train: Res<Train>,
+    track: Res<Track>,
+    mut vehicles: Query<(&Vehicle, &mut Transform)>,
+) {
+    for (vehicle, mut transform) in &mut vehicles {
+        let (pos, rot) = vehicle_pose(
+            &track,
+            train.head_s - vehicle.centre_offset,
+            vehicle.bogie_half,
+        );
+        transform.translation = pos;
+        transform.rotation = rot;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh_data::test_util::assert_valid;
+
+    #[test]
+    fn vehicle_meshes_are_valid() {
+        for (name, d) in [("loco", locomotive_data()), ("carriage", carriage_data())] {
+            for (k, m) in d.all().iter().enumerate() {
+                assert_valid(m, &format!("{name} mesh {k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn loco_dimensions() {
+        let (lo, hi) = locomotive_data().bounds();
+        assert!(
+            ((hi.z - lo.z) - (LOCO_LENGTH + 0.8)).abs() < 0.3,
+            "length incl. buffers"
+        );
+        assert!(hi.x - lo.x <= 3.05, "width {}", hi.x - lo.x);
+        assert!((hi.y - 4.2).abs() < 0.05, "height {}", hi.y);
+        assert!(lo.y > -0.05 && lo.y < 0.0 + 1e-3, "lowest point {}", lo.y);
+    }
+
+    #[test]
+    fn carriage_dimensions() {
+        let (lo, hi) = carriage_data().bounds();
+        assert!(((hi.z - lo.z) - (CARRIAGE_LENGTH + 0.8)).abs() < 0.3);
+        assert!(hi.x - lo.x <= 3.0, "width {}", hi.x - lo.x);
+        assert!((hi.y - 4.0).abs() < 0.05, "height {}", hi.y);
+    }
+
+    #[test]
+    fn wheel_treads_touch_rail_head_and_sit_on_gauge() {
+        for d in [locomotive_data(), carriage_data()] {
+            let (lo, _) = d.steel.bounds();
+            // Flange dips slightly below the rail head; the tread bottom is at y = 0.
+            assert!(
+                (lo.y + (FLANGE_RADIUS - WHEEL_RADIUS)).abs() < 1e-3,
+                "lowest steel {}",
+                lo.y
+            );
+            // Tread vertices at the rail-head height (y ~ 0) must lie on the gauge lines.
+            let tread_x: Vec<f32> = d
+                .steel
+                .positions
+                .iter()
+                .filter(|p| p[1].abs() < 1e-3 && (p[0].abs() - GAUGE / 2.0).abs() < WHEEL_WIDTH)
+                .map(|p| p[0].abs())
+                .collect();
+            assert!(!tread_x.is_empty());
+            assert!(
+                tread_x
+                    .iter()
+                    .all(|x| (x - GAUGE / 2.0).abs() <= WHEEL_WIDTH / 2.0 + 1e-3)
+            );
+            // Eight wheels worth of tread contact: 2 bogies x 2 axles x 2 sides.
+            let contacts = d
+                .steel
+                .positions
+                .iter()
+                .filter(|p| p[1].abs() < 1e-3 && p[0].abs() > 0.6)
+                .count();
+            assert!(contacts >= 8, "contacts {contacts}");
+        }
+    }
+
+    #[test]
+    fn consist_layout() {
+        let v = consist_vehicles();
+        assert_eq!(v.len(), 1 + CARRIAGES);
+        assert!((v[0].centre_offset - LOCO_LENGTH / 2.0).abs() < 1e-5);
+        let gap =
+            (v[1].centre_offset - v[1].length / 2.0) - (v[0].centre_offset + v[0].length / 2.0);
+        assert!((gap - COUPLING_GAP).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pose_on_a_straight_follows_the_tangent() {
+        // Long thin rectangle: the middle of each long side is nearly straight.
+        let track = Track::closed_loop(&[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -400.0),
+            Vec3::new(100.0, 0.0, -400.0),
+            Vec3::new(100.0, 0.0, 0.0),
+        ]);
+        let s = 100.0;
+        let (pos, rot) = vehicle_pose(&track, s, 8.5);
+        let forward = rot * -Vec3::Z;
+        let chord = (track.position(s + 8.5) - track.position(s - 8.5)).normalize();
+        assert!(forward.dot(chord) > 0.9999);
+        assert!(forward.dot(track.tangent(s)) > 0.99);
+        assert!((pos.y - RAIL_TOP).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pose_rotation_is_orthonormal_with_up_equal_y() {
+        let track = Track::demo_loop();
+        let mut s = 0.0;
+        while s < track.length() {
+            let (_, rot) = vehicle_pose(&track, s, CARRIAGE_BOGIE_HALF);
+            assert!((rot.length() - 1.0).abs() < 1e-4);
+            assert!((rot * Vec3::Y).dot(Vec3::Y) > 0.9999);
+            let (x, y, z) = (rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z);
+            assert!(x.cross(y).dot(z) > 0.9999, "left-handed at s={s}");
+            s += 7.0;
+        }
+    }
+
+    #[test]
+    fn bogies_stay_close_to_the_track() {
+        // Body centre sits on the chord between bogies; its distance from the true
+        // centreline is the mid-ordinate b^2/(2R) <= 0.4 m at R >= 100 m.
+        let track = Track::demo_loop();
+        let mut s = 0.0;
+        while s < track.length() {
+            let (pos, _) = vehicle_pose(&track, s, CARRIAGE_BOGIE_HALF);
+            let on_track = track.position(s) + Vec3::Y * RAIL_TOP;
+            assert!(
+                pos.distance(on_track) < 0.45,
+                "off track by {} at s={s}",
+                pos.distance(on_track)
+            );
+            s += 5.0;
+        }
+    }
+
+    #[test]
+    fn coupling_gaps_stay_near_one_metre_on_the_whole_loop() {
+        let track = Track::demo_loop();
+        let vehicles = consist_vehicles();
+        let mut head = 0.0;
+        while head < track.length() {
+            let anchors: Vec<(Vec3, Vec3)> = vehicles
+                .iter()
+                .map(|v| {
+                    let (pos, rot) = vehicle_pose(&track, head - v.centre_offset, v.bogie_half);
+                    let half = v.length / 2.0;
+                    (
+                        pos + rot * Vec3::new(0.0, 0.0, -half),
+                        pos + rot * Vec3::new(0.0, 0.0, half),
+                    )
+                })
+                .collect();
+            for pair in anchors.windows(2) {
+                let gap = pair[0].1.distance(pair[1].0);
+                assert!((0.8..=1.25).contains(&gap), "gap {gap} at head_s={head}");
+            }
+            head += 9.0;
+        }
+    }
+}

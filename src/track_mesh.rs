@@ -3,80 +3,23 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
-use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
+use crate::mesh_data::MeshData;
 use crate::track::Track;
 
 pub const GAUGE: f32 = 1.435;
 const BALLAST_TOP: f32 = 0.30;
 const BALLAST_BASE: f32 = -0.05;
 const SLEEPER_HEIGHT: f32 = 0.20;
+/// Height of the top of the rail head above the ground origin.
+pub const RAIL_TOP: f32 = BALLAST_TOP + SLEEPER_HEIGHT + 0.17;
 const SLEEPER_WIDTH: f32 = 2.6;
 const SLEEPER_LENGTH: f32 = 0.25;
 const SLEEPER_SPACING: f32 = 0.6;
 const RING_STEP: f32 = 0.5;
 const TEXTURE_TILE: f32 = 2.0;
-
-/// CPU-side mesh data, kept separate from `Mesh` so it can be unit tested.
-#[derive(Default, Debug)]
-pub struct MeshData {
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-    pub uvs: Vec<[f32; 2]>,
-    pub indices: Vec<u32>,
-}
-
-impl MeshData {
-    fn push_vertex(&mut self, p: Vec3, n: Vec3, uv: Vec2) -> u32 {
-        self.positions.push(p.to_array());
-        self.normals.push(n.to_array());
-        self.uvs.push(uv.to_array());
-        (self.positions.len() - 1) as u32
-    }
-
-    /// Adds a quad given corners in any winding; winding is fixed to face `normal`.
-    fn push_quad(&mut self, c: [Vec3; 4], normal: Vec3) {
-        let geometric = (c[1] - c[0]).cross(c[2] - c[0]);
-        let c = if geometric.dot(normal) >= 0.0 {
-            c
-        } else {
-            [c[0], c[3], c[2], c[1]]
-        };
-        let uvs = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
-        let i: Vec<u32> = (0..4)
-            .map(|k| self.push_vertex(c[k], normal, uvs[k]))
-            .collect();
-        self.indices
-            .extend_from_slice(&[i[0], i[1], i[2], i[0], i[2], i[3]]);
-    }
-
-    fn append(&mut self, other: MeshData) {
-        let base = self.positions.len() as u32;
-        self.positions.extend(other.positions);
-        self.normals.extend(other.normals);
-        self.uvs.extend(other.uvs);
-        self.indices
-            .extend(other.indices.into_iter().map(|i| i + base));
-    }
-
-    #[cfg(test)]
-    pub fn triangle_count(&self) -> usize {
-        self.indices.len() / 3
-    }
-
-    pub fn into_mesh(self) -> Mesh {
-        Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
-        .with_inserted_indices(Indices::U32(self.indices))
-    }
-}
 
 /// Number of extrusion rings (excluding the duplicated closing ring) and their spacing.
 fn ring_layout(track: &Track, step: f32) -> (usize, f32) {
@@ -166,7 +109,7 @@ pub fn sleepers_data(track: &Track) -> (MeshData, usize) {
     let count = (track.length() / SLEEPER_SPACING).round().max(1.0) as usize;
     let spacing = track.length() / count as f32;
     let mut mesh = MeshData::default();
-    let (hw, hh, hl) = (
+    let half = Vec3::new(
         SLEEPER_WIDTH / 2.0,
         SLEEPER_HEIGHT / 2.0,
         SLEEPER_LENGTH / 2.0,
@@ -176,69 +119,8 @@ pub fn sleepers_data(track: &Track) -> (MeshData, usize) {
         let s = i as f32 * spacing;
         let t = track.tangent(s);
         let r = track.right(s);
-        let centre = track.position(s) + Vec3::Y * (BALLAST_TOP + hh);
-        let corner = |sx: f32, sy: f32, sz: f32| {
-            centre + r * (sx * hw) + Vec3::Y * (sy * hh) + t * (sz * hl)
-        };
-        let faces: [([Vec3; 4], Vec3); 6] = [
-            (
-                [
-                    corner(-1., 1., -1.),
-                    corner(1., 1., -1.),
-                    corner(1., 1., 1.),
-                    corner(-1., 1., 1.),
-                ],
-                Vec3::Y,
-            ),
-            (
-                [
-                    corner(-1., -1., -1.),
-                    corner(1., -1., -1.),
-                    corner(1., -1., 1.),
-                    corner(-1., -1., 1.),
-                ],
-                -Vec3::Y,
-            ),
-            (
-                [
-                    corner(1., -1., -1.),
-                    corner(1., 1., -1.),
-                    corner(1., 1., 1.),
-                    corner(1., -1., 1.),
-                ],
-                r,
-            ),
-            (
-                [
-                    corner(-1., -1., -1.),
-                    corner(-1., 1., -1.),
-                    corner(-1., 1., 1.),
-                    corner(-1., -1., 1.),
-                ],
-                -r,
-            ),
-            (
-                [
-                    corner(-1., -1., 1.),
-                    corner(1., -1., 1.),
-                    corner(1., 1., 1.),
-                    corner(-1., 1., 1.),
-                ],
-                t,
-            ),
-            (
-                [
-                    corner(-1., -1., -1.),
-                    corner(1., -1., -1.),
-                    corner(1., 1., -1.),
-                    corner(-1., 1., -1.),
-                ],
-                -t,
-            ),
-        ];
-        for (corners, normal) in faces {
-            mesh.push_quad(corners, normal);
-        }
+        let centre = track.position(s) + Vec3::Y * (BALLAST_TOP + half.y);
+        mesh.push_oriented_box(centre, [r, Vec3::Y, t], half);
     }
     (mesh, count)
 }
