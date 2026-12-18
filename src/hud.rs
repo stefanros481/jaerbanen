@@ -3,6 +3,7 @@
 
 use bevy::prelude::*;
 
+use crate::camera::{CameraRig, CameraView};
 use crate::controls::Controls;
 use crate::physics::{
     CurveWarning, Reverser, curve_speed_limit, curve_warning, upcoming_min_radius,
@@ -19,7 +20,24 @@ pub struct StatusText;
 #[derive(Component)]
 pub struct WarningText;
 
+const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   Esc quit";
+
 pub fn spawn_hud(mut commands: Commands) {
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(16.0),
+            bottom: Val::Px(16.0),
+            padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
+        children![(
+            Text::new(KEY_HINT),
+            TextFont::from_font_size(15.0),
+            TextColor(Color::srgb(0.85, 0.85, 0.85)),
+        )],
+    ));
     commands
         .spawn((
             Node {
@@ -63,7 +81,7 @@ pub fn reverser_label(r: Reverser) -> &'static str {
     }
 }
 
-pub fn status_text(speed: f32, controls: &Controls) -> String {
+pub fn status_text(speed: f32, controls: &Controls, view: CameraView) -> String {
     let brake = if controls.emergency {
         "EMERGENCY".to_string()
     } else {
@@ -74,12 +92,13 @@ pub fn status_text(speed: f32, controls: &Controls) -> String {
         )
     };
     format!(
-        "{:>4.0} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}",
+        "{:>4.0} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}\nCamera   {}",
         speed.abs() * 3.6,
         bar(controls.throttle, 10),
         controls.throttle * 100.0,
         brake,
         reverser_label(controls.reverser()),
+        view.label(),
     )
 }
 
@@ -97,10 +116,11 @@ pub fn update_hud(
     train: Res<Train>,
     track: Res<Track>,
     controls: Res<Controls>,
+    rig: Res<CameraRig>,
     mut status: Single<&mut Text, (With<StatusText>, Without<WarningText>)>,
     mut warning: Single<(&mut Text, &mut TextColor), With<WarningText>>,
 ) {
-    status.0 = status_text(train.speed, &controls);
+    status.0 = status_text(train.speed, &controls, rig.view);
 
     let dir = if train.speed.abs() > 0.5 {
         train.speed.signum()
@@ -138,12 +158,13 @@ mod tests {
             throttle: 0.6,
             ..default()
         };
-        let text = status_text(25.0, &controls);
+        let text = status_text(25.0, &controls, CameraView::Chase);
         assert!(text.contains(" 90 km/h"), "{text}");
         assert!(text.contains("[######----]  60%"), "{text}");
         assert!(text.contains("FWD"), "{text}");
+        assert!(text.contains("Camera   CHASE"), "{text}");
         // Reverse speed is shown as a positive number.
-        assert!(status_text(-10.0, &controls).contains(" 36 km/h"));
+        assert!(status_text(-10.0, &controls, CameraView::Chase).contains(" 36 km/h"));
     }
 
     #[test]
@@ -152,13 +173,33 @@ mod tests {
             emergency: true,
             ..default()
         };
-        assert!(status_text(10.0, &controls).contains("EMERGENCY"));
+        assert!(status_text(10.0, &controls, CameraView::Chase).contains("EMERGENCY"));
+    }
+
+    #[test]
+    fn status_text_names_every_camera_view() {
+        let controls = Controls::default();
+        for view in [
+            CameraView::Chase,
+            CameraView::Cab,
+            CameraView::Trackside,
+            CameraView::Orbit,
+        ] {
+            let text = status_text(0.0, &controls, view);
+            assert!(text.contains(view.label()), "{text}");
+        }
+    }
+
+    #[test]
+    fn key_hint_is_ascii_and_mentions_the_camera_key() {
+        assert!(KEY_HINT.is_ascii());
+        assert!(KEY_HINT.contains("C camera"));
     }
 
     #[test]
     fn hud_text_is_ascii_only() {
         let controls = Controls::default();
-        assert!(status_text(12.0, &controls).is_ascii());
+        assert!(status_text(12.0, &controls, CameraView::Chase).is_ascii());
         for w in [
             CurveWarning::Ok,
             CurveWarning::Caution,

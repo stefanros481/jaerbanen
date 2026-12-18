@@ -1,0 +1,772 @@
+//! Camera system: chase, cab, trackside fly-by and free orbit views (C cycles them).
+//! Pose maths is pure and unit tested; the Bevy systems only read input and apply it.
+
+use std::f32::consts::{FRAC_PI_2, PI};
+
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::prelude::*;
+
+use crate::controls::Controls;
+use crate::physics::{Reverser, V_MAX};
+use crate::track::Track;
+use crate::track_mesh::RAIL_TOP;
+use crate::train::{Train, consist_vehicles, vehicle_pose};
+
+// Chase view (anchor-local: +X right, +Y up, forward = -Z).
+const CHASE_HEIGHT: f32 = 9.0;
+const CHASE_BACK: f32 = 30.0;
+const CHASE_HEIGHT_PER_MS: f32 = 0.12;
+const CHASE_BACK_PER_MS: f32 = 0.15;
+const CHASE_TARGET: Vec3 = Vec3::new(0.0, 2.5, -30.0);
+const CHASE_ZOOM_RANGE: (f32, f32) = (0.5, 2.5);
+const CHASE_PITCH_RANGE: (f32, f32) = (-5.0 * PI / 180.0, 70.0 * PI / 180.0);
+// Cab view.
+const CAB_EYE_HEIGHT: f32 = 3.0;
+/// The eye sits just ahead of the leading end so no body geometry (e.g. the windscreen
+/// boxes, whose inner faces would be visible from inside) is between it and the track.
+const CAB_EYE_AHEAD: f32 = 0.3;
+const CAB_DOWN_TILT: f32 = 2.0 * PI / 180.0;
+const CAB_YAW_LIMIT: f32 = FRAC_PI_2;
+const CAB_PITCH_LIMIT: f32 = 35.0 * PI / 180.0;
+const CAB_FOV: f32 = 70.0 * PI / 180.0;
+// Trackside view.
+const TRACKSIDE_OFFSET: f32 = 10.0;
+const TRACKSIDE_HEIGHT: f32 = 2.5;
+const TRACKSIDE_AHEAD: f32 = 60.0;
+const TRACKSIDE_PASSED: f32 = 100.0;
+const TRACKSIDE_RELOCATE_AHEAD: f32 = 100.0;
+const TRACKSIDE_FOV_DEFAULT: f32 = 45.0 * PI / 180.0;
+const TRACKSIDE_FOV_RANGE: (f32, f32) = (20.0 * PI / 180.0, 60.0 * PI / 180.0);
+// Orbit view.
+const ORBIT_FOCUS: Vec3 = Vec3::new(0.0, 2.5, 0.0);
+const ORBIT_RADIUS_RANGE: (f32, f32) = (8.0, 80.0);
+const ORBIT_PITCH_RANGE: (f32, f32) = (-10.0 * PI / 180.0, 85.0 * PI / 180.0);
+// Field of view and smoothing.
+const FOV_REST: f32 = 60.0 * PI / 180.0;
+const FOV_FAST: f32 = 75.0 * PI / 180.0;
+const FOV_RATE: f32 = 4.0;
+const CHASE_EYE_RATE: f32 = 5.0;
+const CHASE_TARGET_RATE: f32 = 8.0;
+const ORBIT_RATE: f32 = 10.0;
+const CAB_RATE: f32 = 25.0;
+const TRACKSIDE_TARGET_RATE: f32 = 6.0;
+const LOOK_RETURN_RATE: f32 = 3.0;
+// Mouse.
+const MOUSE_SENSITIVITY: f32 = 0.005;
+const SCROLL_ZOOM_PER_LINE: f32 = 0.1;
+const SCROLL_PIXELS_PER_LINE: f32 = 40.0;
+const SCROLL_FOV_PER_LINE: f32 = 2.0 * PI / 180.0;
+/// Speed above which the travel direction follows the actual motion (m/s).
+const DIRECTION_SPEED: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraView {
+    Chase,
+    Cab,
+    Trackside,
+    Orbit,
+}
+
+impl CameraView {
+    pub fn next(self) -> Self {
+        match self {
+            CameraView::Chase => CameraView::Cab,
+            CameraView::Cab => CameraView::Trackside,
+            CameraView::Trackside => CameraView::Orbit,
+            CameraView::Orbit => CameraView::Chase,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CameraView::Chase => "CHASE",
+            CameraView::Cab => "CAB",
+            CameraView::Trackside => "TRACKSIDE",
+            CameraView::Orbit => "ORBIT",
+        }
+    }
+}
+
+#[derive(Resource, Debug)]
+pub struct CameraRig {
+    pub view: CameraView,
+    /// Latched travel direction: +1 forward along the track, -1 reversing.
+    dir: f32,
+    eye: Vec3,
+    target: Vec3,
+    fov: f32,
+    /// Transient mouse look (chase, cab); springs back when the mouse is released.
+    look_yaw: f32,
+    look_pitch: f32,
+    chase_zoom: f32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_radius: f32,
+    trackside_s: Option<f32>,
+    trackside_fov: f32,
+    /// Jump straight to the desired pose on the next update (after a view change).
+    snap: bool,
+}
+
+impl Default for CameraRig {
+    fn default() -> Self {
+        Self {
+            view: CameraView::Chase,
+            dir: 1.0,
+            eye: Vec3::ZERO,
+            target: Vec3::ZERO,
+            fov: FOV_REST,
+            look_yaw: 0.0,
+            look_pitch: 0.0,
+            chase_zoom: 1.0,
+            orbit_yaw: 135.0 * PI / 180.0,
+            orbit_pitch: 20.0 * PI / 180.0,
+            orbit_radius: 25.0,
+            trackside_s: None,
+            trackside_fov: TRACKSIDE_FOV_DEFAULT,
+            snap: true,
+        }
+    }
+}
+
+impl CameraRig {
+    pub fn cycle_view(&mut self) {
+        self.view = self.view.next();
+        self.look_yaw = 0.0;
+        self.look_pitch = 0.0;
+        self.trackside_s = None;
+        self.snap = true;
+    }
+
+    /// Applies mouse motion `delta` (pixels). Without a drag, chase and cab look springs back.
+    pub fn apply_look(&mut self, delta: Vec2, dragging: bool, dt: f32) {
+        let d = if dragging { delta } else { Vec2::ZERO };
+        match self.view {
+            CameraView::Chase => {
+                self.look_yaw -= d.x * MOUSE_SENSITIVITY;
+                self.look_pitch += d.y * MOUSE_SENSITIVITY;
+                self.look_pitch = self
+                    .look_pitch
+                    .clamp(CHASE_PITCH_RANGE.0, CHASE_PITCH_RANGE.1);
+                self.spring_back(dragging, dt);
+            }
+            CameraView::Cab => {
+                self.look_yaw += d.x * MOUSE_SENSITIVITY;
+                self.look_pitch -= d.y * MOUSE_SENSITIVITY;
+                self.look_yaw = self.look_yaw.clamp(-CAB_YAW_LIMIT, CAB_YAW_LIMIT);
+                self.look_pitch = self.look_pitch.clamp(-CAB_PITCH_LIMIT, CAB_PITCH_LIMIT);
+                self.spring_back(dragging, dt);
+            }
+            CameraView::Orbit => {
+                self.orbit_yaw = wrap_pi(self.orbit_yaw - d.x * MOUSE_SENSITIVITY);
+                self.orbit_pitch = (self.orbit_pitch + d.y * MOUSE_SENSITIVITY)
+                    .clamp(ORBIT_PITCH_RANGE.0, ORBIT_PITCH_RANGE.1);
+            }
+            CameraView::Trackside => {}
+        }
+    }
+
+    fn spring_back(&mut self, dragging: bool, dt: f32) {
+        if !dragging {
+            let keep = (-LOOK_RETURN_RATE * dt).exp();
+            self.look_yaw = wrap_pi(self.look_yaw) * keep;
+            self.look_pitch *= keep;
+        }
+    }
+
+    /// Applies scroll `lines` (positive = scroll up = zoom in).
+    pub fn apply_scroll(&mut self, lines: f32) {
+        let scale = (-lines * SCROLL_ZOOM_PER_LINE).exp();
+        match self.view {
+            CameraView::Chase => {
+                self.chase_zoom =
+                    (self.chase_zoom * scale).clamp(CHASE_ZOOM_RANGE.0, CHASE_ZOOM_RANGE.1);
+            }
+            CameraView::Orbit => {
+                self.orbit_radius =
+                    (self.orbit_radius * scale).clamp(ORBIT_RADIUS_RANGE.0, ORBIT_RADIUS_RANGE.1);
+            }
+            CameraView::Trackside => {
+                self.trackside_fov = (self.trackside_fov - lines * SCROLL_FOV_PER_LINE)
+                    .clamp(TRACKSIDE_FOV_RANGE.0, TRACKSIDE_FOV_RANGE.1);
+            }
+            CameraView::Cab => {}
+        }
+    }
+}
+
+/// Wraps an angle into `(-PI, PI]`.
+pub fn wrap_pi(a: f32) -> f32 {
+    let w = (a + PI).rem_euclid(2.0 * PI) - PI;
+    if w <= -PI { w + 2.0 * PI } else { w }
+}
+
+/// Fraction of the remaining distance covered in `dt` at the given `rate` (1/s);
+/// frame-rate independent.
+pub fn damp_factor(rate: f32, dt: f32) -> f32 {
+    1.0 - (-rate * dt).exp()
+}
+
+/// Latches the travel direction: follows the motion when moving, the reverser when
+/// stopped in gear, and keeps its previous value in neutral.
+pub fn next_direction(prev: f32, speed: f32, reverser: Reverser) -> f32 {
+    if speed.abs() > DIRECTION_SPEED {
+        speed.signum()
+    } else {
+        match reverser {
+            Reverser::Forward => 1.0,
+            Reverser::Reverse => -1.0,
+            Reverser::Neutral => prev,
+        }
+    }
+}
+
+/// Field of view widening with speed: 60 degrees at rest to 75 at top speed.
+pub fn speed_fov(speed: f32) -> f32 {
+    FOV_REST + (FOV_FAST - FOV_REST) * (speed.abs() / V_MAX).clamp(0.0, 1.0)
+}
+
+/// Frame of the vehicle leading in the direction of travel; its local forward (-Z)
+/// always points the way the train is going.
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub half_length: f32,
+}
+
+impl Anchor {
+    fn to_world(self, local: Vec3) -> Vec3 {
+        self.pos + self.rot * local
+    }
+}
+
+pub fn anchor(track: &Track, train: &Train, dir: f32) -> Anchor {
+    let vehicles = consist_vehicles();
+    let (v, flip) = if dir >= 0.0 {
+        (vehicles[0], Quat::IDENTITY)
+    } else {
+        (vehicles[vehicles.len() - 1], Quat::from_rotation_y(PI))
+    };
+    let (pos, rot) = vehicle_pose(track, train.head_s - v.centre_offset, v.bogie_half);
+    Anchor {
+        pos,
+        rot: rot * flip,
+        half_length: v.length / 2.0,
+    }
+}
+
+/// Chase eye and target in anchor-local space (before mouse look).
+fn chase_local(speed: f32, zoom: f32) -> (Vec3, Vec3) {
+    let v = speed.abs();
+    let eye = Vec3::new(
+        0.0,
+        CHASE_HEIGHT * zoom.max(1.0) + CHASE_HEIGHT_PER_MS * v,
+        CHASE_BACK * zoom + CHASE_BACK_PER_MS * v,
+    );
+    (eye, CHASE_TARGET)
+}
+
+/// Chase view: behind and above the leading vehicle; mouse look orbits the eye around the target.
+pub fn chase_pose(a: &Anchor, speed: f32, zoom: f32, yaw: f32, pitch: f32) -> (Vec3, Vec3) {
+    let (eye, target) = chase_local(speed, zoom);
+    let pitch = pitch.clamp(CHASE_PITCH_RANGE.0, CHASE_PITCH_RANGE.1);
+    let offset = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-pitch) * (eye - target);
+    (a.to_world(target + offset), a.to_world(target))
+}
+
+/// Cab view: driver's eye at the leading end, looking along the track.
+/// `yaw` positive looks right, `pitch` positive looks up.
+pub fn cab_pose(a: &Anchor, yaw: f32, pitch: f32) -> (Vec3, Vec3) {
+    let yaw = yaw.clamp(-CAB_YAW_LIMIT, CAB_YAW_LIMIT);
+    let pitch = pitch.clamp(-CAB_PITCH_LIMIT, CAB_PITCH_LIMIT);
+    let eye = Vec3::new(0.0, CAB_EYE_HEIGHT, -(a.half_length + CAB_EYE_AHEAD));
+    let look =
+        Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(pitch - CAB_DOWN_TILT) * Vec3::NEG_Z;
+    (a.to_world(eye), a.to_world(eye + look * 50.0))
+}
+
+/// Orbit view around the leading vehicle; the angles are relative to its heading.
+pub fn orbit_pose(a: &Anchor, yaw: f32, pitch: f32, radius: f32) -> (Vec3, Vec3) {
+    let pitch = pitch.clamp(ORBIT_PITCH_RANGE.0, ORBIT_PITCH_RANGE.1);
+    let radius = radius.clamp(ORBIT_RADIUS_RANGE.0, ORBIT_RADIUS_RANGE.1);
+    let offset =
+        Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-pitch) * Vec3::new(0.0, 0.0, radius);
+    (a.to_world(ORBIT_FOCUS + offset), a.to_world(ORBIT_FOCUS))
+}
+
+/// Chooses the trackside station (distance along the track). Starts ahead of the train and
+/// relocates ahead again once the leading end has passed it by more than 100 m.
+pub fn trackside_station(track: &Track, current: Option<f32>, lead_s: f32, dir: f32) -> f32 {
+    match current {
+        Some(s) if track.signed_distance(s, lead_s) * dir <= TRACKSIDE_PASSED => s,
+        Some(_) => track.wrap(lead_s + dir * TRACKSIDE_RELOCATE_AHEAD),
+        None => track.wrap(lead_s + dir * TRACKSIDE_AHEAD),
+    }
+}
+
+pub fn trackside_eye(track: &Track, station: f32) -> Vec3 {
+    track.position(station)
+        + track.right(station) * TRACKSIDE_OFFSET
+        + Vec3::Y * (RAIL_TOP + TRACKSIDE_HEIGHT)
+}
+
+/// Where the camera wants to be this frame, and how quickly it follows.
+struct Desired {
+    eye: Vec3,
+    target: Vec3,
+    fov: f32,
+    eye_rate: f32,
+    target_rate: f32,
+}
+
+fn desired(rig: &CameraRig, a: &Anchor, track: &Track, speed: f32) -> Desired {
+    match rig.view {
+        CameraView::Chase => {
+            let (eye, target) = chase_pose(a, speed, rig.chase_zoom, rig.look_yaw, rig.look_pitch);
+            Desired {
+                eye,
+                target,
+                fov: speed_fov(speed),
+                eye_rate: CHASE_EYE_RATE,
+                target_rate: CHASE_TARGET_RATE,
+            }
+        }
+        CameraView::Cab => {
+            let (eye, target) = cab_pose(a, rig.look_yaw, rig.look_pitch);
+            Desired {
+                eye,
+                target,
+                fov: CAB_FOV,
+                eye_rate: CAB_RATE,
+                target_rate: CAB_RATE,
+            }
+        }
+        CameraView::Orbit => {
+            let (eye, target) = orbit_pose(a, rig.orbit_yaw, rig.orbit_pitch, rig.orbit_radius);
+            Desired {
+                eye,
+                target,
+                fov: speed_fov(speed),
+                eye_rate: ORBIT_RATE,
+                target_rate: ORBIT_RATE,
+            }
+        }
+        CameraView::Trackside => Desired {
+            eye: trackside_eye(track, rig.trackside_s.unwrap_or(0.0)),
+            target: a.pos + Vec3::Y * 2.0,
+            fov: rig.trackside_fov,
+            eye_rate: 1000.0,
+            target_rate: TRACKSIDE_TARGET_RATE,
+        },
+    }
+}
+
+/// C cycles views; left or right mouse drag looks/orbits; scroll zooms.
+pub fn read_camera_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    scroll: Res<AccumulatedMouseScroll>,
+    time: Res<Time>,
+    mut rig: ResMut<CameraRig>,
+) {
+    if keys.just_pressed(KeyCode::KeyC) {
+        rig.cycle_view();
+    }
+    let dragging = mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right);
+    rig.apply_look(motion.delta, dragging, time.delta_secs());
+    let lines = match scroll.unit {
+        MouseScrollUnit::Line => scroll.delta.y,
+        MouseScrollUnit::Pixel => scroll.delta.y / SCROLL_PIXELS_PER_LINE,
+    };
+    if lines != 0.0 {
+        rig.apply_scroll(lines);
+    }
+}
+
+pub fn update_camera(
+    time: Res<Time>,
+    track: Res<Track>,
+    train: Res<Train>,
+    controls: Res<Controls>,
+    mut rig: ResMut<CameraRig>,
+    mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
+) {
+    let dt = time.delta_secs();
+    rig.dir = next_direction(rig.dir, train.speed, controls.reverser());
+    let a = anchor(&track, &train, rig.dir);
+
+    if rig.view == CameraView::Trackside {
+        let station = trackside_station(&track, rig.trackside_s, train.leading_s(rig.dir), rig.dir);
+        if rig.trackside_s != Some(station) {
+            rig.trackside_s = Some(station);
+            rig.snap = true; // moving the station is a cut, not a glide
+        }
+    }
+
+    let want = desired(&rig, &a, &track, train.speed);
+    if rig.snap {
+        rig.eye = want.eye;
+        rig.target = want.target;
+        rig.fov = want.fov;
+        rig.snap = false;
+    } else {
+        let (eye, target, fov) = (rig.eye, rig.target, rig.fov);
+        rig.eye = eye.lerp(want.eye, damp_factor(want.eye_rate, dt));
+        rig.target = target.lerp(want.target, damp_factor(want.target_rate, dt));
+        rig.fov = fov + (want.fov - fov) * damp_factor(FOV_RATE, dt);
+    }
+
+    let (transform, projection) = &mut *camera;
+    **transform = Transform::from_translation(rig.eye).looking_at(rig.target, Vec3::Y);
+    if let Projection::Perspective(p) = &mut **projection {
+        p.fov = rig.fov;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_anchor() -> Anchor {
+        Anchor {
+            pos: Vec3::new(0.0, RAIL_TOP, 0.0),
+            rot: Quat::IDENTITY,
+            half_length: 10.0,
+        }
+    }
+
+    fn at_rest(view: CameraView) -> CameraRig {
+        CameraRig { view, ..default() }
+    }
+
+    #[test]
+    fn views_cycle_in_order_with_ascii_labels() {
+        let mut v = CameraView::Chase;
+        let order = [
+            CameraView::Cab,
+            CameraView::Trackside,
+            CameraView::Orbit,
+            CameraView::Chase,
+        ];
+        for expected in order {
+            v = v.next();
+            assert_eq!(v, expected);
+            assert!(!v.label().is_empty() && v.label().is_ascii());
+        }
+    }
+
+    #[test]
+    fn cycling_resets_look_and_snaps() {
+        let mut rig = CameraRig {
+            look_yaw: 1.0,
+            snap: false,
+            trackside_s: Some(5.0),
+            ..default()
+        };
+        rig.cycle_view();
+        assert_eq!(rig.view, CameraView::Cab);
+        assert_eq!((rig.look_yaw, rig.look_pitch), (0.0, 0.0));
+        assert!(rig.snap && rig.trackside_s.is_none());
+    }
+
+    #[test]
+    fn damping_is_bounded_frame_rate_independent_and_converges() {
+        for rate in [1.0, 5.0, 25.0] {
+            let f = damp_factor(rate, 1.0 / 60.0);
+            assert!((0.0..=1.0).contains(&f));
+        }
+        // Two half steps equal one full step.
+        let (rate, dt) = (5.0, 0.04);
+        let half = damp_factor(rate, dt / 2.0);
+        let two_steps = 1.0 - (1.0 - half) * (1.0 - half);
+        assert!((two_steps - damp_factor(rate, dt)).abs() < 1e-6);
+        // Converges.
+        let mut x = 0.0;
+        for _ in 0..600 {
+            x += (1.0 - x) * damp_factor(5.0, 1.0 / 60.0);
+        }
+        assert!((x - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wrap_pi_stays_in_range() {
+        for i in -40..40 {
+            let w = wrap_pi(i as f32 * 0.9);
+            assert!(w > -PI - 1e-4 && w <= PI + 1e-4, "{w}");
+        }
+        assert!((wrap_pi(2.0 * PI + 0.5) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn direction_latch() {
+        assert_eq!(next_direction(1.0, -5.0, Reverser::Forward), -1.0);
+        assert_eq!(next_direction(-1.0, 5.0, Reverser::Reverse), 1.0);
+        assert_eq!(next_direction(1.0, 0.0, Reverser::Reverse), -1.0);
+        assert_eq!(next_direction(-1.0, 0.0, Reverser::Forward), 1.0);
+        assert_eq!(next_direction(-1.0, 0.0, Reverser::Neutral), -1.0);
+        assert_eq!(next_direction(1.0, 0.1, Reverser::Neutral), 1.0);
+    }
+
+    #[test]
+    fn fov_widens_with_speed() {
+        assert!((speed_fov(0.0) - 60.0_f32.to_radians()).abs() < 1e-5);
+        assert!((speed_fov(V_MAX) - 75.0_f32.to_radians()).abs() < 1e-5);
+        assert!((speed_fov(-V_MAX) - speed_fov(V_MAX)).abs() < 1e-6);
+        let mut prev = speed_fov(0.0);
+        for i in 1..=10 {
+            let f = speed_fov(V_MAX * i as f32 / 10.0);
+            assert!(f >= prev);
+            prev = f;
+        }
+    }
+
+    #[test]
+    fn anchor_forward_and_reverse() {
+        let track = Track::demo_loop();
+        let train = Train {
+            head_s: 500.0,
+            speed: 0.0,
+        };
+        let vehicles = consist_vehicles();
+        let fwd = anchor(&track, &train, 1.0);
+        let loco = vehicle_pose(
+            &track,
+            train.head_s - vehicles[0].centre_offset,
+            vehicles[0].bogie_half,
+        );
+        assert!(fwd.pos.distance(loco.0) < 1e-4);
+        assert!(fwd.rot.dot(loco.1).abs() > 0.9999);
+
+        let last = vehicles[vehicles.len() - 1];
+        let rev = anchor(&track, &train, -1.0);
+        let last_pose = vehicle_pose(&track, train.head_s - last.centre_offset, last.bogie_half);
+        assert!(rev.pos.distance(last_pose.0) < 1e-4);
+        let (f_rev, f_last) = (rev.rot * Vec3::NEG_Z, last_pose.1 * Vec3::NEG_Z);
+        assert!(f_rev.dot(f_last) < -0.9999, "forward must flip");
+        assert!((rev.rot * Vec3::Y).dot(Vec3::Y) > 0.9999);
+        assert!((rev.rot.length() - 1.0).abs() < 1e-4);
+        assert!((rev.half_length - last.length / 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn chase_sits_behind_and_above() {
+        let a = test_anchor();
+        let (eye, target) = chase_pose(&a, 0.0, 1.0, 0.0, 0.0);
+        assert!(eye.z > target.z + 40.0, "behind the target");
+        assert!(
+            eye.y - RAIL_TOP >= 9.0 - 1e-4,
+            "height {}",
+            eye.y - RAIL_TOP
+        );
+        assert!(eye.x.abs() < 1e-4);
+    }
+
+    #[test]
+    fn chase_distance_scales_with_zoom_and_speed() {
+        let a = test_anchor();
+        let dist = |speed, zoom| {
+            let (e, t) = chase_pose(&a, speed, zoom, 0.0, 0.0);
+            e.distance(t)
+        };
+        assert!(dist(0.0, 2.0) > dist(0.0, 1.0));
+        assert!(dist(0.0, 0.5) < dist(0.0, 1.0));
+        assert!(dist(V_MAX, 1.0) > dist(0.0, 1.0) + 4.0);
+    }
+
+    #[test]
+    fn chase_sight_line_clears_the_carriage_roofs() {
+        // Loco top is at (0, 3.7, 0) in loco space; the first carriage spans z in [11, 35]
+        // with its roof (incl. roof equipment) at 4.0 m above the rail head.
+        let a = test_anchor();
+        for zoom in [0.5, 1.0, 1.5, 2.5] {
+            for speed in [0.0, V_MAX / 2.0, V_MAX] {
+                let (eye, _) = chase_pose(&a, speed, zoom, 0.0, 0.0);
+                let eye_l = eye - a.pos;
+                let top = Vec3::new(0.0, 3.7, 0.0);
+                for z in [11.0_f32, 20.0, 30.0] {
+                    if z >= eye_l.z {
+                        continue;
+                    }
+                    let t = (z - top.z) / (eye_l.z - top.z);
+                    let y = top.y + (eye_l.y - top.y) * t;
+                    assert!(y > 4.2, "zoom {zoom} speed {speed}: line at z={z} is {y} m");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chase_look_preserves_distance_and_clamps_pitch() {
+        let a = test_anchor();
+        let base = {
+            let (e, t) = chase_pose(&a, 0.0, 1.0, 0.0, 0.0);
+            e.distance(t)
+        };
+        for (yaw, pitch) in [(0.7, 0.0), (-2.0, 0.3), (3.0, 1.0)] {
+            let (e, t) = chase_pose(&a, 0.0, 1.0, yaw, pitch);
+            assert!((e.distance(t) - base).abs() < 1e-3);
+        }
+        let (e_hi, _) = chase_pose(&a, 0.0, 1.0, 0.0, 10.0);
+        let (e_max, _) = chase_pose(&a, 0.0, 1.0, 0.0, CHASE_PITCH_RANGE.1);
+        assert!(e_hi.distance(e_max) < 1e-4, "pitch must clamp");
+    }
+
+    #[test]
+    fn look_springs_back_when_released_and_clamps_in_the_cab() {
+        let mut rig = at_rest(CameraView::Chase);
+        rig.apply_look(Vec2::new(100.0, 40.0), true, 0.016);
+        assert!(rig.look_yaw != 0.0 && rig.look_pitch != 0.0);
+        for _ in 0..300 {
+            rig.apply_look(Vec2::ZERO, false, 0.016);
+        }
+        assert!(rig.look_yaw.abs() < 1e-3 && rig.look_pitch.abs() < 1e-3);
+
+        let mut cab = at_rest(CameraView::Cab);
+        cab.apply_look(Vec2::new(5000.0, -5000.0), true, 0.016);
+        assert!((cab.look_yaw - CAB_YAW_LIMIT).abs() < 1e-5);
+        assert!((cab.look_pitch - CAB_PITCH_LIMIT).abs() < 1e-5);
+        cab.apply_look(Vec2::new(-50000.0, 50000.0), true, 0.016);
+        assert!((cab.look_yaw + CAB_YAW_LIMIT).abs() < 1e-5);
+        assert!((cab.look_pitch + CAB_PITCH_LIMIT).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cab_eye_is_just_ahead_of_the_leading_end_and_looks_forward() {
+        let a = test_anchor();
+        let (eye, target) = cab_pose(&a, 0.0, 0.0);
+        let local = eye - a.pos;
+        assert!((local.y - CAB_EYE_HEIGHT).abs() < 1e-4);
+        assert!(
+            local.z < -a.half_length && local.z > -a.half_length - 1.0,
+            "z {}",
+            local.z
+        );
+        let dir = (target - eye).normalize();
+        assert!(dir.dot(Vec3::NEG_Z) > 0.99);
+        assert!(dir.y < 0.0, "tilted slightly down");
+    }
+
+    #[test]
+    fn cab_yaw_positive_looks_right_and_pitch_positive_looks_up() {
+        let a = test_anchor();
+        let (e, t) = cab_pose(&a, 0.5, 0.0);
+        assert!((t - e).x > 0.0);
+        let (e, t) = cab_pose(&a, 0.0, 0.3);
+        assert!((t - e).y > 0.0);
+    }
+
+    #[test]
+    fn orbit_distance_equals_radius_and_clamps() {
+        let a = test_anchor();
+        for radius in [10.0, 25.0, 60.0] {
+            let (e, t) = orbit_pose(&a, 1.0, 0.4, radius);
+            assert!((e.distance(t) - radius).abs() < 1e-3);
+        }
+        let (e, t) = orbit_pose(&a, 0.0, 0.0, 1000.0);
+        assert!((e.distance(t) - ORBIT_RADIUS_RANGE.1).abs() < 1e-3);
+        let (e, t) = orbit_pose(&a, 0.0, 0.0, 0.1);
+        assert!((e.distance(t) - ORBIT_RADIUS_RANGE.0).abs() < 1e-3);
+        let (e_hi, _) = orbit_pose(&a, 0.0, 9.0, 25.0);
+        let (e_max, _) = orbit_pose(&a, 0.0, ORBIT_PITCH_RANGE.1, 25.0);
+        assert!(e_hi.distance(e_max) < 1e-4);
+    }
+
+    #[test]
+    fn orbit_drag_is_persistent_and_scroll_clamps() {
+        let mut rig = at_rest(CameraView::Orbit);
+        let before = (rig.orbit_yaw, rig.orbit_pitch);
+        rig.apply_look(Vec2::new(60.0, 30.0), true, 0.016);
+        let after = (rig.orbit_yaw, rig.orbit_pitch);
+        assert!(before != after);
+        for _ in 0..100 {
+            rig.apply_look(Vec2::ZERO, false, 0.016);
+        }
+        assert_eq!(
+            (rig.orbit_yaw, rig.orbit_pitch),
+            after,
+            "must not spring back"
+        );
+
+        rig.apply_scroll(1000.0);
+        assert!((rig.orbit_radius - ORBIT_RADIUS_RANGE.0).abs() < 1e-4);
+        rig.apply_scroll(-1000.0);
+        assert!((rig.orbit_radius - ORBIT_RADIUS_RANGE.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scroll_zooms_chase_and_trackside_fov() {
+        let mut rig = at_rest(CameraView::Chase);
+        rig.apply_scroll(3.0);
+        assert!(rig.chase_zoom < 1.0, "scroll up zooms in");
+        rig.apply_scroll(-1000.0);
+        assert!((rig.chase_zoom - CHASE_ZOOM_RANGE.1).abs() < 1e-5);
+
+        let mut side = at_rest(CameraView::Trackside);
+        side.apply_scroll(5.0);
+        assert!(side.trackside_fov < TRACKSIDE_FOV_DEFAULT);
+        side.apply_scroll(1000.0);
+        assert!((side.trackside_fov - TRACKSIDE_FOV_RANGE.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn trackside_station_logic() {
+        let track = Track::demo_loop();
+        let l = track.length();
+        // Initial: 60 m ahead.
+        let s0 = trackside_station(&track, None, 1000.0, 1.0);
+        assert!((s0 - 1060.0).abs() < 1e-3);
+        // Reversing: ahead means lower s.
+        let r0 = trackside_station(&track, None, 1000.0, -1.0);
+        assert!((r0 - 940.0).abs() < 1e-3);
+        // Approaching and passing within 100 m: stays.
+        for lead in [1000.0, 1050.0, 1100.0, 1159.0] {
+            assert_eq!(trackside_station(&track, Some(s0), lead, 1.0), s0);
+        }
+        // Passed by more than 100 m: relocates 100 m ahead.
+        let moved = trackside_station(&track, Some(s0), 1170.0, 1.0);
+        assert!((moved - 1270.0).abs() < 1e-3);
+        // Across the loop seam.
+        let near_end = l - 30.0;
+        let s = trackside_station(&track, None, near_end, 1.0);
+        assert!((s - track.wrap(near_end + 60.0)).abs() < 1e-3 && s < 100.0);
+        assert_eq!(
+            trackside_station(&track, Some(s), near_end + 40.0 - l, 1.0),
+            s
+        );
+        let moved = trackside_station(&track, Some(s), near_end + 200.0 - l, 1.0);
+        assert!((moved - track.wrap(near_end + 300.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn trackside_eye_is_ten_metres_right_and_above_the_rail() {
+        let track = Track::demo_loop();
+        for station in [0.0, 400.0, 1500.0] {
+            let eye = trackside_eye(&track, station);
+            let on_track = track.position(station);
+            let horizontal = Vec2::new(eye.x - on_track.x, eye.z - on_track.z);
+            assert!((horizontal.length() - TRACKSIDE_OFFSET).abs() < 1e-3);
+            assert!((eye.y - (RAIL_TOP + TRACKSIDE_HEIGHT)).abs() < 1e-4);
+            let right = track.right(station);
+            assert!(Vec3::new(horizontal.x, 0.0, horizontal.y).dot(right) > 9.99);
+        }
+    }
+
+    #[test]
+    fn smooth_follow_lags_by_about_speed_over_rate_without_overshoot() {
+        let (speed, rate, dt) = (33.0_f32, CHASE_EYE_RATE, 1.0 / 60.0);
+        let (mut eye, mut goal) = (0.0_f32, 0.0_f32);
+        let mut worst_lag = 0.0_f32;
+        for _ in 0..(20 * 60) {
+            goal += speed * dt;
+            eye += (goal - eye) * damp_factor(rate, dt);
+            assert!(eye <= goal + 1e-4, "overshoot");
+            worst_lag = worst_lag.max(goal - eye);
+        }
+        let steady = goal - eye;
+        assert!(steady <= 1.1 * speed / rate, "lag {steady}");
+        assert!(steady >= 0.8 * speed / rate, "lag {steady}");
+        assert!(worst_lag <= 1.1 * speed / rate);
+    }
+}

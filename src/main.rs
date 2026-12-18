@@ -1,3 +1,4 @@
+mod camera;
 mod controls;
 mod hud;
 mod mesh_data;
@@ -19,6 +20,7 @@ fn main() {
             ..default()
         }))
         .init_resource::<controls::Controls>()
+        .init_resource::<camera::CameraRig>()
         .add_systems(Startup, (setup, hud::spawn_hud))
         .add_systems(
             Update,
@@ -26,7 +28,8 @@ fn main() {
                 controls::read_keyboard,
                 train::drive_train,
                 train::place_vehicles,
-                follow_camera,
+                camera::read_camera_input,
+                camera::update_camera,
                 hud::update_hud,
             )
                 .chain(),
@@ -68,25 +71,15 @@ fn setup(
         },
         Transform::from_xyz(30.0, 50.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    // Camera (positioned every frame by `follow_camera`)
-    commands.spawn(Camera3d::default());
+    // Camera (positioned every frame by `camera::update_camera`). Far plane covers the whole ground.
+    commands.spawn((
+        Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: 60.0_f32.to_radians(),
+            far: 4000.0,
+            ..default()
+        }),
+    ));
     commands.insert_resource(track);
     commands.insert_resource(train);
-}
-
-/// Temporary demo camera: rides alongside the locomotive so the train stays in view.
-/// Replaced by the chase camera in a later step.
-fn follow_camera(
-    train: Res<train::Train>,
-    track: Res<track::Track>,
-    mut camera: Single<&mut Transform, With<Camera3d>>,
-) {
-    let (pos, rot) = train::vehicle_pose(
-        &track,
-        train.head_s - train::LOCO_LENGTH / 2.0,
-        train::LOCO_BOGIE_HALF,
-    );
-    let eye = pos + rot * Vec3::new(14.0, 5.0, 8.0);
-    let target = pos + rot * Vec3::new(0.0, 2.0, 22.0);
-    **camera = Transform::from_translation(eye).looking_at(target, Vec3::Y);
 }

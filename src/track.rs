@@ -63,6 +63,14 @@ impl Track {
         (b - a).normalize_or_zero()
     }
 
+    /// Shortest signed distance along the loop from `from_s` to `to_s`, in `(-L/2, L/2]`.
+    /// Positive means `to_s` is ahead of `from_s` in the direction of increasing `s`.
+    pub fn signed_distance(&self, from_s: f32, to_s: f32) -> f32 {
+        let half = self.length / 2.0;
+        let d = (to_s - from_s + half).rem_euclid(self.length) - half;
+        if d <= -half { d + self.length } else { d }
+    }
+
     /// Horizontal unit vector pointing to the right of the direction of travel.
     pub fn right(&self, s: f32) -> Vec3 {
         self.tangent(s).cross(Vec3::Y).normalize_or_zero()
@@ -244,5 +252,22 @@ mod tests {
         // A 4-point Catmull-Rom is never perfectly straight; the radius must
         // at least be large mid-side.
         assert!(track.curve_radius(500.0) > 500.0);
+    }
+
+    #[test]
+    fn signed_distance_wraps_and_is_antisymmetric() {
+        let track = circle(100.0, 32);
+        let l = track.length();
+        assert!((track.signed_distance(10.0, 30.0) - 20.0).abs() < 1e-3);
+        assert!((track.signed_distance(30.0, 10.0) + 20.0).abs() < 1e-3);
+        // Across the seam: from just before the end to just after the start.
+        assert!((track.signed_distance(l - 5.0, 5.0) - 10.0).abs() < 1e-3);
+        assert!((track.signed_distance(5.0, l - 5.0) + 10.0).abs() < 1e-3);
+        for i in 0..50 {
+            let (a, b) = (i as f32 * 13.7, i as f32 * 29.1 + 3.0);
+            let d = track.signed_distance(a, b);
+            assert!(d > -l / 2.0 - 1e-3 && d <= l / 2.0 + 1e-3, "d={d}");
+            assert!((d + track.signed_distance(b, a)).abs() < 1e-2);
+        }
     }
 }
