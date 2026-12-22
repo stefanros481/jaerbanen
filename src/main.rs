@@ -107,6 +107,12 @@ fn setup(
         },
         Transform::from_xyz(-60.0, 35.0, 25.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    // Sky light, so that shaded cuttings and walls keep their detail.
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::srgb(0.80, 0.88, 1.0),
+        brightness: 900.0,
+        ..default()
+    });
     // Camera (positioned every frame by `camera::update_camera`). Haze hides the terrain edge.
     commands.spawn((
         Camera3d::default(),

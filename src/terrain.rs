@@ -76,15 +76,22 @@ impl Terrain {
         self.heights[r * self.cols + c]
     }
 
-    /// Bilinear height at world (x, z); clamped to the edge outside the grid.
+    /// Height of the drawn surface at world (x, z), i.e. on the triangles that
+    /// [`Terrain::chunk_data`] makes; clamped to the edge outside the grid.
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
         let fc = ((x - self.x0) / self.cell).clamp(0.0, (self.cols - 1) as f32 - 1e-4);
         let fr = ((z - self.z0) / self.cell).clamp(0.0, (self.rows - 1) as f32 - 1e-4);
         let (c, r) = (fc as usize, fr as usize);
         let (tc, tr) = (fc - c as f32, fr - r as f32);
-        let top = self.at(r, c) * (1.0 - tc) + self.at(r, c + 1) * tc;
-        let bot = self.at(r + 1, c) * (1.0 - tc) + self.at(r + 1, c + 1) * tc;
-        top * (1.0 - tr) + bot * tr
+        // Each cell is split along the diagonal from (r, c + 1) to (r + 1, c).
+        let (b, d) = (self.at(r, c + 1), self.at(r + 1, c));
+        if tc + tr <= 1.0 {
+            let a = self.at(r, c);
+            a + (b - a) * tc + (d - a) * tr
+        } else {
+            let e = self.at(r + 1, c + 1);
+            e + (d - e) * (1.0 - tc) + (b - e) * (1.0 - tr)
+        }
     }
 
     /// World-space corners of the grid: (min x, min z), (max x, max z).
@@ -206,13 +213,22 @@ mod tests {
     }
 
     #[test]
-    fn height_is_bilinear_and_clamped() {
+    fn height_is_interpolated_and_clamped() {
         let t = slope();
         for (x, z) in [(0.0, 0.0), (13.3, 41.7), (101.9, 7.1)] {
             assert!((t.height_at(x, z) - (0.1 * x + 0.05 * z)).abs() < 1e-3);
         }
         // Outside the grid the edge value is used.
         assert!((t.height_at(-1000.0, 0.0) - t.height_at(-50.0, 0.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn height_lies_on_the_drawn_triangles() {
+        // One raised corner: only the triangle that has it is tilted.
+        let t = Terrain::new(2, 2, 4.0, 0.0, 0.0, vec![0.0, 0.0, 0.0, 8.0]);
+        assert_eq!(t.height_at(1.0, 1.0), 0.0);
+        assert_eq!(t.height_at(2.0, 2.0), 0.0);
+        assert!((t.height_at(3.0, 3.0) - 4.0).abs() < 1e-3);
     }
 
     #[test]

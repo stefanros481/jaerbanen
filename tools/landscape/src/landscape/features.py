@@ -150,6 +150,21 @@ def roads(osm, frame, to_utm, near: Polygon) -> list[dict]:
     return out
 
 
+def clip_roads(road_list: list[dict], cut) -> list[dict]:
+    """Removes the parts of roads inside `cut` (streets above a tunnel that was opened up)."""
+    out = []
+    for r in road_list:
+        line = LineString(r["points"])
+        if not line.intersects(cut):
+            out.append(r)
+            continue
+        rest = line.difference(cut)
+        for part in rest.geoms if hasattr(rest, "geoms") else [rest]:
+            if isinstance(part, LineString) and part.length > 1:
+                out.append({**r, "points": _round(np.asarray(part.coords))})
+    return out
+
+
 def trees(osm, frame, to_utm, grid, clip: Polygon, blockers: list, seed: int = 7) -> list[list[float]]:
     """Seeded random trees inside green areas; none on blockers (track, buildings, roads)."""
     rng = np.random.default_rng(seed)

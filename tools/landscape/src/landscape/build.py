@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from shapely.geometry import LineString, Polygon, box
+from shapely.ops import substring, unary_union
 
 from . import features, fetch, route
 from .geo import Frame, to_utm, to_wgs
@@ -164,6 +165,15 @@ def build() -> None:
     blockers = [line.buffer(8.0)] + [Polygon(b["rings"][0]).buffer(1.0) for b in houses]
     blockers += features.road_blockers(streets)
     forest = features.trees(green_osm, frame, to_utm, grid, clip, blockers)
+
+    # Streets that run above an opened-up tunnel would hang down the cutting walls.
+    # (After the trees, so that these stay the same and keep clear of the old streets.)
+    s_flat = line.length / float(s3[-1])
+    cut = unary_union([
+        substring(line, st["s0"] * s_flat, st["s1"] * s_flat).buffer(CARVE_OUTER, cap_style="flat")
+        for st in structures if st["kind"] == "tunnel"
+    ])
+    streets = features.clip_roads(streets, cut)
 
     # Write.
     OUT.mkdir(parents=True, exist_ok=True)

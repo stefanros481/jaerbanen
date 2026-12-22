@@ -15,8 +15,9 @@ use crate::track_mesh::RAIL_TOP;
 const CHUNK: f32 = 256.0;
 /// How far walls reach below the lowest ground point of a footprint (m).
 const WALL_FOOTING: f32 = 1.0;
-const ROAD_STEP: f32 = 5.0;
-const ROAD_LIFT: f32 = 0.08;
+/// Largest spacing of road vertices, along and across (m); finer than the terrain cells.
+const ROAD_STEP: f32 = 2.0;
+const ROAD_LIFT: f32 = 0.12;
 const LAKE_LIFT: f32 = 0.05;
 /// Platform top above the rail head (m).
 const PLATFORM_HEIGHT: f32 = 0.55;
@@ -135,31 +136,34 @@ fn densify(points: &[[f32; 2]], step: f32) -> Vec<Vec2> {
     out
 }
 
-/// Road ribbon draped on the terrain.
+/// Road ribbon draped on the terrain. It is divided across its width as well as along it,
+/// so that it follows cross slopes instead of cutting through them.
 pub fn road_data(road: &Road, terrain: &Terrain) -> MeshData {
     let mut m = MeshData::default();
     let pts = densify(&road.points, ROAD_STEP);
     if pts.len() < 2 {
         return m;
     }
-    let half = road.width / 2.0;
+    let lanes = (road.width / ROAD_STEP).ceil().max(1.0) as u32;
     let n = pts.len();
     for i in 0..n {
         let dir = (pts[(i + 1).min(n - 1)] - pts[i.saturating_sub(1)]).normalize_or_zero();
-        let side = Vec2::new(-dir.y, dir.x) * half;
-        for (k, p) in [pts[i] - side, pts[i] + side].into_iter().enumerate() {
+        let side = Vec2::new(-dir.y, dir.x) * road.width;
+        for k in 0..=lanes {
+            let u = k as f32 / lanes as f32;
+            let p = pts[i] + side * (u - 0.5);
             let y = terrain.height_at(p.x, p.y) + ROAD_LIFT;
-            m.push_vertex(
-                Vec3::new(p.x, y, p.y),
-                Vec3::Y,
-                Vec2::new(k as f32, i as f32),
-            );
+            m.push_vertex(Vec3::new(p.x, y, p.y), Vec3::Y, Vec2::new(u, i as f32));
         }
     }
+    let row = lanes + 1;
     for i in 0..(n - 1) as u32 {
-        let (a, b, c, d) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
-        m.tri(a, c, b, Vec3::Y);
-        m.tri(b, c, d, Vec3::Y);
+        for k in 0..lanes {
+            let a = i * row + k;
+            let (b, c, d) = (a + 1, a + row, a + row + 1);
+            m.tri(a, c, b, Vec3::Y);
+            m.tri(b, c, d, Vec3::Y);
+        }
     }
     let shade = if road.width <= 2.5 { 0.45 } else { 0.16 };
     m.fill_color(srgb(shade, shade, shade * 1.05));
@@ -617,7 +621,7 @@ mod tests {
         // Width preserved on the straight part.
         let (a, b) = (
             Vec3::from_array(m.positions[0]),
-            Vec3::from_array(m.positions[1]),
+            Vec3::from_array(m.positions[3]),
         );
         assert!((a.distance(b) - 6.0).abs() < 1e-3);
     }

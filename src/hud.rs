@@ -53,7 +53,7 @@ pub fn spawn_hud(mut commands: Commands) {
         Node {
             position_type: PositionType::Absolute,
             right: Val::Px(12.0),
-            bottom: Val::Px(8.0),
+            top: Val::Px(8.0),
             ..default()
         },
         children![(

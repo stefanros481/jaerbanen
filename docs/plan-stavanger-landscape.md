@@ -104,3 +104,5 @@ Add the `serde` (with the derive feature) and `serde_json` crates via `cargo add
 - The ground clamp applies to chase, trackside and orbit, not the cab.
 - The trackside camera picks the side with a clear view of the train, using a 2 m raster of roof heights (`scenery::Skyline`). If both sides are blocked, it rises above the roofs.
 - Dev aid `src/devshot.rs`: `TRAIN_SIM_SHOT=out.png [TRAIN_SIM_HEAD_S=..] [TRAIN_SIM_VIEW=..]` renders one frame to a PNG and exits.
+- Streets above the opened-up tunnel are clipped out of the cutting (`features.clip_roads`); draped, they hung down its walls.
+- `Terrain::height_at` samples the drawn triangles, not a bilinear surface, and road ribbons are subdivided across their width, so terrain no longer pokes through roads.
