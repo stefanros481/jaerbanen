@@ -1,10 +1,15 @@
-//! Buildings from the map: walls with a pitched roof, or a flat one with a low edge.
+//! Buildings from the map: walls with a pitched roof, or a flat one with a low edge. The
+//! windows are a repeating texture that is multiplied by the colour of the wall.
 
+use bevy::asset::RenderAssetUsages;
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::Building;
-use crate::scenery::srgb;
+use crate::scenery::{chunk_key, merge_by_chunk, srgb};
+use crate::terrain::Terrain;
 
 /// How far walls reach below the lowest ground point of a footprint (m).
 const WALL_FOOTING: f32 = 1.0;
@@ -13,6 +18,21 @@ const EDGE_HEIGHT: f32 = 0.4;
 const EDGE_SHARE: f32 = 0.1;
 /// Roof triangles smaller than this are only rounding (m2).
 const MIN_TRIANGLE: f32 = 1e-3;
+
+/// Width of wall and height of floor per window that is aimed for (m).
+const WINDOW_SPACING: f32 = 3.0;
+/// Shorter walls have no windows (m).
+const MIN_WINDOW_WALL: f32 = 2.5;
+/// Where the window lies in its tile, which is one window wide and one floor high.
+const WINDOW_LEFT: f32 = 0.28125;
+const WINDOW_BOTTOM: f32 = 0.3125;
+const WINDOW_TOP: f32 = 0.78125;
+/// Ground this far below a window does not touch it (m).
+const WINDOW_CLEARANCE: f32 = 0.1;
+/// A corner of the tile, which is bare wall: used for everything without windows.
+const BARE: Vec2 = Vec2::ZERO;
+/// Side of the window texture in pixels, a power of two.
+const TILE: usize = 128;
 
 const WALL_COLOURS: [(f32, f32, f32); 6] = [
     (0.92, 0.91, 0.87),
@@ -57,6 +77,15 @@ impl Building {
     /// Height of a flat roof, inside its edge.
     fn deck(&self) -> f32 {
         self.top() - EDGE_HEIGHT.min(self.height * EDGE_SHARE)
+    }
+
+    /// Height that every wall reaches.
+    fn eaves(&self) -> f32 {
+        if self.is_pitched() {
+            self.top() - self.drop.iter().copied().fold(0.0, f32::max)
+        } else {
+            self.deck()
+        }
     }
 
     fn walls(&self) -> Vec<Wall> {
@@ -106,17 +135,78 @@ impl Building {
     }
 }
 
-/// Adds a convex polygon, leaving out triangles without any area.
+/// Adds a convex polygon of bare wall or roof, leaving out triangles without any area.
 fn push_convex(m: &mut MeshData, points: &[Vec3], normal: Vec3) {
     let base = m.positions.len() as u32;
     for p in points {
-        m.push_vertex(*p, normal, Vec2::ZERO);
+        m.push_vertex(*p, normal, BARE);
     }
     for i in 1..points.len() - 1 {
         let area = (points[i] - points[0]).cross(points[i + 1] - points[0]);
         if area.length() > 1e-4 {
             m.tri(base, base + i as u32, base + i as u32 + 1, normal);
         }
+    }
+}
+
+/// The part of a wall that has windows: `columns` x `rows` of them between two heights.
+#[derive(Debug, PartialEq)]
+struct Windows {
+    low: f32,
+    high: f32,
+    columns: u32,
+    rows: u32,
+}
+
+/// Divides a wall evenly into whole windows, in the same rows all around the building.
+/// Floors with a window that the ground reaches stay bare.
+fn windows(b: &Building, w: &Wall, terrain: &Terrain) -> Option<Windows> {
+    let length = w.a.distance(w.c);
+    let high = b.eaves();
+    if b.windowless || length < MIN_WINDOW_WALL {
+        return None;
+    }
+    let floors = ((high - b.base) / WINDOW_SPACING).round().max(1.0);
+    let floor = (high - b.base) / floors;
+    let steps = length.ceil() as u32;
+    let ground = (0..=steps)
+        .map(|i| w.a.lerp(w.c, i as f32 / steps as f32))
+        .map(|p| terrain.height_at(p.x, p.y))
+        .fold(f32::MIN, f32::max);
+    let buried = (ground + WINDOW_CLEARANCE - b.base) / floor - WINDOW_BOTTOM;
+    let bare = buried.ceil().max(0.0);
+    (bare < floors).then(|| Windows {
+        low: b.base + floor * bare,
+        high,
+        columns: (length / WINDOW_SPACING).round().max(1.0) as u32,
+        rows: (floors - bare) as u32,
+    })
+}
+
+fn push_wall(m: &mut MeshData, w: &Wall, bottom: f32, windows: Option<Windows>) {
+    let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
+    let mut low = bottom;
+    if let Some(win) = windows {
+        let bare = [(w.a, low), (w.c, low), (w.c, win.low), (w.a, win.low)];
+        push_convex(m, &bare.map(|(p, y)| at(p, y)), w.outward);
+        let (columns, rows) = (win.columns as f32, win.rows as f32);
+        let i = [
+            (w.a, win.low, Vec2::new(0.0, rows)),
+            (w.c, win.low, Vec2::new(columns, rows)),
+            (w.c, win.high, Vec2::new(columns, 0.0)),
+            (w.a, win.high, Vec2::ZERO),
+        ]
+        .map(|(p, y, uv)| m.push_vertex(at(p, y), w.outward, uv));
+        m.tri(i[0], i[1], i[2], w.outward);
+        m.tri(i[0], i[2], i[3], w.outward);
+        low = win.high;
+    }
+    // What is left above: a gable, the edge of a flat roof, or the whole wall.
+    if w.ridge.is_some() || w.top_a.max(w.top_c) > low + 1e-3 {
+        let mut rest = vec![at(w.a, low), at(w.c, low), at(w.c, w.top_c)];
+        rest.extend(w.ridge);
+        rest.push(at(w.a, w.top_a));
+        push_convex(m, &rest, w.outward);
     }
 }
 
@@ -150,7 +240,7 @@ fn push_roof(m: &mut MeshData, b: &Building) {
 }
 
 /// Walls around every ring plus the roof, vertex coloured by `seed`.
-pub fn building_data(b: &Building, seed: u32) -> MeshData {
+pub fn building_data(b: &Building, seed: u32, terrain: &Terrain) -> MeshData {
     let mut m = MeshData::default();
     let pick = |n: usize, k: u32| ((hash01(seed, k, 3) * n as f32) as usize).min(n - 1);
     let (wr, wg, wb) = WALL_COLOURS[pick(WALL_COLOURS.len(), 1)];
@@ -159,23 +249,118 @@ pub fn building_data(b: &Building, seed: u32) -> MeshData {
     let bottom = b.base - WALL_FOOTING;
     let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
     for w in b.walls() {
-        let mut outline = vec![at(w.a, bottom), at(w.c, bottom), at(w.c, w.top_c)];
-        outline.extend(w.ridge);
-        outline.push(at(w.a, w.top_a));
-        push_convex(&mut m, &outline, w.outward);
+        push_wall(&mut m, &w, bottom, windows(b, &w, terrain));
         if !b.is_pitched() {
             // The inside of the edge around the roof.
             let (low, high) = (b.deck(), b.top());
-            m.push_quad(
-                [at(w.a, low), at(w.c, low), at(w.c, high), at(w.a, high)],
-                -w.outward,
-            );
+            let inside = [at(w.a, low), at(w.c, low), at(w.c, high), at(w.a, high)];
+            push_convex(&mut m, &inside, -w.outward);
         }
     }
     m.fill_color(srgb(wr, wg, wb));
     push_roof(&mut m, b);
     m.fill_color(srgb(rr, rg, rb));
     m
+}
+
+/// One window on a white wall, in linear light; row 0 is the top.
+fn window_tile() -> Vec<Vec3> {
+    let wall = Vec3::ONE;
+    let frame = Vec3::splat(0.62);
+    let glass = Color::srgb(0.24, 0.29, 0.35).to_linear().to_vec3();
+    let pixel = |x: usize, y: usize| {
+        let across = ((x as f32 + 0.5) / TILE as f32 - 0.5).abs();
+        let up = 1.0 - (y as f32 + 0.5) / TILE as f32;
+        let side = 0.5 - WINDOW_LEFT - across;
+        let edge = side.min(up - WINDOW_BOTTOM).min(WINDOW_TOP - up);
+        // The frame is 2 pixels wide, and so is each half of the bar in the middle.
+        let bar = 2.0 / TILE as f32;
+        match edge {
+            e if e < 0.0 => wall,
+            e if e < bar || across < bar => frame,
+            _ => glass,
+        }
+    };
+    (0..TILE * TILE)
+        .map(|i| pixel(i % TILE, i / TILE))
+        .collect()
+}
+
+/// A square image followed by all its smaller versions down to one pixel, as sRGB bytes.
+/// Each pixel is the average of four in linear light, so that all have the same brightness.
+fn mip_chain(mut pixels: Vec<Vec3>, mut size: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    loop {
+        for p in &pixels {
+            data.extend(Color::linear_rgb(p.x, p.y, p.z).to_srgba().to_u8_array());
+        }
+        if size == 1 {
+            return data;
+        }
+        let half = size / 2;
+        pixels = (0..half * half)
+            .map(|i| {
+                let k = i / half * 2 * size + i % half * 2;
+                (pixels[k] + pixels[k + 1] + pixels[k + size] + pixels[k + size + 1]) / 4.0
+            })
+            .collect();
+        size = half;
+    }
+}
+
+/// Bevy makes no smaller versions of generated images, and without them distant walls shimmer.
+fn window_texture() -> Image {
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width: TILE as u32,
+            height: TILE as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.data = Some(mip_chain(window_tile(), TILE));
+    image.texture_descriptor.mip_level_count = TILE.ilog2() + 1;
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        anisotropy_clamp: 8,
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
+}
+
+pub fn building_chunks(buildings: &[Building], terrain: &Terrain) -> Vec<MeshData> {
+    merge_by_chunk(
+        buildings.iter().enumerate(),
+        |b| {
+            let p = b.rings[0][0];
+            chunk_key(p[0], p[1])
+        },
+        |i, b| building_data(b, i as u32, terrain),
+    )
+}
+
+pub fn spawn_buildings(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    buildings: &[Building],
+    terrain: &Terrain,
+) {
+    let material = materials.add(StandardMaterial {
+        base_color_texture: Some(images.add(window_texture())),
+        perceptual_roughness: 0.85,
+        ..default()
+    });
+    for chunk in building_chunks(buildings, terrain) {
+        commands.spawn((
+            Mesh3d(meshes.add(chunk.into_mesh())),
+            MeshMaterial3d(material.clone()),
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -204,20 +389,25 @@ mod tests {
                 height: 9.0,
                 ..default()
             };
-            let m = building_data(&b, 1);
+            let m = building_data(&b, 1, &level(3.0));
             assert_valid(&m, "building");
             assert_eq!(m.colors.len(), m.positions.len());
             let centre = Vec3::new(5.0, 0.0, 5.0);
-            // Every wall normal points away from the centre, inside the roof's edge towards it.
+            // Every wall normal points away from the centre. The edge around the roof has
+            // two sides: one facing out and one facing in along each wall.
+            let mut edges = (0, 0);
             for (quad, n) in m.positions.chunks(4).zip(m.normals.chunks(4)) {
                 let (p, n) = (Vec3::from_array(quad[0]), Vec3::from_array(n[0]));
-                let inside = quad.iter().all(|p| p[1] >= b.deck() - 1e-4);
-                let n = if inside { -n } else { n };
                 if n.y.abs() < 0.5 {
-                    let out = Vec3::new(p.x - centre.x, 0.0, p.z - centre.z);
-                    assert!(out.dot(n) > 0.0, "cw={cw} p={p} n={n}");
+                    let out = Vec3::new(p.x - centre.x, 0.0, p.z - centre.z).dot(n) > 0.0;
+                    if quad.iter().all(|p| p[1] >= b.deck() - 1e-4) {
+                        edges = (edges.0 + out as u32, edges.1 + !out as u32);
+                    } else {
+                        assert!(out, "cw={cw} p={p} n={n}");
+                    }
                 }
             }
+            assert_eq!(edges, (4, 4));
             let (lo, hi) = m.bounds();
             assert!((lo.y - (3.0 - WALL_FOOTING)).abs() < 1e-4 && (hi.y - 12.0).abs() < 1e-4);
         }
@@ -233,7 +423,7 @@ mod tests {
             height: 5.0,
             ..default()
         };
-        let m = building_data(&b, 2);
+        let m = building_data(&b, 2, &level(0.0));
         let centre = Vec3::new(5.0, 0.0, 5.0);
         for (quad, n) in m.positions.chunks(4).zip(m.normals.chunks(4)) {
             let (p, n) = (Vec3::from_array(quad[0]), Vec3::from_array(n[0]));
@@ -245,6 +435,10 @@ mod tests {
                 assert!(to_centre.dot(n) > 0.0, "p={p} n={n}");
             }
         }
+    }
+
+    fn level(y: f32) -> Terrain {
+        Terrain::new(50, 50, 4.0, -100.0, -100.0, vec![y; 2500])
     }
 
     /// 10 x 6 m house with the ridge along x at z = 3, as the data tool writes it.
@@ -268,6 +462,7 @@ mod tests {
             height: 9.0,
             ridge,
             drop: vec![2.0; 4],
+            windowless: false,
         }
     }
 
@@ -288,7 +483,7 @@ mod tests {
     fn gables_reach_the_ridge() {
         for cw in [false, true] {
             let b = gabled(cw);
-            let m = building_data(&b, 1);
+            let m = building_data(&b, 1, &level(3.0));
             assert_valid(&m, "gabled");
             let (lo, hi) = m.bounds();
             assert!((lo.y - (3.0 - WALL_FOOTING)).abs() < 1e-4 && (hi.y - 12.0).abs() < 1e-4);
@@ -328,8 +523,9 @@ mod tests {
         let buildings = real();
         let pitched = buildings.iter().filter(|b| b.is_pitched()).count();
         assert!(pitched > 4000, "{pitched}");
+        let terrain = Terrain::load(Path::new(ASSET_DIR)).expect("terrain");
         for (i, b) in buildings.iter().enumerate() {
-            let m = building_data(b, i as u32);
+            let m = building_data(b, i as u32, &terrain);
             assert_valid(&m, "real building");
             let (lo, hi) = m.bounds();
             assert!((hi.y - b.base - b.height).abs() < 1e-3, "{i}: {hi}");
@@ -380,5 +576,101 @@ mod tests {
                 assert!(b.is_pitched() && low == b.top(), "{i}: hole at {p}-{q}");
             }
         }
+    }
+
+    #[test]
+    fn walls_are_divided_into_whole_windows() {
+        let b = gabled(false);
+        let (walls, ground) = (b.walls(), level(3.0));
+        // 7 m of wall under the ridge's 2 m: two floors, on 10 m and 6 m of length.
+        let expected = |columns| Windows {
+            low: 3.0,
+            high: 10.0,
+            columns,
+            rows: 2,
+        };
+        assert_eq!(windows(&b, &walls[0], &ground), Some(expected(3)));
+        assert_eq!(windows(&b, &walls[1], &ground), Some(expected(2)));
+        // Ground above the lower sills but below the upper ones leaves one row.
+        let one = windows(&b, &walls[0], &level(5.0)).unwrap();
+        assert_eq!((one.low, one.high, one.rows), (6.5, 10.0, 1));
+        assert_eq!(windows(&b, &walls[0], &level(8.0)), None);
+        let garage = Building {
+            windowless: true,
+            ..gabled(false)
+        };
+        assert_eq!(windows(&garage, &walls[0], &ground), None);
+        let short = Wall {
+            c: walls[0].a + Vec2::X * 2.4,
+            ..gabled(false).walls().remove(0)
+        };
+        assert_eq!(windows(&b, &short, &ground), None);
+    }
+
+    /// Checks every window of a building's mesh: whole, of a sensible size, above ground.
+    fn check_windows(b: &Building, m: &MeshData, terrain: &Terrain, i: usize) -> usize {
+        let mut count = 0;
+        for t in m.indices.chunks(3) {
+            let uv = |k: usize| Vec2::from_array(m.uvs[t[k] as usize]);
+            let p = |k: usize| Vec3::from_array(m.positions[t[k] as usize]);
+            let (lo, hi) = (uv(0).min(uv(1)).min(uv(2)), uv(0).max(uv(1)).max(uv(2)));
+            if lo == hi {
+                assert_eq!(lo, BARE);
+                continue;
+            }
+            assert!(!b.windowless, "{i}");
+            assert!(lo == Vec2::ZERO && hi == hi.round() && hi.min_element() >= 1.0);
+            let (low, high) = (p(0).min(p(1)).min(p(2)), p(0).max(p(1)).max(p(2)));
+            let length = low.xz().distance(high.xz());
+            let (wide, tall) = (length / hi.x, (high.y - low.y) / hi.y);
+            assert!(length >= MIN_WINDOW_WALL - 1e-3, "{i}: {length}");
+            assert!((2.2..=4.51).contains(&wide), "{i}: {wide} m per window");
+            assert!((2.1..=4.51).contains(&tall), "{i}: {tall} m per floor");
+            assert!(high.y <= b.eaves() + 1e-3, "{i}: window in the gable");
+            let sill = low.y + WINDOW_BOTTOM * tall;
+            for q in [p(0), p(1), p(2)] {
+                assert!(terrain.height_at(q.x, q.z) < sill, "{i}: buried window");
+            }
+            count += 1;
+        }
+        count
+    }
+
+    #[test]
+    fn real_windows_are_whole_and_above_ground() {
+        let terrain = Terrain::load(Path::new(ASSET_DIR)).expect("terrain");
+        let buildings = real();
+        assert!(buildings.iter().filter(|b| b.windowless).count() > 1000);
+        let walls: usize = (buildings.iter().enumerate())
+            .map(|(i, b)| check_windows(b, &building_data(b, i as u32, &terrain), &terrain, i))
+            .sum();
+        assert!(walls > 20_000, "{walls}");
+    }
+
+    #[test]
+    fn window_texture_has_every_smaller_version() {
+        let image = window_texture();
+        let data = image.data.unwrap();
+        assert_eq!(image.texture_descriptor.mip_level_count, 8);
+        let mean = |pixels: &[u8]| {
+            let linear = |p: &[u8]| Color::srgb_u8(p[0], p[1], p[2]).to_linear().to_vec3();
+            pixels.chunks(4).map(linear).sum::<Vec3>() / (pixels.len() / 4) as f32
+        };
+        let full = mean(&data[..TILE * TILE * 4]);
+        // Bright enough not to darken the walls much from afar.
+        assert!(
+            full.min_element() > 0.7 && full.max_element() < 0.95,
+            "{full}"
+        );
+        let (mut start, mut size) = (0, TILE);
+        while size > 0 {
+            let level = &data[start..start + size * size * 4];
+            assert!(mean(level).distance(full) < 0.006, "{size}");
+            (start, size) = (start + level.len(), size / 2);
+        }
+        assert_eq!(start, data.len());
+        // The corners of the tile are bare wall.
+        assert_eq!(data[..4], [255; 4]);
+        assert_eq!(data[TILE * TILE * 4 - 4..TILE * TILE * 4], [255; 4]);
     }
 }

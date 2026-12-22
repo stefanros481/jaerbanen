@@ -1,11 +1,10 @@
-//! Map scenery around the line: sea and lakes, buildings, roads, platforms and trees.
+//! Map scenery around the line: sea and lakes, roads, platforms and trees.
 //! Geometry is built as [`MeshData`] (testable without a GPU) and merged per chunk.
 
 use std::collections::HashMap;
 
 use bevy::prelude::*;
 
-use crate::buildings::building_data;
 use crate::gradient_posts::{post_points, posts_data};
 use crate::lineside::Surroundings;
 use crate::mesh_data::{MeshData, hash01};
@@ -31,7 +30,7 @@ const PLATFORM_STEP: f32 = 2.0;
 const TREE_MODEL_HEIGHT: f32 = 10.0;
 pub const TREE_KINDS: usize = 3;
 
-fn chunk_key(x: f32, z: f32) -> (i32, i32) {
+pub fn chunk_key(x: f32, z: f32) -> (i32, i32) {
     ((x / CHUNK).floor() as i32, (z / CHUNK).floor() as i32)
 }
 
@@ -368,8 +367,8 @@ impl Skyline {
     }
 }
 
-/// Buildings and roads merged per chunk.
-fn merge_by_chunk<'a, T: 'a>(
+/// Buildings or roads merged per chunk.
+pub fn merge_by_chunk<'a, T: 'a>(
     items: impl Iterator<Item = (usize, &'a T)>,
     key: impl Fn(&T) -> (i32, i32),
     build: impl Fn(usize, &T) -> MeshData,
@@ -382,17 +381,6 @@ fn merge_by_chunk<'a, T: 'a>(
         }
     }
     chunks.into_values().collect()
-}
-
-pub fn building_chunks(buildings: &[Building]) -> Vec<MeshData> {
-    merge_by_chunk(
-        buildings.iter().enumerate(),
-        |b| {
-            let p = b.rings[0][0];
-            chunk_key(p[0], p[1])
-        },
-        |i, b| building_data(b, i as u32),
-    )
 }
 
 pub fn road_chunks(roads: &[Road], terrain: &Terrain) -> Vec<MeshData> {
@@ -457,9 +445,6 @@ pub fn spawn_scenery(
     spawn(sea, &water_mat);
     for lake in &features.water {
         spawn(lake_data(lake), &water_mat);
-    }
-    for chunk in building_chunks(&features.buildings) {
-        spawn(chunk, &painted);
     }
     for chunk in road_chunks(&features.roads, terrain) {
         spawn(chunk, &road_mat);

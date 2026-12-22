@@ -24,6 +24,11 @@ GREEN_DENSITY = {
     "grass": (1 / 1500, (1, 2)),
 }
 MAX_TREES = 25_000
+# Buildings without windows, apart from garages, sheds and barns.
+WINDOWLESS = roofs.LOW_KINDS | {
+    "roof", "stairwell", "service", "transformer", "transformer_kiosk", "transformer_bay",
+    "transformer_tower", "silo", "storage_tank", "bunker", "greenhouse", "container",
+}
 
 
 def _xz(frame, to_utm, geometry):
@@ -110,14 +115,15 @@ def _height(tags) -> float:
     return 9.0
 
 
-def _building(poly: Polygon, base: float, height: float, slope: float | None) -> dict:
+def _building(poly: Polygon, base: float, height: float, kind: str, slope: float | None) -> dict:
     """`slope` is the rise per metre of a pitched roof, None for a flat one."""
     roof = roofs.pitched(poly, height, slope) if slope else None
     return {
         "rings": [_round(np.asarray(r.coords)[:-1]) for r in [poly.exterior, *poly.interiors]],
         "base": base,
         "height": height,
-    } | (roof or {"roof": triangulate(poly)[1].tolist()})
+    } | (roof or {"roof": triangulate(poly)[1].tolist()}) | (
+        {"windowless": True} if kind in WINDOWLESS else {})
 
 
 def platform_polygon(line_xz, s, p: dict) -> Polygon:
@@ -146,9 +152,11 @@ def clear_platforms(building_list: list[dict], platforms: list[Polygon], min_are
             continue
         for p in blocking:
             poly = poly.difference(p.buffer(0.3))
+        # The platform edge has a corner every few metres, too short for walls with windows.
+        poly = poly.simplify(0.05)
         for part in poly.geoms if hasattr(poly, "geoms") else [poly]:
             if isinstance(part, Polygon) and part.area >= min_area:
-                out.append(_building(part, b["base"], b["height"], slope))
+                out.append(_building(part, b["base"], b["height"], kind, slope))
     return out
 
 
@@ -166,9 +174,9 @@ def buildings(osm, frame, to_utm, grid, near: Polygon) -> list[dict]:
         ring = np.asarray(poly.exterior.coords)[:-1]
         base = float(np.nanmin(grid.sample(ring[:, 0], ring[:, 1])))
         height = round(_height(tags), 1)
-        slope = roofs.slope_for(tags, poly, height)
-        out.append(_building(poly, round(base, 2), height, slope)
-                   | {"kind": tags["building"], "slope": slope})
+        kind, slope = tags["building"], roofs.slope_for(tags, poly, height)
+        out.append(_building(poly, round(base, 2), height, kind, slope)
+                   | {"kind": kind, "slope": slope})
     return out
 
 

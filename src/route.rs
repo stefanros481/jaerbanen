@@ -142,6 +142,9 @@ pub struct Building {
     /// a flat roof.
     #[serde(default)]
     pub drop: Vec<f32>,
+    /// Garages, sheds and the like.
+    #[serde(default)]
+    pub windowless: bool,
 }
 
 #[derive(Deserialize, Debug)]

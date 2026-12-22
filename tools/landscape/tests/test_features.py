@@ -41,3 +41,20 @@ def test_clear_platforms_trims_stations_and_drops_roofs():
     trimmed = Polygon(out[0]["rings"][0])
     assert trimmed.distance(platform) >= 0.29 and 220 < trimmed.area < 240
     assert out[1]["rings"] == far["rings"]
+
+
+def test_cut_along_a_curved_platform_has_long_walls():
+    # Platform edge with a 600 m radius and a corner every 2 m.
+    a = np.arange(0, 100, 2) / 600
+    edge = np.stack([600 - 600 * np.cos(a), 600 * np.sin(a)], axis=1)
+    platform = Polygon(np.vstack([edge, edge[::-1] - [8, 0]]))
+    [cut] = clear_platforms([_house(box(-2, 10, 30, 80), "train_station")], [platform])
+    trimmed = Polygon(cut["rings"][0])
+    assert len(cut["rings"][0]) < 12
+    assert trimmed.distance(platform) >= 0.24
+
+
+def test_garages_stay_without_windows_when_cut_back():
+    platform = box(0, 0, 5, 40)
+    cut = clear_platforms([_house(box(3, 0, 13, 10), k) for k in ("garage", "house")], [platform])
+    assert [b.get("windowless", False) for b in cut] == [True, False]
