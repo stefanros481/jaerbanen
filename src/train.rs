@@ -105,15 +105,70 @@ fn push_end_gear(data: &mut VehicleData, half_length: f32, dir: f32) {
     );
 }
 
+/// The nose of a cab: it slopes back by `NOSE_RAKE` from `NOSE_BASE` up to the roof (m).
+pub const NOSE_BASE: f32 = 2.0;
+pub const NOSE_RAKE: f32 = 1.8;
+pub const CAB_ROOF: f32 = 3.7;
+/// Length of the cab, from the end of the vehicle to the back wall (m).
+pub const CAB_LENGTH: f32 = 3.5;
+/// The windscreen: half its width, and half its height along the slope as a part of the slope.
+pub const WINDSCREEN_HALF: f32 = 1.3;
+pub const WINDSCREEN_PART: f32 = 0.35;
+/// Corners of the windows on each side of a cab: (metres behind the end, height above the rail).
+pub const CAB_WINDOWS: [[Vec2; 4]; 2] = [
+    [
+        Vec2::new(0.78, 2.45),
+        Vec2::new(1.95, 2.45),
+        Vec2::new(1.95, 3.3),
+        Vec2::new(1.68, 3.3),
+    ],
+    [
+        Vec2::new(2.1, 2.45),
+        Vec2::new(3.2, 2.45),
+        Vec2::new(3.2, 3.3),
+        Vec2::new(2.1, 3.3),
+    ],
+];
+
+/// Windscreen, side windows and headlights of the cab at one end (`end` = -1 front, +1 rear).
+fn push_cab_outside(d: &mut VehicleData, half_l: f32, half_w: f32, end: f32) {
+    let lo = Vec2::new(end * half_l, NOSE_BASE);
+    let hi = Vec2::new(end * (half_l - NOSE_RAKE), CAB_ROOF);
+    let along = (hi - lo).normalize();
+    let mut out = Vec2::new(-along.y, along.x);
+    if out.y < 0.0 {
+        out = -out;
+    }
+    let mid = (lo + hi) * 0.5 + out * 0.03;
+    let to3 = |p: Vec2| Vec3::new(0.0, p.y, p.x);
+    d.dark.push_oriented_box(
+        to3(mid),
+        [Vec3::X, to3(along), to3(out)],
+        Vec3::new(WINDSCREEN_HALF, (hi - lo).length() * WINDSCREEN_PART, 0.03),
+    );
+    for side in [-1.0_f32, 1.0] {
+        let x = side * (half_w + 0.01);
+        for window in CAB_WINDOWS {
+            let profile = window.map(|p| Vec2::new(end * (half_l - p.x), p.y));
+            d.dark
+                .push_prism(&profile, Vec3::Z, Vec3::Y, Vec3::X, x - 0.01, x + 0.01);
+        }
+        d.accent.push_aabb(
+            Vec3::new(side * 0.8 - 0.15, 1.35, end * (half_l + 0.02) - 0.02),
+            Vec3::new(side * 0.8 + 0.15, 1.6, end * (half_l + 0.02) + 0.02),
+        );
+    }
+}
+
 /// Modern electric locomotive, 20 m, 3.0 m wide, 4.0 m above the rail head without its pantograph.
 pub fn locomotive_data() -> VehicleData {
     let mut d = VehicleData::default();
     let (half_l, half_w) = (LOCO_LENGTH / 2.0, 1.5);
-    let roof = 3.7;
+    let roof = CAB_ROOF;
 
     // Body: side profile in (z, y), extruded across x. Raked nose at both ends.
-    let nose_base = 2.0;
-    let nose_top_z = half_l - 1.8;
+    let nose_base = NOSE_BASE;
+    let nose_top_z = half_l - NOSE_RAKE;
     let profile = [
         Vec2::new(-half_l, BODY_FLOOR),
         Vec2::new(half_l, BODY_FLOOR),
@@ -125,36 +180,13 @@ pub fn locomotive_data() -> VehicleData {
     d.paint
         .push_prism(&profile, Vec3::Z, Vec3::Y, Vec3::X, -half_w, half_w);
 
-    // Windscreens on both sloped noses.
     for end in [-1.0_f32, 1.0] {
-        let lo = Vec2::new(end * half_l, nose_base);
-        let hi = Vec2::new(end * nose_top_z, roof);
-        let along = (hi - lo).normalize();
-        let mut out = Vec2::new(-along.y, along.x);
-        if out.y < 0.0 {
-            out = -out;
-        }
-        let mid = (lo + hi) * 0.5 + out * 0.03;
-        let slope_len = (hi - lo).length();
-        let to3 = |p: Vec2| Vec3::new(0.0, p.y, p.x);
-        let y_axis = to3(along).normalize();
-        let z_axis = to3(out).normalize();
-        d.dark.push_oriented_box(
-            Vec3::new(0.0, mid.y, mid.x),
-            [Vec3::X, y_axis, z_axis],
-            Vec3::new(1.15, slope_len * 0.35, 0.03),
-        );
+        push_cab_outside(&mut d, half_l, half_w, end);
     }
 
-    // Cab side windows, ventilation grilles and a livery stripe on both sides.
+    // Ventilation grilles and a livery stripe on both sides.
     for side in [-1.0_f32, 1.0] {
         let x = side * (half_w + 0.01);
-        for z in [-7.4_f32, 7.4] {
-            d.dark.push_aabb(
-                Vec3::new(x - 0.01, 2.5, z - 0.6),
-                Vec3::new(x + 0.01, 3.3, z + 0.6),
-            );
-        }
         for i in 0..5 {
             let z = -4.8 + 2.4 * i as f32;
             d.dark.push_aabb(
@@ -214,16 +246,10 @@ pub fn locomotive_data() -> VehicleData {
         );
     }
 
-    // Underfloor equipment, headlights, end gear and bogies.
+    // Underfloor equipment, end gear and bogies.
     d.dark
         .push_aabb(Vec3::new(-1.1, 0.65, -3.5), Vec3::new(1.1, BODY_FLOOR, 3.5));
     for end in [-1.0_f32, 1.0] {
-        for side in [-0.8_f32, 0.8] {
-            d.accent.push_aabb(
-                Vec3::new(side - 0.15, 1.35, end * (half_l + 0.02) - 0.02),
-                Vec3::new(side + 0.15, 1.6, end * (half_l + 0.02) + 0.02),
-            );
-        }
         push_end_gear(&mut d, half_l, end);
     }
     for z in [-LOCO_BOGIE_HALF, LOCO_BOGIE_HALF] {
@@ -234,7 +260,14 @@ pub fn locomotive_data() -> VehicleData {
 
 /// Door positions along a carriage, either way from its centre, and door width (m).
 const DOOR_Z: f32 = 11.0;
+/// The last carriage has a cab at its rear end, so the door there is further in (m).
+const TRAILER_DOOR_Z: f32 = 7.8;
 const DOOR_WIDTH: f32 = 1.2;
+
+/// Where the doors of a carriage are along it: of the driving trailer or of the others.
+fn door_zs(trailer: bool) -> [f32; 2] {
+    [-DOOR_Z, if trailer { TRAILER_DOOR_Z } else { DOOR_Z }]
+}
 
 /// Sliding door leaf of a carriage. It hangs outside the body, in front of the dark doorway.
 #[derive(Component, Debug)]
@@ -290,9 +323,9 @@ pub struct DoorPlace {
 /// The passenger doors on one side of a train standing with its head at `head_s`.
 pub fn door_places(track: &Track, head_s: f32) -> Vec<DoorPlace> {
     let mut doors = Vec::new();
-    for v in consist_vehicles().iter().skip(1) {
+    for (i, v) in consist_vehicles().iter().enumerate().skip(1) {
         let (pos, rot) = vehicle_pose(track, head_s - v.centre_offset, v.bogie_half);
-        for z in [-DOOR_Z, DOOR_Z] {
+        for z in door_zs(i == CARRIAGES) {
             doors.push(DoorPlace {
                 s: track.nearest(pos + rot * Vec3::Z * z).0,
                 inwards: z.signum(),
@@ -304,6 +337,22 @@ pub fn door_places(track: &Track, head_s: f32) -> Vec<DoorPlace> {
 
 /// Passenger carriage, 24 m, 2.9 m wide, 3.8 m above the rail head.
 pub fn carriage_data() -> VehicleData {
+    car_data(false)
+}
+
+/// The last carriage: a driving trailer, with a cab like the locomotive's at its rear end.
+pub fn trailer_data() -> VehicleData {
+    car_data(true)
+}
+
+/// Middles of the windows along a carriage, and half their width (m).
+fn window_zs(trailer: bool) -> impl Iterator<Item = f32> {
+    // The driving trailer has a door and the cab where the last two would be.
+    (0..if trailer { 6 } else { 8 }).map(|i| -9.1 + 2.6 * i as f32)
+}
+const WINDOW_HALF: f32 = 0.9;
+
+fn car_data(trailer: bool) -> VehicleData {
     let mut d = VehicleData::default();
     let (half_l, half_w) = (CARRIAGE_LENGTH / 2.0, 1.45);
     let roof = 3.8;
@@ -317,27 +366,45 @@ pub fn carriage_data() -> VehicleData {
         Vec2::new(-1.0, roof),
         Vec2::new(-half_w, 3.1),
     ];
+    let body_end = if trailer { half_l - CAB_LENGTH } else { half_l };
     d.paint
-        .push_prism(&profile, Vec3::X, Vec3::Y, Vec3::Z, -half_l, half_l);
+        .push_prism(&profile, Vec3::X, Vec3::Y, Vec3::Z, -half_l, body_end);
+    if trailer {
+        // Side profile in (z, y), extruded across x, like the locomotive.
+        let cab = [
+            Vec2::new(body_end, BODY_FLOOR),
+            Vec2::new(half_l, BODY_FLOOR),
+            Vec2::new(half_l, NOSE_BASE),
+            Vec2::new(half_l - NOSE_RAKE, CAB_ROOF),
+            Vec2::new(body_end, CAB_ROOF),
+        ];
+        d.paint
+            .push_prism(&cab, Vec3::Z, Vec3::Y, Vec3::X, -half_w, half_w);
+        push_cab_outside(&mut d, half_l, half_w, 1.0);
+    }
 
+    let doors = door_zs(trailer);
+    let half_door = DOOR_WIDTH / 2.0;
     for side in [-1.0_f32, 1.0] {
         let x = side * (half_w + 0.01);
-        for i in 0..8 {
-            let z = -9.1 + 2.6 * i as f32;
+        for z in window_zs(trailer) {
             d.dark.push_aabb(
-                Vec3::new(x - 0.01, 2.0, z - 0.9),
-                Vec3::new(x + 0.01, 3.0, z + 0.9),
+                Vec3::new(x - 0.01, 2.0, z - WINDOW_HALF),
+                Vec3::new(x + 0.01, 3.0, z + WINDOW_HALF),
             );
         }
-        for z in [-DOOR_Z, DOOR_Z] {
+        for z in doors {
             d.dark.push_aabb(
-                Vec3::new(x - 0.015, 1.1, z - 0.6),
-                Vec3::new(x + 0.015, 3.2, z + 0.6),
+                Vec3::new(x - 0.015, 1.1, z - half_door),
+                Vec3::new(x + 0.015, 3.2, z + half_door),
             );
         }
         // Stripe along the side, interrupted at the doors.
-        let (gap0, gap1) = (DOOR_Z - DOOR_WIDTH / 2.0, DOOR_Z + DOOR_WIDTH / 2.0);
-        for (z0, z1) in [(-half_l + 0.1, -gap1), (-gap0, gap0), (gap1, half_l - 0.1)] {
+        for (z0, z1) in [
+            (-half_l + 0.1, doors[0] - half_door),
+            (doors[0] + half_door, doors[1] - half_door),
+            (doors[1] + half_door, half_l - 0.1),
+        ] {
             d.accent.push_aabb(
                 Vec3::new(x - 0.015, 1.25, z0),
                 Vec3::new(x + 0.015, 1.55, z1),
@@ -492,27 +559,23 @@ pub fn spawn_vehicles(
 
     let mut add = |d: MeshData| meshes.add(d.into_mesh());
     let leaf_mesh = add(door_leaf_data(livery.doors));
-    let loco = locomotive_data();
-    let loco_handles = [
-        add(loco.paint),
-        add(loco.accent),
-        add(loco.dark),
-        add(loco.steel),
-    ];
-    let car = carriage_data();
-    let car_handles = [
-        add(car.paint),
-        add(car.accent),
-        add(car.dark),
-        add(car.steel),
-    ];
+    let mut add_all = |d: VehicleData| [d.paint, d.accent, d.dark, d.steel].map(&mut add);
+    let loco_handles = add_all(locomotive_data());
+    let car_handles = add_all(carriage_data());
+    let trailer_handles = add_all(trailer_data());
 
     let mut spawned = Vec::new();
     for (i, vehicle) in consist_vehicles().into_iter().enumerate() {
+        let trailer = i == CARRIAGES;
         let (handles, mats) = if i == 0 {
             (&loco_handles, [&loco_paint, &loco_accent, &dark, &steel])
         } else {
-            (&car_handles, [&car_paint, &car_accent, &dark, &steel])
+            let handles = if trailer {
+                &trailer_handles
+            } else {
+                &car_handles
+            };
+            (handles, [&car_paint, &car_accent, &dark, &steel])
         };
         let mut leaves = Vec::new();
         let id = commands
@@ -525,7 +588,7 @@ pub fn spawn_vehicles(
                     return; // no passenger doors on the locomotive
                 }
                 for side in [-1.0, 1.0] {
-                    for closed_z in [-DOOR_Z, DOOR_Z] {
+                    for closed_z in door_zs(trailer) {
                         let leaf = DoorLeaf { side, closed_z };
                         let door = parent.spawn((
                             Mesh3d(leaf_mesh.clone()),
@@ -861,7 +924,11 @@ mod tests {
 
     #[test]
     fn vehicle_meshes_are_valid() {
-        for (name, d) in [("loco", locomotive_data()), ("carriage", carriage_data())] {
+        for (name, d) in [
+            ("loco", locomotive_data()),
+            ("carriage", carriage_data()),
+            ("trailer", trailer_data()),
+        ] {
             for (k, m) in d.all().iter().enumerate() {
                 assert_valid(m, &format!("{name} mesh {k}"));
             }
@@ -874,7 +941,7 @@ mod tests {
         assert_valid(&data, "door leaf");
         let (lo, hi) = data.bounds();
         for side in [-1.0, 1.0] {
-            for closed_z in [-DOOR_Z, DOOR_Z] {
+            for closed_z in [-DOOR_Z, TRAILER_DOOR_Z, DOOR_Z] {
                 let leaf = DoorLeaf { side, closed_z };
                 for open in [0.0, 0.5, 1.0] {
                     let p = door_leaf_position(&leaf, open);
@@ -884,6 +951,23 @@ mod tests {
                 // Fully open, the doorway is clear.
                 let slid = (door_leaf_position(&leaf, 1.0).z - closed_z).abs();
                 assert!(slid >= DOOR_WIDTH - 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn doors_keep_clear_of_the_cab_the_windows_and_each_other() {
+        let half = DOOR_WIDTH / 2.0;
+        for trailer in [false, true] {
+            let doors = door_zs(trailer);
+            // Open, the leaves have slid away from the end and the cab.
+            let end = CARRIAGE_LENGTH / 2.0 - if trailer { CAB_LENGTH } else { 0.0 };
+            assert!(doors[1] + half < end && doors[0] - half > -CARRIAGE_LENGTH / 2.0);
+            for z in window_zs(trailer) {
+                assert!(z + WINDOW_HALF < end);
+                for d in doors {
+                    assert!((z - d).abs() >= half + WINDOW_HALF, "window {z}, door {d}");
+                }
             }
         }
     }
@@ -905,10 +989,12 @@ mod tests {
 
     #[test]
     fn carriage_dimensions() {
-        let (lo, hi) = carriage_data().bounds();
-        assert!(((hi.z - lo.z) - (CARRIAGE_LENGTH + 0.8)).abs() < 0.3);
-        assert!(hi.x - lo.x <= 3.0, "width {}", hi.x - lo.x);
-        assert!((hi.y - 4.0).abs() < 0.05, "height {}", hi.y);
+        for data in [carriage_data(), trailer_data()] {
+            let (lo, hi) = data.bounds();
+            assert!(((hi.z - lo.z) - (CARRIAGE_LENGTH + 0.8)).abs() < 0.3);
+            assert!(hi.x - lo.x <= 3.0, "width {}", hi.x - lo.x);
+            assert!((hi.y - 4.0).abs() < 0.05, "height {}", hi.y);
+        }
     }
 
     #[test]

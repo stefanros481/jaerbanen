@@ -10,10 +10,7 @@ use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Platform, Route, STATION_MATCH};
 use crate::service::{Leg, Service};
 use crate::track::Track;
-use crate::train::{
-    CARRIAGE_LENGTH, LOCO_LENGTH, Livery, SpawnedVehicle, Vehicle, spawn_vehicles, train_length,
-    vehicle_pose,
-};
+use crate::train::{Livery, SpawnedVehicle, Vehicle, spawn_vehicles, train_length, vehicle_pose};
 
 /// Rate of speeding up and slowing down (m/s^2).
 const ACCELERATION: f32 = 0.6;
@@ -398,14 +395,14 @@ fn rear_lights_data(half_length: f32) -> MeshData {
     lights_data(&[low(-1.0), low(1.0)], REAR_LIGHT_RADIUS)
 }
 
-/// The upper headlight: at the roof edge of the locomotive, on [`lamp_box_data`], and on the
-/// flat end of a carriage.
-const LOCO_TOP_LIGHT: Vec3 = Vec3::new(0.0, 3.62, LOCO_LENGTH / 2.0 - 1.3);
-const CARRIAGE_TOP_LIGHT: Vec3 = Vec3::new(0.0, 3.35, CARRIAGE_LENGTH / 2.0 + 0.02);
+/// The upper headlight, at the roof edge above the cab on [`lamp_box_data`].
+fn top_light(length: f32) -> Vec3 {
+    Vec3::new(0.0, 3.62, length / 2.0 - 1.3)
+}
 
-/// Box that carries the upper headlight on the sloping nose of the locomotive.
-fn lamp_box_data() -> MeshData {
-    let (p, half) = (LOCO_TOP_LIGHT, HEADLIGHT_RADIUS + 0.05);
+/// Box that carries the upper headlight at `p` on the sloping nose, facing -Z.
+fn lamp_box_data(p: Vec3) -> MeshData {
+    let half = HEADLIGHT_RADIUS + 0.05;
     let mut m = MeshData::default();
     m.push_aabb(
         Vec3::new(-half, p.y - half, -p.z + 0.03),
@@ -454,19 +451,19 @@ pub fn spawn_oncoming(
         let half = vehicle.length / 2.0;
         // The locomotive leads while the player is on the way out, the last carriage on the
         // way back.
-        let (top, leads, out) = if i == 0 {
-            (LOCO_TOP_LIGHT, Leg::Outbound, 0.0)
+        let (leads, out) = if i == 0 {
+            (Leg::Outbound, 0.0)
         } else if i == last {
-            (CARRIAGE_TOP_LIGHT, Leg::Return, PI)
+            (Leg::Return, PI)
         } else {
             continue;
         };
-        if i == 0 {
-            commands.entity(id).with_child((
-                Mesh3d(meshes.add(lamp_box_data().into_mesh())),
-                MeshMaterial3d(dark.clone()),
-            ));
-        }
+        let top = top_light(vehicle.length);
+        commands.entity(id).with_child((
+            Mesh3d(meshes.add(lamp_box_data(top).into_mesh())),
+            MeshMaterial3d(dark.clone()),
+            Transform::from_rotation(Quat::from_rotation_y(out)),
+        ));
         for (data, material, leg) in [
             (headlights_data(half, top), &white, leads),
             (rear_lights_data(half), &red, leads.other()),
@@ -522,8 +519,8 @@ mod tests {
     use crate::route::{ASSET_DIR, load_route};
     use crate::service::Phase;
     use crate::train::{
-        DoorLeaf, Train, animate_doors, carriage_data, consist_vehicles, locomotive_data,
-        place_vehicles, spawn_train,
+        CARRIAGE_LENGTH, DoorLeaf, LOCO_LENGTH, Train, animate_doors, carriage_data,
+        consist_vehicles, locomotive_data, place_vehicles, spawn_train, trailer_data,
     };
     use bevy::ecs::system::RunSystemOnce;
 
@@ -905,10 +902,11 @@ mod tests {
     fn lights_sit_on_the_ends_of_the_train() {
         use crate::mesh_data::test_util::assert_valid;
         let ends = [
-            (LOCO_LENGTH / 2.0, LOCO_TOP_LIGHT, locomotive_data()),
-            (CARRIAGE_LENGTH / 2.0, CARRIAGE_TOP_LIGHT, carriage_data()),
+            (LOCO_LENGTH, locomotive_data()),
+            (CARRIAGE_LENGTH, trailer_data()),
         ];
-        for (half, top, body) in ends {
+        for (length, body) in ends {
+            let (half, top) = (length / 2.0, top_light(length));
             for m in [headlights_data(half, top), rear_lights_data(half)] {
                 assert_valid(&m, "lights");
                 let (lo, hi) = m.bounds();
@@ -917,8 +915,9 @@ mod tests {
                 assert!(hi.x < 1.45 && lo.y > 1.2 && hi.y < 4.0, "{lo} {hi}");
             }
         }
-        assert_valid(&lamp_box_data(), "lamp box");
-        assert!(lamp_box_data().bounds().1.y < 4.0);
+        let lamp_box = lamp_box_data(top_light(LOCO_LENGTH));
+        assert_valid(&lamp_box, "lamp box");
+        assert!(lamp_box.bounds().1.y < 4.0);
     }
 
     /// Everything of both trains in a world without a window.
