@@ -4,7 +4,7 @@
 use bevy::app::AppExit;
 use bevy::prelude::*;
 
-use crate::physics::{DriveInput, MAX_DT, Reverser};
+use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser};
 use crate::train::Train;
 
 const THROTTLE_UP_RATE: f32 = 0.5;
@@ -95,6 +95,12 @@ impl Controls {
             -BRAKE_RELEASE_RATE
         };
         self.brake = (self.brake + brake_rate * dt).clamp(0.0, 1.0);
+
+        // Braked to a stand: close the throttle, or the train would drive off by itself
+        // as soon as the brake is released.
+        if speed.abs() < STOPPED_SPEED && self.brake > BRAKE_INTERLOCK {
+            self.throttle = 0.0;
+        }
     }
 }
 
@@ -210,6 +216,22 @@ mod tests {
         hold(&mut c, brake, 0.2, 10.0);
         assert!(c.drive_input().brake > crate::physics::BRAKE_INTERLOCK);
         assert!(c.drive_input().throttle > 0.0, "lever stays where it was");
+    }
+
+    #[test]
+    fn braking_to_a_stand_closes_the_throttle() {
+        let mut c = Controls::default();
+        hold(&mut c, up(), 1.0, 10.0);
+        let brake = Inputs {
+            brake: true,
+            ..default()
+        };
+        hold(&mut c, brake, 0.5, 0.0);
+        hold(&mut c, Inputs::default(), 2.0, 0.0);
+        assert_eq!((c.throttle, c.brake), (0.0, 0.0));
+        // Pulling away from a stand still works.
+        hold(&mut c, up(), 1.0, 0.0);
+        assert!(c.throttle > 0.4);
     }
 
     #[test]

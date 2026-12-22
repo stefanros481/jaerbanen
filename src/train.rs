@@ -8,7 +8,7 @@ use bevy::prelude::*;
 
 use crate::controls::Controls;
 use crate::mesh_data::MeshData;
-use crate::physics::{MAX_DT, step_speed};
+use crate::physics::{DriveInput, MAX_DT, step_speed};
 use crate::track::Track;
 use crate::track_mesh::{GAUGE, RAIL_TOP};
 
@@ -426,16 +426,60 @@ pub fn advance(track: &Track, head_s: f32, speed: f32, dt: f32) -> (f32, f32) {
     }
 }
 
+/// Where the head stands at the start: the tail 10 m from the buffer stop.
+pub fn start_head() -> f32 {
+    train_length() + BUFFER_MARGIN + 10.0
+}
+
+/// What happened to the train during the last simulation step.
+#[allow(dead_code)] // read by the station service
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct Step {
+    /// Simulated time (s); shorter than the frame when that exceeds `MAX_DT`.
+    pub dt: f32,
+    /// Rate at which the speed fell through driving and braking (m/s^2), without buffer impacts.
+    pub decel: f32,
+    /// The brakes brought the train to a stand in this step.
+    pub stopped: bool,
+    /// Speed of an impact with a buffer stop (m/s), only in the step it happens.
+    pub buffer_speed: Option<f32>,
+}
+
+/// Advances the train by `dt` seconds.
+pub fn step_train(track: &Track, train: &mut Train, input: &DriveInput, dt: f32) -> Step {
+    let dt = dt.clamp(0.0, MAX_DT);
+    let before = train.speed;
+    let driven = step_speed(before, input, dt);
+    let (head_s, speed) = advance(track, train.head_s, driven, dt);
+    // Pushing against a buffer the train already stands at is not another impact.
+    let hit = speed != driven && head_s != train.head_s;
+    (train.head_s, train.speed) = (head_s, speed);
+    Step {
+        dt,
+        decel: if dt > 0.0 {
+            (before.abs() - driven.abs()) / dt
+        } else {
+            0.0
+        },
+        stopped: before != 0.0 && driven == 0.0,
+        buffer_speed: hit.then_some(driven.abs()),
+    }
+}
+
 /// Steps the dynamics and moves the head of the train along the track.
 pub fn drive_train(
     time: Res<Time>,
     track: Res<Track>,
     controls: Res<Controls>,
     mut train: ResMut<Train>,
+    mut step: ResMut<Step>,
 ) {
-    let dt = time.delta_secs().min(MAX_DT);
-    let speed = step_speed(train.speed, &controls.drive_input(), dt);
-    (train.head_s, train.speed) = advance(&track, train.head_s, speed, dt);
+    *step = step_train(
+        &track,
+        &mut train,
+        &controls.drive_input(),
+        time.delta_secs(),
+    );
 }
 
 pub fn place_vehicles(
@@ -476,6 +520,30 @@ mod tests {
         let (s3, v3) = advance(&track, lo + 1.0, -20.0, 0.1);
         assert_eq!((s3, v3), (lo, 0.0));
         assert!(at_buffer_stop(&track, s3));
+    }
+
+    #[test]
+    fn buffer_hit_is_reported_once_and_not_as_braking() {
+        let track = Track::open_line(&[Vec3::ZERO, Vec3::new(0.0, 0.0, -1000.0)]);
+        let (_, hi) = head_limits(&track).unwrap();
+        let mut train = Train {
+            head_s: hi - 3.0,
+            speed: 5.0,
+        };
+        let input = DriveInput {
+            throttle: 1.0,
+            brake: 0.0,
+            emergency: false,
+            reverser: crate::physics::Reverser::Forward,
+        };
+        let steps: Vec<Step> = (0..200)
+            .map(|_| step_train(&track, &mut train, &input, 0.02))
+            .collect();
+        let hits: Vec<f32> = steps.iter().filter_map(|s| s.buffer_speed).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0] > 5.0 && hits[0] < 6.0);
+        assert!(steps.iter().all(|s| s.decel <= 0.0 && !s.stopped));
+        assert_eq!(step_train(&track, &mut train, &input, 0.0).decel, 0.0);
     }
 
     #[test]

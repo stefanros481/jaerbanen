@@ -121,9 +121,15 @@ pub fn status_text(speed: f32, controls: &Controls, view: CameraView) -> String 
             controls.brake * 100.0
         )
     };
+    let kmh = speed.abs() * 3.6;
+    // Tenths at walking pace, where releasing the brake at the right moment matters.
+    let kmh = if kmh < 9.95 {
+        format!("{kmh:>4.1}")
+    } else {
+        format!("{kmh:>4.0}")
+    };
     format!(
-        "{:>4.0} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}\nCamera   {}",
-        speed.abs() * 3.6,
+        "{kmh} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}\nCamera   {}",
         bar(controls.throttle, 10),
         controls.throttle * 100.0,
         brake,
@@ -236,6 +242,7 @@ mod tests {
         assert!(text.contains("[######----]  60%"), "{text}");
         assert!(text.contains("FWD"), "{text}");
         assert!(text.contains("Camera   CHASE"), "{text}");
+        assert!(status_text(0.5, &controls, CameraView::Chase).contains(" 1.8 km/h"));
         // Reverse speed is shown as a positive number.
         assert!(status_text(-10.0, &controls, CameraView::Chase).contains(" 36 km/h"));
     }

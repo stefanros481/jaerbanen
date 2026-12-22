@@ -27,6 +27,7 @@ fn main() {
         }))
         .init_resource::<controls::Controls>()
         .init_resource::<camera::CameraRig>()
+        .init_resource::<train::Step>()
         .add_plugins(devshot::plugin)
         .add_systems(Startup, (setup, hud::spawn_hud))
         .add_systems(
@@ -94,7 +95,7 @@ fn setup(
         &track,
     );
     // Start with the tail 10 m from the buffer stop at Stavanger S, facing Mariero.
-    let head_s = train::head_limits(&track).map_or(130.0, |(lo, _)| lo + 10.0);
+    let head_s = train::head_limits(&track).map_or(130.0, |_| train::start_head());
     let train = train::Train { head_s, speed: 0.0 };
     train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 

@@ -22,7 +22,8 @@ pub const MAX_DT: f32 = 0.05;
 /// Comfortable lateral acceleration on (canted) track, used for curve speed limits.
 pub const LATERAL_ACCEL_LIMIT: f32 = 1.5;
 /// How far ahead of the train the curve warning looks (m).
-pub const LOOKAHEAD: f32 = 150.0;
+/// Slowing from 120 to 82 km/h, a typical curve limit, takes 296 m at full service brake.
+pub const LOOKAHEAD: f32 = 300.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reverser {
