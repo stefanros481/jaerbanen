@@ -112,7 +112,20 @@ pub fn reverser_label(r: Reverser) -> &'static str {
     }
 }
 
-pub fn status_text(speed: f32, controls: &Controls, view: CameraView) -> String {
+/// "UP 8 o/oo", "DOWN 3 o/oo" or "LEVEL" for a slope seen in the direction of travel
+/// (metres of rise per metre). The font lacks the per mille sign.
+pub fn slope_text(gradient: f32) -> String {
+    let per_mille = gradient * 1000.0;
+    if per_mille.abs() < 1.0 {
+        "LEVEL".to_string()
+    } else {
+        let way = if per_mille > 0.0 { "UP" } else { "DOWN" };
+        format!("{way} {:.0} o/oo", per_mille.abs())
+    }
+}
+
+/// `gradient` is seen in the direction of travel.
+pub fn status_text(speed: f32, gradient: f32, controls: &Controls, view: CameraView) -> String {
     let brake = if controls.emergency {
         "EMERGENCY".to_string()
     } else {
@@ -130,11 +143,12 @@ pub fn status_text(speed: f32, controls: &Controls, view: CameraView) -> String 
         format!("{kmh:>4.0}")
     };
     format!(
-        "{kmh} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}\nCamera   {}",
+        "{kmh} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}\nSlope    {}\nCamera   {}",
         bar(controls.throttle, 10),
         controls.throttle * 100.0,
         brake,
         reverser_label(controls.reverser()),
+        slope_text(gradient),
         view.label(),
     )
 }
@@ -382,7 +396,7 @@ pub fn spawn_service_hud(mut commands: Commands) {
     panel(
         ServiceText::Results,
         Node {
-            top: Val::Percent(34.0),
+            top: Val::Percent(38.0),
             ..default()
         },
         20.0,
@@ -430,8 +444,6 @@ pub fn update_hud(
     mut station: Single<&mut Text, (With<StationText>, Without<WarningText>)>,
     mut warning: Single<(&mut Text, &mut TextColor), With<WarningText>>,
 ) {
-    status.0 = status_text(train.speed, &controls, rig.view);
-
     let dir = if train.speed.abs() > 0.5 {
         train.speed.signum()
     } else if controls.reverser() == Reverser::Reverse {
@@ -439,6 +451,12 @@ pub fn update_hud(
     } else {
         1.0
     };
+    status.0 = status_text(
+        train.speed,
+        train.gradient(&track) * dir,
+        &controls,
+        rig.view,
+    );
     station.0 = if let Some(service) = &service {
         service_text(service, &train)
     } else {
@@ -483,14 +501,49 @@ mod tests {
             throttle: 0.6,
             ..default()
         };
-        let text = status_text(25.0, &controls, CameraView::Chase);
+        let text = status_text(25.0, 0.0, &controls, CameraView::Chase);
         assert!(text.contains(" 90 km/h"), "{text}");
         assert!(text.contains("[######----]  60%"), "{text}");
         assert!(text.contains("FWD"), "{text}");
         assert!(text.contains("Camera   CHASE"), "{text}");
-        assert!(status_text(0.5, &controls, CameraView::Chase).contains(" 1.8 km/h"));
+        assert!(status_text(0.5, 0.0, &controls, CameraView::Chase).contains(" 1.8 km/h"));
         // Reverse speed is shown as a positive number.
-        assert!(status_text(-10.0, &controls, CameraView::Chase).contains(" 36 km/h"));
+        assert!(status_text(-10.0, 0.0, &controls, CameraView::Chase).contains(" 36 km/h"));
+    }
+
+    #[test]
+    fn slope_text_names_the_way_and_the_per_mille() {
+        assert_eq!(slope_text(0.0081), "UP 8 o/oo");
+        assert_eq!(slope_text(-0.0098), "DOWN 10 o/oo");
+        assert_eq!(slope_text(0.001), "UP 1 o/oo");
+        assert_eq!(slope_text(0.00099), "LEVEL");
+        assert_eq!(slope_text(-0.00099), "LEVEL");
+        let text = status_text(10.0, 0.008, &Controls::default(), CameraView::Chase);
+        assert!(text.contains("\nSlope    UP 8 o/oo\n"), "{text}");
+        assert!(text.is_ascii());
+    }
+
+    #[test]
+    fn slope_is_seen_in_the_direction_of_travel() {
+        use bevy::ecs::system::RunSystemOnce;
+        let shown = |speed: f32| {
+            let mut world = World::new();
+            let dir = std::path::Path::new(crate::route::ASSET_DIR);
+            world.insert_resource(crate::route::load_route(dir).unwrap().0);
+            // On the climb towards Paradis.
+            world.insert_resource(Train {
+                head_s: 1300.0,
+                speed,
+            });
+            world.init_resource::<Controls>();
+            world.init_resource::<CameraRig>();
+            world.run_system_once(spawn_hud).unwrap();
+            world.run_system_once(update_hud).unwrap();
+            let mut status = world.query_filtered::<&Text, With<StatusText>>();
+            status.single(&world).unwrap().0.clone()
+        };
+        assert!(shown(10.0).contains("Slope    UP 10 o/oo"));
+        assert!(shown(-10.0).contains("Slope    DOWN 10 o/oo"));
     }
 
     #[test]
@@ -499,7 +552,7 @@ mod tests {
             emergency: true,
             ..default()
         };
-        assert!(status_text(10.0, &controls, CameraView::Chase).contains("EMERGENCY"));
+        assert!(status_text(10.0, 0.0, &controls, CameraView::Chase).contains("EMERGENCY"));
     }
 
     #[test]
@@ -511,7 +564,7 @@ mod tests {
             CameraView::Trackside,
             CameraView::Orbit,
         ] {
-            let text = status_text(0.0, &controls, view);
+            let text = status_text(0.0, 0.0, &controls, view);
             assert!(text.contains(view.label()), "{text}");
         }
     }
@@ -525,7 +578,7 @@ mod tests {
     #[test]
     fn hud_text_is_ascii_only() {
         let controls = Controls::default();
-        assert!(status_text(12.0, &controls, CameraView::Chase).is_ascii());
+        assert!(status_text(12.0, 0.0, &controls, CameraView::Chase).is_ascii());
         for w in [
             CurveWarning::Ok,
             CurveWarning::Caution,
