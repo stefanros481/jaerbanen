@@ -30,6 +30,32 @@ def rail_graph(osm: dict, to_utm):
     return coords, adj
 
 
+def edge_speeds(osm: dict) -> dict[tuple[int, int], int]:
+    """Speed limit (km/h) per edge between neighbouring nodes, in both directions."""
+    speeds = {}
+    for el in osm["elements"]:
+        tags = el.get("tags", {})
+        if el["type"] != "way" or tags.get("railway") != "rail":
+            continue
+        limit = tags.get("maxspeed", "")
+        if limit.isdigit():
+            for a, b in zip(el["nodes"], el["nodes"][1:]):
+                speeds[a, b] = speeds[b, a] = int(limit)
+    return speeds
+
+
+def speed_limits(edges, length: float) -> list[dict]:
+    """Joins (from, to, km/h) edges in order of chainage into the fewest ranges covering
+    0..length. An edge without a limit (None) keeps the one before it."""
+    out: list[dict] = []
+    for a, _, kmh in edges:
+        if a < length and kmh is not None and (not out or out[-1]["kmh"] != kmh):
+            if out:
+                out[-1]["s1"] = round(a, 1)
+            out.append({"s0": round(a, 1) if out else 0.0, "s1": round(length, 1), "kmh": kmh})
+    return out
+
+
 def shortest_path(adj, start: int, goal, coords=None, max_turn_deg: float = 45.0):
     """Dijkstra to `goal` (a node id or a set of them); returns
     [(node, structure of the edge arriving at node)].

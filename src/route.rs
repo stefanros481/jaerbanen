@@ -32,11 +32,20 @@ pub struct Platform {
     pub outer: f32,
 }
 
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct SpeedLimit {
+    pub s0: f32,
+    pub s1: f32,
+    pub kmh: f32,
+}
+
 #[derive(Deserialize)]
 struct RouteFile {
     points: Vec<[f32; 3]>,
     stations: Vec<Station>,
     platforms: Vec<Platform>,
+    #[serde(default)]
+    speed_limits: Vec<SpeedLimit>,
 }
 
 /// Everything about the line apart from its geometry (which lives in [`Track`]).
@@ -44,6 +53,9 @@ struct RouteFile {
 pub struct Route {
     pub stations: Vec<Station>,
     pub platforms: Vec<Platform>,
+    /// In order of `s`, covering the whole line.
+    #[allow(dead_code)]
+    pub speed_limits: Vec<SpeedLimit>,
 }
 
 impl Route {
@@ -107,6 +119,7 @@ pub fn load_route(dir: &Path) -> Result<(Track, Route), String> {
     let route = Route {
         stations: file.stations,
         platforms: file.platforms,
+        speed_limits: file.speed_limits,
     };
     Ok((track, route))
 }
@@ -149,6 +162,19 @@ mod tests {
         for p in &route.platforms {
             assert!(p.s0 < p.s1 && p.inner >= 1.6 && p.outer > p.inner, "{p:?}");
         }
+    }
+
+    #[test]
+    fn real_speed_limits_cover_the_line() {
+        let (track, route) = real();
+        let kmh: Vec<f32> = route.speed_limits.iter().map(|l| l.kmh).collect();
+        assert_eq!(kmh, [40.0, 100.0]);
+        let [low, high] = route.speed_limits[..] else {
+            unreachable!()
+        };
+        assert_eq!((low.s0, low.s1), (0.0, high.s0));
+        assert!((low.s1 - 513.0).abs() < 3.0, "{low:?}");
+        assert!((high.s1 - track.length()).abs() < 1.0, "{high:?}");
     }
 
     #[test]

@@ -81,14 +81,17 @@ def build() -> None:
     h = fill_sea(fetch.dtm(e_min, n_min, cols, rows, CELL))
     grid = Grid(h, lo[0] + CELL / 2, lo[1] + CELL / 2, CELL)
 
-    # Structures (bridges, tunnels) as chainage ranges on the smoothed line.
+    # Structures (bridges, tunnels) and speed limits as chainage ranges on the smoothed line.
     dense = route.catmull_rom_open(ctrl)
     s2 = route.chainage(dense)
     ranges = []
+    edge_kmh = route.edge_speeds(rail)
+    limit_edges = []
     for (a, _), (b, kind) in zip(path, path[1:]):
+        sa, _, _ = route.project(dense, s2, frame.to_local(*coords[a]))
+        sb, _, _ = route.project(dense, s2, frame.to_local(*coords[b]))
+        limit_edges.append((sa, sb, edge_kmh.get((a, b))))
         if kind:
-            sa, _, _ = route.project(dense, s2, frame.to_local(*coords[a]))
-            sb, _, _ = route.project(dense, s2, frame.to_local(*coords[b]))
             ranges.append((kind, min(sa, sb), max(sa, sb)))
     structures = []
     for kind in ("tunnel", "bridge"):
@@ -110,6 +113,9 @@ def build() -> None:
     scale = s3[-1] / s2[-1]
     for st in structures:
         st["s0"], st["s1"] = round(st["s0"] * scale, 1), round(st["s1"] * scale, 1)
+
+    limits = route.speed_limits(
+        [(a * scale, b * scale, kmh) for a, b, kmh in limit_edges], float(s3[-1]))
 
     # Bridges keep the ground below them. Tunnels are opened up as cuttings: the one at
     # Stavanger S would otherwise hide the train at the start (user decision).
@@ -187,6 +193,7 @@ def build() -> None:
         "stations": station_list,
         "platforms": platforms,
         "structures": structures,
+        "speed_limits": limits,
     }, separators=(",", ":")))
     offset = float(np.floor(grid.h.min()))
     cm = np.round((grid.h - offset) * 100).clip(0, 65535).astype("<u2")

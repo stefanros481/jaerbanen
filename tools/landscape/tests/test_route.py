@@ -90,3 +90,15 @@ def test_shortest_path_cannot_reverse_at_a_switch():
     with pytest.raises(ValueError):
         route.shortest_path(adj, 1, 7, coords)
     assert [n for n, _ in route.shortest_path(adj, 1, 8, coords)] == [1, 2, 3, 9, 8]
+
+
+def test_speed_limits_join_edges_and_fill_gaps():
+    edges = [(0.0, 9.0, 40), (9.0, 20.0, None), (20.0, 30.0, 40), (30.0, 50.0, 100),
+             (50.0, 80.0, 100), (80.0, 90.0, 60)]
+    assert route.speed_limits(edges, 70.0) == [
+        {"s0": 0.0, "s1": 30.0, "kmh": 40}, {"s0": 30.0, "s1": 70.0, "kmh": 100}]
+
+
+def test_edge_speeds_work_both_ways():
+    way = {"type": "way", "nodes": [1, 2], "tags": {"railway": "rail", "maxspeed": "40"}}
+    assert route.edge_speeds({"elements": [way]}) == {(1, 2): 40, (2, 1): 40}

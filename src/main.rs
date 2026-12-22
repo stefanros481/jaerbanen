@@ -8,6 +8,7 @@ mod physics;
 mod route;
 mod scenery;
 mod service;
+mod signals;
 mod sound;
 mod synth;
 mod terrain;
