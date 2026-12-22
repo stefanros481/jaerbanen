@@ -552,6 +552,7 @@ pub fn spawn_scenery(
     let skyline = Skyline::from_buildings(&features.buildings, 2.0);
     let around = Surroundings {
         track,
+        second: route.second_track.as_ref(),
         platforms: &route.platforms,
         features,
         terrain,
@@ -559,6 +560,7 @@ pub fn spawn_scenery(
     };
     let placed = around.placed_posts();
     let posts = posts_data(&around, &placed);
+    let mut fixed = posts.frame.clone();
     spawn(posts.frame, &painted);
     spawn(posts.faces, &reflective);
     let mut taken = post_points(track, &placed);
@@ -567,10 +569,11 @@ pub fn spawn_scenery(
     // Without speed limits there are no boards, and an empty mesh cannot be drawn.
     if !boards.is_empty() {
         let boards = boards_data(&around, &boards);
+        fixed.append(boards.frame.clone());
         spawn(boards.frame, &painted);
         spawn(boards.faces, &reflective);
     }
-    let masts = placed_masts(&around, &taken);
+    let masts = placed_masts(&around, &taken, &fixed);
     let masts_mesh = masts_data(&around, &masts);
     spawn(masts_mesh.frame, &painted);
     spawn(masts_mesh.edges, &reflective);

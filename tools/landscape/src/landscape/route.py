@@ -112,6 +112,26 @@ def shortest_path(adj, start: int, goal, coords=None, max_turn_deg: float = 45.0
     return path[::-1]
 
 
+def second_path(osm: dict, coords, adj, own: set[int], goal: set[int]):
+    """The path of the line's second track: from the outer platform track at Stavanger (the
+    northern end of track 1) to `goal`, never touching the nodes in `own`, our track."""
+    outer = {n for el in osm["elements"]
+             if el.get("tags", {}).get("railway:track_ref") == "1" for n in el["nodes"] if n in adj}
+    free = {n: [e for e in edges if e[0] not in own] for n, edges in adj.items() if n not in own}
+    start = max(outer - own, key=lambda n: coords[n][1])
+    return shortest_path(free, start, goal - own, coords)
+
+
+def beside_line(pts: np.ndarray, line: np.ndarray, s: np.ndarray, step: float) -> np.ndarray:
+    """Control points (x, y, z) of a track along `pts` (x, z), up to the end of the dense
+    `line` (x, y, z) with chainage `s`. It gets the height of the line where that is nearest."""
+    xz = line[:, [0, 2]]
+    keep = [i for i, p in enumerate(pts) if project(xz, s, p)[0] < s[-1]]
+    ctrl = resample(pts[: keep[-1] + 1], step)
+    y = [np.interp(project(xz, s, p)[0], s, line[:, 1]) for p in ctrl]
+    return np.stack([ctrl[:, 0], y, ctrl[:, 1]], axis=1)
+
+
 def nearest_node(coords, e: float, n: float) -> int:
     return min(coords, key=lambda k: (coords[k][0] - e) ** 2 + (coords[k][1] - n) ** 2)
 

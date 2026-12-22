@@ -49,6 +49,8 @@ struct RouteFile {
     platforms: Vec<Platform>,
     #[serde(default)]
     speed_limits: Vec<SpeedLimit>,
+    #[serde(default)]
+    second_track: Vec<[f32; 3]>,
 }
 
 /// Everything about the line apart from its geometry (which lives in [`Track`]).
@@ -58,6 +60,8 @@ pub struct Route {
     pub platforms: Vec<Platform>,
     /// In order of `s`, covering the whole line.
     pub speed_limits: Vec<SpeedLimit>,
+    /// The line's other track, to the right of ours. No train runs there.
+    pub second_track: Option<Track>,
 }
 
 impl Route {
@@ -159,12 +163,16 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 pub fn load_route(dir: &Path) -> Result<(Track, Route), String> {
     let file: RouteFile =
         serde_json::from_str(&read(dir, "track.json")?).map_err(|e| format!("track.json: {e}"))?;
-    let points: Vec<Vec3> = file.points.iter().map(|p| Vec3::from_array(*p)).collect();
-    let track = Track::open_line(&points);
+    let line = |points: &[[f32; 3]]| {
+        let points: Vec<Vec3> = points.iter().map(|p| Vec3::from_array(*p)).collect();
+        Track::open_line(&points)
+    };
+    let track = line(&file.points);
     let route = Route {
         stations: file.stations,
         platforms: file.platforms,
         speed_limits: file.speed_limits,
+        second_track: (file.second_track.len() >= 2).then(|| line(&file.second_track)),
     };
     Ok((track, route))
 }
@@ -207,6 +215,40 @@ mod tests {
         for p in &route.platforms {
             assert!(p.s0 < p.s1 && p.inner >= 1.6 && p.outer > p.inner, "{p:?}");
         }
+    }
+
+    #[test]
+    fn real_second_track_runs_beside_ours() {
+        let (track, route) = real();
+        let second = route.second_track.expect("second track");
+        let mut s = 0.0;
+        while s < track.length() - 5.0 {
+            let p = track.position(s);
+            let (s2, out) = second.nearest(p);
+            // Ours lies to its left, and both on the same bed.
+            assert!((-16.6..-4.0).contains(&out), "{out} m at {s}");
+            assert!((second.position(s2).y - p.y).abs() < 0.05, "height at {s}");
+            assert!(second.tangent(s2).dot(track.tangent(s)) > 0.95, "{s}");
+            s += 5.0;
+        }
+        let end = track.position(track.length());
+        assert!(second.position(second.length()).distance(end) < 7.0);
+        let mut s2 = 5.0;
+        while s2 < second.length() - 5.0 {
+            assert!(second.curve_radius(s2) > 100.0, "curve at {s2}");
+            s2 += 5.0;
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_second_track_loads() {
+        let dir = std::env::temp_dir().join(format!("train_sim_single_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = r#"{"points":[[0,0,0],[0,0,-100]],"stations":[],"platforms":[]}"#;
+        std::fs::write(dir.join("track.json"), json).unwrap();
+        let loaded = load_route(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(loaded.unwrap().1.second_track.is_none());
     }
 
     #[test]

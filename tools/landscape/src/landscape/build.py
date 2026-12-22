@@ -122,6 +122,12 @@ def build() -> None:
     bridges = [(st["s0"], st["s1"]) for st in structures if st["kind"] == "bridge"]
     grid = carve(grid, dense_xz, s3, dense3[:, 1], bridges, CARVE_INNER, CARVE_OUTER, BED_DROP)
 
+    # The other track of the line, on the same bed.
+    second = route.second_path(rail, coords, adj, {n for n, _ in path}, goal)
+    raw2 = np.array([frame.to_local(*coords[n]) for n, _ in second])
+    ctrl2 = route.beside_line(
+        route.smooth(route.resample(raw2, 2.0), 10), dense3, s3, CTRL_STEP)
+
     station_list = []
     for name, p in stations:
         s, d, _ = route.project(dense_xz, s3, frame.to_local(*p))
@@ -189,6 +195,7 @@ def build() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "track.json").write_text(json.dumps({
         "points": np.round(ctrl3, 3).tolist(),
+        "second_track": np.round(ctrl2, 3).tolist(),
         "length": round(float(s3[-1]), 2),
         "stations": station_list,
         "platforms": platforms,

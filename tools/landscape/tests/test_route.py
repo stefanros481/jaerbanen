@@ -102,3 +102,30 @@ def test_speed_limits_join_edges_and_fill_gaps():
 def test_edge_speeds_work_both_ways():
     way = {"type": "way", "nodes": [1, 2], "tags": {"railway": "rail", "maxspeed": "40"}}
     assert route.edge_speeds({"elements": [way]}) == {(1, 2): 40, (2, 1): 40}
+
+
+def test_second_path_keeps_off_our_track():
+    # Our track 1-2-3-4 and the second one 11-12-13-14 beside it, with a crossover 12-3 that
+    # would be shorter.
+    coords = {k: (0.0, -100.0 * k) for k in (1, 2, 3, 4)}
+    coords |= {10 + k: (5.0 + (k == 3) * 30, -100.0 * k) for k in (1, 2, 3, 4)}
+    way = lambda ref, *nodes: {"type": "way", "nodes": list(nodes), "tags": {"railway:track_ref": ref}}
+    osm = {"elements": [way("2", 1, 2, 3, 4), way("1", 12, 11), way("1", 12, 13, 14), way("3", 12, 3)]}
+    adj = {}
+    for el in osm["elements"]:
+        for a, b in zip(el["nodes"], el["nodes"][1:]):
+            d = float(np.hypot(*np.subtract(coords[a], coords[b])))
+            adj.setdefault(a, []).append((b, d, None))
+            adj.setdefault(b, []).append((a, d, None))
+    path = route.second_path(osm, coords, adj, {1, 2, 3, 4}, {4, 14})
+    assert [n for n, _ in path] == [11, 12, 13, 14]
+
+
+def test_beside_line_follows_its_height_and_length():
+    line = np.array([[0.0, 1.0, 0.0], [0.0, 3.0, -100.0], [0.0, 3.0, -200.0]])
+    s = route.chainage(line)
+    pts = np.stack([np.full(151, 5.0), -np.arange(-20.0, 282.0, 2.0)], axis=1)
+    ctrl = route.beside_line(pts, line, s, 20.0)
+    assert np.allclose(ctrl[0], [5, 1, 20])  # level before the line starts
+    assert abs(ctrl[-1, 2] + 200) <= 2.0 and np.allclose(ctrl[:, 0], 5)
+    assert np.allclose(ctrl[:, 1], np.interp(-ctrl[:, 2], [0, 100], [1, 3]), atol=1e-3)

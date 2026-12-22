@@ -37,9 +37,6 @@ const ARM_WIDTH: f32 = 0.5;
 /// Dark edge around the white face, which keeps it visible against pale buildings (m).
 const ARM_EDGE: f32 = 0.07;
 
-/// Distances from which a driver should see the post (m).
-const SIGHT_DISTANCES: [f32; 3] = [50.0, 100.0, 150.0];
-
 /// A change of slope. Slopes are seen by the driver: positive is uphill.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GradientPost {
@@ -108,42 +105,38 @@ fn arm_step(slope: f32) -> i32 {
     if slope < 0.0 { -steps } else { steps }
 }
 
-/// Where the arms meet the post.
-fn pivot(track: &Track, s: f32, side: f32) -> Vec3 {
-    track.position(s) + track.right(s) * (LATERAL * side) + Vec3::Y * (RAIL_TOP + PIVOT_HEIGHT)
+/// Where the arms meet the post at `s`, `lateral` metres to the right of the centreline
+/// (negative to the left).
+fn pivot(track: &Track, s: f32, lateral: f32) -> Vec3 {
+    track.position(s) + track.right(s) * lateral + Vec3::Y * (RAIL_TOP + PIVOT_HEIGHT)
 }
 
 impl Surroundings<'_> {
-    /// Number of [`SIGHT_DISTANCES`], in both directions, from which the post is hidden.
-    fn hidden_views(&self, s: f32, side: f32) -> usize {
-        let eyes: Vec<f32> = SIGHT_DISTANCES
-            .iter()
-            .flat_map(|d| [s - d, s + d])
-            .collect();
-        self.hidden_from(&eyes, pivot(self.track, s, side))
-    }
-
-    /// The side of the track where a post at `s` can stand and is seen best, if any;
-    /// the right when both are equal.
-    fn best_side(&self, s: f32) -> Option<f32> {
-        [1.0, -1.0]
+    /// Where a post at `s` can stand, in metres to the right of the centreline: on the left
+    /// if possible, otherwise on the right, beyond the second track where there is one.
+    fn post_place(&self, s: f32) -> Option<f32> {
+        let second = self.second.map_or(0.0, |second| {
+            let p = self.track.position(s);
+            -second.nearest(p).1
+        });
+        [-LATERAL, second + LATERAL]
             .into_iter()
-            .filter(|&side| self.is_free(s, side, pivot(self.track, s, side)))
-            .min_by_key(|&side| self.hidden_views(s, side))
+            .find(|&lateral| self.is_free(s, lateral.signum(), pivot(self.track, s, lateral)))
     }
 
-    /// The posts of the line that have a place to stand, each with its side of the track.
+    /// The posts of the line that have a place to stand, each with its distance to
+    /// the right of the centreline (negative to the left).
     pub fn placed_posts(&self) -> Vec<(GradientPost, f32)> {
         gradient_posts(self.track)
             .into_iter()
-            .filter_map(|post| Some((post, self.best_side(post.s)?)))
+            .filter_map(|post| Some((post, self.post_place(post.s)?)))
             .collect()
     }
 }
 
 /// Where the given posts stand, at the height of their arms.
 pub fn post_points(track: &Track, posts: &[(GradientPost, f32)]) -> Vec<Vec3> {
-    let at = |(post, side): &(GradientPost, f32)| pivot(track, post.s, *side);
+    let at = |(post, lateral): &(GradientPost, f32)| pivot(track, post.s, *lateral);
     posts.iter().map(at).collect()
 }
 
@@ -158,8 +151,8 @@ pub struct PostsData {
 }
 
 /// Adds one post with its two arms, standing on the terrain.
-fn push_post(m: &mut PostsData, post: &GradientPost, side: f32, track: &Track, ground: f32) {
-    let top = pivot(track, post.s, side);
+fn push_post(m: &mut PostsData, post: &GradientPost, lateral: f32, track: &Track, ground: f32) {
+    let top = pivot(track, post.s, lateral);
     let t = track.tangent(post.s);
     let along = Vec3::new(t.x, 0.0, t.z).normalize();
     // Each arm points to the right of the driver it is for, and faces that driver.
@@ -181,10 +174,10 @@ fn push_post(m: &mut PostsData, post: &GradientPost, side: f32, track: &Track, g
 /// The given posts, as placed by [`Surroundings::placed_posts`].
 pub fn posts_data(around: &Surroundings, posts: &[(GradientPost, f32)]) -> PostsData {
     let mut m = PostsData::default();
-    for &(post, side) in posts {
-        let p = pivot(around.track, post.s, side);
+    for &(post, lateral) in posts {
+        let p = pivot(around.track, post.s, lateral);
         let ground = around.terrain.height_at(p.x, p.z);
-        push_post(&mut m, &post, side, around.track, ground);
+        push_post(&mut m, &post, lateral, around.track, ground);
     }
     m.frame.fill_color(srgb(0.16, 0.16, 0.18));
     m
@@ -193,11 +186,14 @@ pub fn posts_data(around: &Surroundings, posts: &[(GradientPost, f32)]) -> Posts
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lineside::test_util::with_real;
+    use crate::lineside::test_util::{assert_off_second_track, with_real};
     use crate::mesh_data::test_util::assert_valid;
     use crate::route::{Features, Platform};
     use crate::scenery::Skyline;
     use crate::terrain::Terrain;
+
+    /// Distances from which a driver should see the post (m).
+    const SIGHT_DISTANCES: [f32; 3] = [50.0, 100.0, 150.0];
 
     /// Straight line heading -Z over the given (distance, height) corners.
     fn line(corners: &[(f32, f32)]) -> Track {
@@ -268,23 +264,30 @@ mod tests {
         with_real(|around, _| {
             let placed = around.placed_posts();
             assert_eq!(placed.len(), gradient_posts(around.track).len());
-            for (post, side) in placed {
-                let s = post.s;
-                assert_eq!(around.hidden_views(s, side), 0, "hidden at {s}");
+            for (post, lateral) in placed {
+                let (s, side) = (post.s, lateral.signum());
+                // In view of the drivers of both directions.
+                let eyes: Vec<f32> = SIGHT_DISTANCES
+                    .iter()
+                    .flat_map(|d| [s - d, s + d])
+                    .collect();
+                let hidden = around.hidden_from(&eyes, pivot(around.track, s, lateral));
+                assert_eq!(hidden, 0, "hidden at {s}");
                 let on_platform =
                     |p: &Platform| p.side == side && (p.s0 - 1.0..p.s1 + 1.0).contains(&s);
                 assert!(!around.platforms.iter().any(on_platform), "platform at {s}");
 
-                let p = pivot(around.track, s, side);
+                let p = pivot(around.track, s, lateral);
                 let ground = around.terrain.height_at(p.x, p.z);
                 let mut m = PostsData::default();
-                push_post(&mut m, &post, side, around.track, ground);
+                push_post(&mut m, &post, lateral, around.track, ground);
                 assert!(m.frame.bounds().0.y < ground, "floating at {s}");
                 // The train is 1.5 m wide on each side; curves add well under a metre.
                 let (centre, right) = (around.track.position(s), around.track.right(s));
                 for v in m.frame.positions.iter().chain(&m.faces.positions) {
                     let out = (Vec3::from_array(*v) - centre).dot(right) * side;
                     assert!(out > 2.5, "{out} m from the centreline at {s}");
+                    assert_off_second_track(around, Vec3::from_array(*v));
                 }
             }
         });
@@ -294,26 +297,20 @@ mod tests {
     #[test]
     fn real_posts_stay_where_they_are() {
         let expected = [
-            (270.4, 1.0),
-            (580.9, 1.0),
-            (781.3, 1.0),
-            (961.6, 1.0),
-            (1111.8, 1.0),
-            (1332.2, -1.0),
-            (1532.5, -1.0),
-            (1712.8, 1.0),
-            (1923.1, 1.0),
-            (2393.9, 1.0),
-            (2544.1, 1.0),
-            (2954.8, 1.0),
-            (3205.2, -1.0),
+            270.4, 580.9, 781.3, 961.6, 1111.8, 1332.2, 1532.5, 1712.8, 1923.1, 2393.9, 2544.1,
+            2954.8, 3205.2,
         ];
         with_real(|around, _| {
             let placed = around.placed_posts();
             assert_eq!(placed.len(), expected.len());
-            for ((post, side), (s, expected_side)) in placed.into_iter().zip(expected) {
+            for ((post, lateral), s) in placed.into_iter().zip(expected) {
                 assert!((post.s - s).abs() < 0.1, "{post:?} at {s}");
-                assert_eq!(side, expected_side, "at {s}");
+                // Beside the bridge the ground on the left is too low.
+                if s == 2954.8 {
+                    assert!((9.0..9.6).contains(&lateral), "{lateral} at {s}");
+                } else {
+                    assert_eq!(lateral, -LATERAL, "at {s}");
+                }
             }
         });
     }
@@ -334,15 +331,16 @@ mod tests {
         let sides = |platforms: &[Platform]| {
             let around = Surroundings {
                 track: &track,
+                second: None,
                 platforms,
                 features: &features,
                 terrain: &terrain,
                 skyline: &skyline,
             };
-            around.best_side(500.0)
+            around.post_place(500.0).map(f32::signum)
         };
-        assert_eq!(sides(&[]), Some(1.0));
-        assert_eq!(sides(&[platform(1.0)]), Some(-1.0));
+        assert_eq!(sides(&[]), Some(-1.0));
+        assert_eq!(sides(&[platform(-1.0)]), Some(1.0));
         assert_eq!(sides(&[platform(1.0), platform(-1.0)]), None);
     }
 
@@ -355,13 +353,13 @@ mod tests {
             back: -0.003,
         };
         let mut m = PostsData::default();
-        push_post(&mut m, &post, 1.0, &track, 0.0);
+        push_post(&mut m, &post, LATERAL, &track, 0.0);
         m.frame.fill_color(srgb(0.1, 0.1, 0.1));
         assert_valid(&m.frame, "post frame");
         assert_valid(&m.faces, "post faces");
 
         // Six faces of four vertices per arm; the onward arm comes first.
-        let top = pivot(&track, 500.0, 1.0);
+        let top = pivot(&track, 500.0, LATERAL);
         let middle = |arm: usize| {
             let v = &m.faces.positions[arm * 24..(arm + 1) * 24];
             v.iter().map(|p| Vec3::from_array(*p)).sum::<Vec3>() / 24.0 - top

@@ -16,6 +16,9 @@ const WARNING_DISTANCE: f32 = 487.0;
 
 /// Distance of the pole from the centreline (m).
 const LATERAL: f32 = 4.5;
+/// Distance between the poles of two boards at the same change of limit (m). Closer than
+/// this, the outer one would cover the signal at 640 m.
+const SIDE_BY_SIDE: f32 = 5.0;
 /// Lowest part of the triangle above the rails (m).
 const BOTTOM: f32 = 2.2;
 /// Side of the triangle (m).
@@ -80,11 +83,20 @@ pub fn placed_boards(
 ) -> Vec<(Board, Spot)> {
     let on_line = |b: &Board| (0.0..around.track.length()).contains(&b.s);
     let height = BOTTOM + SIDE / 2.0;
-    speed_boards(limits)
-        .into_iter()
-        .filter(on_line)
-        .filter_map(|b| Some((b, around.best_spot(b.s, b.dir, LATERAL, height, taken)?)))
-        .collect()
+    let mut placed: Vec<(Board, Spot)> = Vec::new();
+    for b in speed_boards(limits).into_iter().filter(on_line) {
+        // A change of limit has a board for each direction: they stand side by side, as
+        // one behind the other could not be seen.
+        let shared = placed.iter().any(|(other, _)| other.s == b.s);
+        let lateral = if shared {
+            LATERAL + SIDE_BY_SIDE
+        } else {
+            LATERAL
+        };
+        let spot = around.best_spot(b.s, b.dir, lateral, height, taken);
+        placed.extend(spot.map(|spot| (b, spot)));
+    }
+    placed
 }
 
 /// Where the given boards stand.
@@ -313,6 +325,10 @@ mod tests {
                 ]
             );
             assert!((boards[1].0.s - 1000.0).abs() < 5.0);
+            let points = board_points(around.track, &boards);
+            for (i, p) in points.iter().enumerate() {
+                assert!(points[..i].iter().all(|q| p.distance(*q) >= SPACING - 0.01));
+            }
             for (board, spot) in &boards {
                 let m = boards_data(around, &[(*board, *spot)]);
                 assert_valid(&m.frame, "board frame");
@@ -320,7 +336,7 @@ mod tests {
                 assert_eq!(m.frame.colors.len(), m.frame.positions.len());
                 assert_eq!(m.faces.colors.len(), m.faces.positions.len());
                 assert_well_placed(around, spot, board.s, &[&m.frame, &m.faces]);
-                assert_eq!(spot.side, board.dir, "not on the driver's right: {spot:?}");
+                assert_eq!(spot.side, -1.0, "not on the left: {spot:?}");
                 let foot = spot.view(around.track).origin;
                 assert!(taken.iter().all(|p| p.xz().distance(foot.xz()) >= SPACING));
                 // The face is on the driver's side of the back.

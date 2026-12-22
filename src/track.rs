@@ -2,7 +2,7 @@
 //! pre-sampled into an arc-length table so position/tangent can be queried by distance `s`
 //! (metres). On an open line `s` runs from 0 (first control point) to `length()`.
 
-use bevy::math::Vec3;
+use bevy::math::{Vec3, Vec3Swizzles};
 use bevy::prelude::Resource;
 
 const SAMPLES_PER_SEGMENT: usize = 64;
@@ -131,6 +131,23 @@ impl Track {
     /// Horizontal unit vector pointing to the right of the direction of travel.
     pub fn right(&self, s: f32) -> Vec3 {
         self.tangent(s).cross(Vec3::Y).normalize_or_zero()
+    }
+
+    /// The place on the centreline that is nearest to `p` seen from above: its distance along
+    /// the track, and how far to the right of it `p` lies (negative to the left). Beyond the
+    /// end of an open line that is the end itself.
+    pub fn nearest(&self, p: Vec3) -> (f32, f32) {
+        let away = |i: usize| self.table[i].1.xz().distance_squared(p.xz());
+        let closest = |it: &mut dyn Iterator<Item = usize>| {
+            it.min_by(|&a, &b| away(a).total_cmp(&away(b))).unwrap_or(0)
+        };
+        let last = self.table.len() - 1;
+        let coarse = closest(&mut (0..=last).step_by(SAMPLES_PER_SEGMENT));
+        let around = coarse.saturating_sub(SAMPLES_PER_SEGMENT)..=coarse + SAMPLES_PER_SEGMENT;
+        let near = closest(&mut around.filter(|&i| i <= last));
+        let s = self.table[near].0 + (p - self.table[near].1).dot(self.tangent(self.table[near].0));
+        let s = self.wrap(s);
+        (s, (p - self.position(s)).dot(self.right(s)))
     }
 
     /// Radius of curvature in metres at distance `s` (circumradius of the points at
@@ -355,6 +372,26 @@ mod tests {
                 < 1e-2
         );
         assert!(track.tangent(-5.0).dot(Vec3::NEG_Z) > 0.999);
+    }
+
+    #[test]
+    fn nearest_undoes_position_and_right() {
+        let track = Track::open_line(&[
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, -100.0),
+            Vec3::new(20.0, 2.0, -200.0),
+            Vec3::new(60.0, 2.0, -290.0),
+        ]);
+        for k in 0..60 {
+            let (s, out) = (5.0 * k as f32, (k % 7) as f32 * 3.0 - 9.0);
+            let (s2, out2) = track.nearest(track.position(s) + track.right(s) * out);
+            assert!(
+                (s2 - s).abs() < 0.3 && (out2 - out).abs() < 0.05,
+                "{s}: {s2} {out2}"
+            );
+        }
+        // Beyond the start.
+        assert_eq!(track.nearest(Vec3::new(3.0, 0.0, 40.0)).0, 0.0);
     }
 
     #[test]
