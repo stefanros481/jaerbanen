@@ -35,7 +35,7 @@ A red signal moves the meeting. With the one at 2,700 m held, the +180 train pas
 - **Room between the trains:** the tracks are at least 4.16 m apart (*measured*) and trains are 3 m wide, which leaves just over 1 m. A test checks this along the whole line, curves included.
 
 ## What it sounds like
-- **Rolling and motor** from the existing sounds, louder as it comes closer, with the pitch dropping as it passes (about 18% higher before and 14% lower after at 100 + 90 km/h).
+- **Rolling and motor** from the existing sounds, louder as it comes closer, with the pitch dropping as it passes (about 18% higher before and 13% lower after at 100 + 90 km/h).
 - **A rush of air** when the fronts meet, new and generated, stronger at higher closing speed. After it, the wheels beside you until the rear has passed: about 2.3 s in the cab at full speed.
 - Muffled in the cab like other outside sounds, and quiet at a standstill.
 - The total volume must stay within what the output can take, now with two trains. There is a test for that today, and it is extended.
