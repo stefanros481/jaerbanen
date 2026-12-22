@@ -10,7 +10,7 @@ from shapely.ops import substring, unary_union
 
 from . import features, fetch, route
 from .geo import Frame, to_utm, to_wgs
-from .terrain import Grid, carve, fill_sea
+from .terrain import Bed, Grid, carve, fill_sea
 
 OUT = Path(__file__).resolve().parents[4] / "assets" / "stavanger_mariero"
 RAIL_BBOX = (58.920, 5.720, 58.972, 5.770)  # south, west, north, east
@@ -22,6 +22,8 @@ BEYOND_MARIERO = 250.0
 MAX_GRADE = 0.025
 PROFILE_WINDOW = 200.0
 CARVE_INNER, CARVE_OUTER, BED_DROP = 5.0, 22.0, 0.03
+ROAD_GAP = 2.5  # roads end this far from the centre of the second track
+TREE_GAP = 5.0  # no trees closer than this to it
 STRUCTURE_MARGIN = 20.0
 
 
@@ -120,13 +122,25 @@ def build() -> None:
     # Bridges keep the ground below them. Tunnels are opened up as cuttings: the one at
     # Stavanger S would otherwise hide the train at the start (user decision).
     bridges = [(st["s0"], st["s1"]) for st in structures if st["kind"] == "bridge"]
-    grid = carve(grid, dense_xz, s3, dense3[:, 1], bridges, CARVE_INNER, CARVE_OUTER, BED_DROP)
-
     # The other track of the line, on the same bed.
     second = route.second_path(rail, coords, adj, {n for n, _ in path}, goal)
     raw2 = np.array([frame.to_local(*coords[n]) for n, _ in second])
     ctrl2 = route.beside_line(
         route.smooth(route.resample(raw2, 2.0), 10), dense3, s3, CTRL_STEP)
+    dense_second = route.catmull_rom_open(ctrl2)
+    s_second = route.chainage(dense_second)
+    second_xz = dense_second[:, [0, 2]]
+
+    def on_second(s):
+        """Chainage on the second track beside `s` on ours."""
+        at = [np.interp(s, s3, dense_xz[:, k]) for k in (0, 1)]
+        return route.project(second_xz, s_second, at)[0]
+
+    second_bridges = [(on_second(a), on_second(b)) for a, b in bridges]
+    grid = carve(grid, [
+        Bed(dense_xz, s3, dense3[:, 1], bridges),
+        Bed(second_xz, s_second, dense_second[:, 1], second_bridges),
+    ], CARVE_INNER, CARVE_OUTER, BED_DROP)
 
     station_list = []
     for name, p in stations:
@@ -135,23 +149,13 @@ def build() -> None:
             station_list.append({"name": name, "s": round(s, 1)})
     station_list.sort(key=lambda st: st["s"])
 
-    platforms = []
+    platforms, other_platforms = [], []
     for tags, poly in features.polygons(rail, frame, to_utm, lambda t: t.get("railway") == "platform"):
         pts = np.asarray(poly.exterior.coords)
-        proj = [route.project(dense_xz, s3, p) for p in pts]
-        dists = np.array([d for _, d, _ in proj])
-        if dists.min() > 6.0:
-            continue  # serves another track
-        sides = [side for _, d, side in proj]
-        side = 1.0 if np.mean(sides) > 0 else -1.0
-        inner = max(1.65, float(dists.min()))
-        platforms.append({
-            "s0": round(min(s for s, _, _ in proj), 1),
-            "s1": round(max(s for s, _, _ in proj), 1),
-            "side": side,
-            "inner": round(inner, 2),
-            "outer": round(float(min(dists.max(), inner + 12.0)), 2),
-        })
+        if (p := route.platform_beside(pts, dense_xz, s3)):
+            platforms.append(p)
+        elif (p := route.platform_beside(pts, second_xz, s_second)):
+            other_platforms.append(p)  # chainage along the second track; no stop of ours
 
     platforms = route.dedupe_platforms(platforms)
 
@@ -180,16 +184,30 @@ def build() -> None:
 
     # Also after the trees, for the same reason as the streets below.
     houses = features.clear_platforms(
-        houses, [features.platform_polygon(dense_xz, s3, p) for p in platforms])
+        houses, [features.platform_polygon(dense_xz, s3, p) for p in platforms]
+        + [features.platform_polygon(second_xz, s_second, p) for p in other_platforms])
 
     # Streets that run above an opened-up tunnel would hang down the cutting walls.
     # (After the trees, so that these stay the same and keep clear of the old streets.)
-    s_flat = line.length / float(s3[-1])
-    cut = unary_union([
-        substring(line, st["s0"] * s_flat, st["s1"] * s_flat).buffer(CARVE_OUTER, cap_style="flat")
-        for st in structures if st["kind"] == "tunnel"
-    ])
-    streets = features.clip_roads(streets, cut)
+    second_line = LineString(second_xz)
+    cuts = []
+    for st in structures:
+        if st["kind"] == "tunnel":
+            for whole, a, b, length in (
+                (line, st["s0"], st["s1"], s3[-1]),
+                (second_line, on_second(st["s0"]), on_second(st["s1"]), s_second[-1]),
+            ):
+                flat = whole.length / float(length)
+                part = substring(whole, a * flat, b * flat)
+                cuts.append(part.buffer(CARVE_OUTER, cap_style="flat"))
+    # Streets also end at the second track, but go on under its bridges.
+    under = unary_union([
+        substring(second_line, a, b).buffer(2 * ROAD_GAP) for a, b in second_bridges])
+    cuts.append(second_line.buffer(ROAD_GAP).difference(under))
+    streets = features.clip_roads(streets, unary_union(cuts))
+
+    # Last of all, so that every other tree stays where it is.
+    forest = features.clear_trees(forest, second_line, TREE_GAP)
 
     # Write.
     OUT.mkdir(parents=True, exist_ok=True)
@@ -199,6 +217,7 @@ def build() -> None:
         "length": round(float(s3[-1]), 2),
         "stations": station_list,
         "platforms": platforms,
+        "other_platforms": other_platforms,
         "structures": structures,
         "speed_limits": limits,
     }, separators=(",", ":")))
@@ -225,6 +244,6 @@ def build() -> None:
     print(f"route {s3[-1]:.0f} m, {len(ctrl3)} control points, "
           f"height {y.min():.1f}..{y.max():.1f} m")
     print("stations:", ", ".join(f"{st['name']} @ {st['s']:.0f} m" for st in station_list))
-    print(f"platforms {len(platforms)}, structures {structures}")
+    print(f"platforms {len(platforms)} + {len(other_platforms)}, structures {structures}")
     print(f"terrain {cols}x{rows} cells, {h.min():.1f}..{h.max():.1f} m")
     print(f"lakes {len(lakes)}, buildings {len(houses)}, roads {len(streets)}, trees {len(forest)}")

@@ -129,3 +129,13 @@ def test_beside_line_follows_its_height_and_length():
     assert np.allclose(ctrl[0], [5, 1, 20])  # level before the line starts
     assert abs(ctrl[-1, 2] + 200) <= 2.0 and np.allclose(ctrl[:, 0], 5)
     assert np.allclose(ctrl[:, 1], np.interp(-ctrl[:, 2], [0, 100], [1, 3]), atol=1e-3)
+
+
+def test_platform_beside_measures_from_the_line_it_serves():
+    z = np.linspace(0, -200, 101)
+    line = np.stack([np.zeros_like(z), z], axis=1)
+    outline = [(8.0, -40.0), (14.0, -40.0), (14.0, -140.0), (8.0, -140.0)]
+    assert route.platform_beside(outline, line, -z) is None
+    other = line + [16.0, 0.0]
+    assert route.platform_beside(outline, other, -z) == {
+        "s0": 40.0, "s1": 140.0, "side": -1.0, "inner": 2.0, "outer": 8.0}

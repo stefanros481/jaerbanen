@@ -33,6 +33,8 @@ pub struct Surroundings<'a> {
     pub track: &'a Track,
     pub second: Option<&'a Track>,
     pub platforms: &'a [Platform],
+    /// Platforms along the second track.
+    pub other_platforms: &'a [Platform],
     pub features: &'a Features,
     pub terrain: &'a Terrain,
     pub skyline: &'a Skyline,
@@ -113,8 +115,14 @@ impl Surroundings<'_> {
         });
         let tree = |t: &[f32; 5]| at.distance(Vec2::new(t[0], t[1])) < TREE_SPREAD * t[3] + 0.5;
         let on_second = self.second.is_some_and(|second| {
-            let nearest = second.position(second.nearest(p).0);
-            nearest.xz().distance(at) < SECOND_TRACK_CLEARANCE
+            let (s2, out) = second.nearest(p);
+            let platform = |pl: &Platform| {
+                pl.side == out.signum()
+                    && out.abs() < pl.outer + 1.0
+                    && (pl.s0 - 3.0..pl.s1 + 3.0).contains(&s2)
+            };
+            second.position(s2).xz().distance(at) < SECOND_TRACK_CLEARANCE
+                || self.other_platforms.iter().any(platform)
         });
         GROUND_RANGE.contains(&(self.terrain.height_at(p.x, p.z) - bed))
             && !on_second
@@ -215,6 +223,7 @@ pub mod test_util {
                 track: &track,
                 second: route.second_track.as_ref(),
                 platforms: &route.platforms,
+                other_platforms: &route.other_platforms,
                 terrain: &Terrain::load(dir).expect("terrain"),
                 skyline: &Skyline::from_buildings(&features.buildings, 2.0),
                 features: &features,

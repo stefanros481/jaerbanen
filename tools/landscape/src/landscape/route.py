@@ -221,6 +221,23 @@ def profile(s: np.ndarray, ground: np.ndarray, structure: np.ndarray, window_m: 
     return cap_grade(out, np.diff(s), grade)
 
 
+def platform_beside(pts, line_xz: np.ndarray, s: np.ndarray) -> dict | None:
+    """Extent of a platform outline along and beside a line; None if the platform is more than
+    6 m away and so serves another track."""
+    proj = [project(line_xz, s, p) for p in pts]
+    dists = np.array([d for _, d, _ in proj])
+    if dists.min() > 6.0:
+        return None
+    inner = max(1.65, float(dists.min()))
+    return {
+        "s0": round(min(s for s, _, _ in proj), 1),
+        "s1": round(max(s for s, _, _ in proj), 1),
+        "side": 1.0 if np.mean([side for _, _, side in proj]) > 0 else -1.0,
+        "inner": round(inner, 2),
+        "outer": round(float(min(dists.max(), inner + 12.0)), 2),
+    }
+
+
 def dedupe_platforms(platforms: list[dict]) -> list[dict]:
     """Of platforms on the same side whose chainage ranges overlap, keeps the one whose edge
     is nearest the track (the others belong to neighbouring tracks)."""

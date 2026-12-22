@@ -50,19 +50,20 @@ def smoothstep(t):
     return t * t * (3 - 2 * t)
 
 
-def carve(grid: Grid, dense_xz: np.ndarray, dense_s: np.ndarray, dense_y: np.ndarray,
-          skip: list[tuple[float, float]], inner: float, outer: float, bed_drop: float) -> Grid:
-    """Flattens the ground to the trackbed within `inner` metres of the centreline and blends
-    back to the natural ground by `outer` metres. Chainage ranges in `skip` (bridges,
-    tunnels) are left untouched."""
-    xs, zs = grid.centres()
-    h = grid.h.copy()
-    # Coarse filter: cells within `outer` of any dense point (dense spacing << cell size).
-    lo = dense_xz.min(0) - outer
-    hi = dense_xz.max(0) + outer
-    cand = np.nonzero((xs >= lo[0]) & (xs <= hi[0]) & (zs >= lo[1]) & (zs <= hi[1]))
-    px, pz = xs[cand], zs[cand]
-    a, b = dense_xz[:-1], dense_xz[1:]
+@dataclass
+class Bed:
+    """A dense line (x, z) with its chainage and heights. The ground is left untouched in the
+    chainage ranges in `skip` (bridges)."""
+
+    xz: np.ndarray
+    s: np.ndarray
+    y: np.ndarray
+    skip: list[tuple[float, float]]
+
+
+def _nearest(px: np.ndarray, pz: np.ndarray, bed: Bed) -> tuple[np.ndarray, np.ndarray]:
+    """Distance to the line and chainage of the nearest place on it, for every point."""
+    a, b = bed.xz[:-1], bed.xz[1:]
     ab = b - a
     abl = np.maximum((ab * ab).sum(1), 1e-12)
     best_d = np.full(px.shape, np.inf)
@@ -79,14 +80,32 @@ def carve(grid: Grid, dense_xz: np.ndarray, dense_s: np.ndarray, dense_y: np.nda
         dj = d[np.arange(len(j)), j]
         better = dj < best_d
         seg = k + j
-        sj = dense_s[seg] + t[np.arange(len(j)), j] * (dense_s[seg + 1] - dense_s[seg])
+        sj = bed.s[seg] + t[np.arange(len(j)), j] * (bed.s[seg + 1] - bed.s[seg])
         best_d = np.where(better, dj, best_d)
         best_s = np.where(better, sj, best_s)
-    near = best_d < outer
-    for s0, s1 in skip:
-        near &= ~((best_s >= s0) & (best_s <= s1))
-    bed = np.interp(best_s, dense_s, dense_y) - bed_drop
-    w = smoothstep((best_d - inner) / (outer - inner))
+    return best_d, best_s
+
+
+def carve(grid: Grid, beds: list[Bed], inner: float, outer: float, bed_drop: float) -> Grid:
+    """Flattens the ground to the trackbed within `inner` metres of a line and blends back to
+    the natural ground by `outer` metres. Between two lines the nearer one decides."""
+    xs, zs = grid.centres()
+    h = grid.h.copy()
+    # Coarse filter: cells in the box around the lines.
+    lo = np.min([bed.xz.min(0) for bed in beds], axis=0) - outer
+    hi = np.max([bed.xz.max(0) for bed in beds], axis=0) + outer
+    cand = np.nonzero((xs >= lo[0]) & (xs <= hi[0]) & (zs >= lo[1]) & (zs <= hi[1]))
+    px, pz = xs[cand], zs[cand]
     natural = h[cand]
-    h[cand] = np.where(near, bed * (1 - w) + natural * w, natural)
+    best_d = np.full(px.shape, np.inf)
+    level = natural.copy()
+    for bed in beds:
+        d, s = _nearest(px, pz, bed)
+        w = smoothstep((d - inner) / (outer - inner))
+        ground = (np.interp(s, bed.s, bed.y) - bed_drop) * (1 - w) + natural * w
+        for s0, s1 in bed.skip:
+            ground = np.where((s >= s0) & (s <= s1), natural, ground)
+        level = np.where((d < outer) & (d < best_d), ground, level)
+        best_d = np.minimum(best_d, d)
+    h[cand] = level
     return Grid(h, grid.x0, grid.z0, grid.cell)

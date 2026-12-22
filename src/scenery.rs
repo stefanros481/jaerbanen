@@ -538,6 +538,11 @@ pub fn spawn_scenery(
     for p in &route.platforms {
         spawn(platform_data(p, track), &painted);
     }
+    if let Some(second) = &route.second_track {
+        for p in &route.other_platforms {
+            spawn(platform_data(p, second), &painted);
+        }
+    }
     // Every leg starts at the first stop, so that one needs no mark.
     for leg in [Leg::Outbound, Leg::Return] {
         let stops = Service::new(route, leg).map_or(Vec::new(), |s| s.stops);
@@ -554,6 +559,7 @@ pub fn spawn_scenery(
         track,
         second: route.second_track.as_ref(),
         platforms: &route.platforms,
+        other_platforms: &route.other_platforms,
         features,
         terrain,
         skyline: &skyline,

@@ -333,6 +333,7 @@ mod tests {
                 track: &track,
                 second: None,
                 platforms,
+                other_platforms: &[],
                 features: &features,
                 terrain: &terrain,
                 skyline: &skyline,

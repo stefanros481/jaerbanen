@@ -1,7 +1,7 @@
 import numpy as np
-from shapely.geometry import Polygon, box
+from shapely.geometry import LineString, Polygon, box
 
-from landscape.features import clear_platforms, clip_roads, platform_polygon
+from landscape.features import clear_platforms, clear_trees, clip_roads, platform_polygon
 
 
 def test_clip_roads_cuts_crossing_drops_inside_keeps_outside():
@@ -41,3 +41,9 @@ def test_clear_platforms_trims_stations_and_drops_roofs():
     trimmed = Polygon(out[0]["rings"][0])
     assert trimmed.distance(platform) >= 0.29 and 220 < trimmed.area < 240
     assert out[1]["rings"] == far["rings"]
+
+
+def test_clear_trees_removes_only_those_near_the_line():
+    line = LineString([(0, 0), (0, -100)])
+    trees = [[4.0, -50.0, 0.0, 9.0, 1], [-6.0, -50.0, 0.0, 9.0, 1], [0.0, 20.0, 0.0, 9.0, 0]]
+    assert clear_trees(trees, line, 5.0) == trees[1:]
