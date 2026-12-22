@@ -18,6 +18,7 @@ mod service;
 mod shadows;
 mod signal_masts;
 mod signals;
+mod sky;
 mod sound;
 mod speed_boards;
 mod synth;
@@ -200,22 +201,8 @@ fn setup(
     let train = train::Train { head_s, speed: 0.0 };
     train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 
-    // Low westerly afternoon sun.
-    commands.spawn((
-        DirectionalLight {
-            shadow_maps_enabled: true,
-            illuminance: 9000.0,
-            ..default()
-        },
-        Transform::from_xyz(-60.0, 35.0, 25.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    // Sky light, so that shaded cuttings and walls keep their detail.
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(0.80, 0.88, 1.0),
-        brightness: 900.0,
-        ..default()
-    });
-    // Camera (positioned every frame by `camera::update_camera`). Haze hides the terrain edge.
+    let sky = sky::spawn_sky(&mut commands, &mut images);
+    // Camera (positioned every frame by `camera::update_camera`).
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
@@ -223,17 +210,8 @@ fn setup(
             far: 8000.0,
             ..default()
         }),
-        DistanceFog {
-            color: Color::srgb(0.70, 0.76, 0.82),
-            directional_light_color: Color::srgba(1.0, 0.92, 0.75, 0.4),
-            directional_light_exponent: 20.0,
-            falloff: FogFalloff::Linear {
-                start: 1500.0,
-                end: 4500.0,
-            },
-        },
+        sky,
     ));
-    commands.insert_resource(ClearColor(Color::srgb(0.70, 0.76, 0.82)));
     commands.insert_resource(track);
     commands.insert_resource(train);
 }

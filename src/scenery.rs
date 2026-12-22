@@ -16,6 +16,7 @@ use crate::passengers::{Area, exit_data};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Section, Service};
 use crate::signal_masts::{Mast, masts_data, placed_masts, sight_lines, spawn_lamps};
+use crate::sky::HAZE_END;
 use crate::speed_boards::{BoardsData, board_points, boards_data, placed_boards};
 use crate::terrain::Terrain;
 use crate::track::Track;
@@ -644,8 +645,11 @@ pub fn spawn_scenery(
         ));
     };
 
-    // Sea: one plane at sea level over the whole terrain.
-    let (lo, hi) = terrain.extent();
+    // Sea: one plane at sea level over the whole terrain, and on across the fjord to the north
+    // and east until the haze hides its edge.
+    let (mut lo, mut hi) = terrain.extent();
+    lo.y -= HAZE_END;
+    hi.x += HAZE_END;
     let mut sea = MeshData::default();
     sea.push_quad(
         [
