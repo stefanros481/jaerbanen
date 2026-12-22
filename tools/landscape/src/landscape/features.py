@@ -108,6 +108,48 @@ def _height(tags) -> float:
     return 9.0
 
 
+def _building(poly: Polygon, base: float, height: float) -> dict:
+    _, idx = triangulate(poly)
+    return {
+        "rings": [_round(np.asarray(r.coords)[:-1]) for r in [poly.exterior, *poly.interiors]],
+        "roof": idx.tolist(),
+        "base": base,
+        "height": height,
+    }
+
+
+def platform_polygon(line_xz, s, p: dict) -> Polygon:
+    """Footprint of a platform given by its chainage range, side and lateral extent."""
+    k = (s >= p["s0"]) & (s <= p["s1"])
+    pts = line_xz[k]
+    t = np.gradient(pts, axis=0)
+    t /= np.linalg.norm(t, axis=1)[:, None]
+    out = np.stack([-t[:, 1], t[:, 0]], axis=1) * p["side"]
+    return Polygon(np.vstack([pts + out * p["inner"], (pts + out * p["outer"])[::-1]]))
+
+
+def clear_platforms(building_list: list[dict], platforms: list[Polygon], min_area=20.0) -> list[dict]:
+    """Keeps platforms free: buildings are drawn as solid blocks, so platform roofs
+    (and stairwells, which lie inside a station building) are left out, and station buildings are cut back to the platform's rear edge. Drops the `kind` key."""
+    out = []
+    for b in building_list:
+        b = dict(b)
+        kind = b.pop("kind")
+        poly = Polygon(b["rings"][0], b["rings"][1:])
+        blocking = [p for p in platforms if p.intersection(poly).area > 1.0]
+        if not blocking:
+            out.append(b)
+            continue
+        if kind in ("roof", "stairwell"):
+            continue
+        for p in blocking:
+            poly = poly.difference(p.buffer(0.3))
+        for part in poly.geoms if hasattr(poly, "geoms") else [poly]:
+            if isinstance(part, Polygon) and part.area >= min_area:
+                out.append(_building(part, b["base"], b["height"]))
+    return out
+
+
 def buildings(osm, frame, to_utm, grid, near: Polygon) -> list[dict]:
     out = []
     for tags, poly in polygons(osm, frame, to_utm, lambda t: "building" in t and t.get("building") != "no"):
@@ -119,15 +161,9 @@ def buildings(osm, frame, to_utm, grid, near: Polygon) -> list[dict]:
         poly = poly.buffer(0)  # normalise orientation / self-touching rings
         if not isinstance(poly, Polygon):
             continue
-        verts, idx = triangulate(poly)
         ring = np.asarray(poly.exterior.coords)[:-1]
         base = float(np.nanmin(grid.sample(ring[:, 0], ring[:, 1])))
-        out.append({
-            "rings": [_round(np.asarray(r.coords)[:-1]) for r in [poly.exterior, *poly.interiors]],
-            "roof": idx.tolist(),
-            "base": round(base, 2),
-            "height": round(_height(tags), 1),
-        })
+        out.append(_building(poly, round(base, 2), round(_height(tags), 1)) | {"kind": tags["building"]})
     return out
 
 

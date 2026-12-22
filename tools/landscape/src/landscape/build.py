@@ -166,6 +166,10 @@ def build() -> None:
     blockers += features.road_blockers(streets)
     forest = features.trees(green_osm, frame, to_utm, grid, clip, blockers)
 
+    # Also after the trees, for the same reason as the streets below.
+    houses = features.clear_platforms(
+        houses, [features.platform_polygon(dense_xz, s3, p) for p in platforms])
+
     # Streets that run above an opened-up tunnel would hang down the cutting walls.
     # (After the trees, so that these stay the same and keep clear of the old streets.)
     s_flat = line.length / float(s3[-1])
