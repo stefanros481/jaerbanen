@@ -5,7 +5,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct MeshData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -103,6 +103,24 @@ impl MeshData {
             mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
         }
         mesh.with_inserted_indices(Indices::U32(self.indices))
+    }
+
+    /// Whether one of the triangles lies between `a` and `b`.
+    pub fn crosses(&self, a: Vec3, b: Vec3) -> bool {
+        self.indices.chunks(3).any(|t| {
+            let p = |i: usize| Vec3::from_array(self.positions[t[i] as usize]);
+            // Moeller-Trumbore, along the line from `a` to `b`.
+            let (e1, e2, d) = (p(1) - p(0), p(2) - p(0), b - a);
+            let h = d.cross(e2);
+            let det = e1.dot(h);
+            if det.abs() < 1e-9 {
+                return false;
+            }
+            let from = a - p(0);
+            let q = from.cross(e1);
+            let (u, v, along) = (from.dot(h) / det, d.dot(q) / det, e2.dot(q) / det);
+            u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..0.999).contains(&along)
+        })
     }
 
     /// Paints every vertex added so far that has no colour yet with `c` (linear RGBA).

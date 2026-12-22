@@ -11,8 +11,10 @@ use crate::mesh_data::MeshData;
 use crate::scenery::srgb;
 use crate::signals::{DistantAspect, MainAspect, SIGNALS, Signals};
 
-/// Distance of the mast from the centreline (m).
-const LATERAL: f32 = 3.7;
+/// Distances of the mast from the centreline (m), the usual one first. Masts for the two
+/// directions stand on the same side, some only 20 m apart, so one has to stand further out
+/// to be seen past the other.
+const LATERALS: [f32; 3] = [3.7, 5.0, 8.5];
 /// Height of the lower end of the heads above the rails (m): over the driver's eye, so that
 /// they stand out against the sky.
 const HEAD_BOTTOM: f32 = 4.0;
@@ -158,15 +160,75 @@ impl Mast {
     }
 }
 
-/// The masts that have a place to stand, clear of what already stands at `taken`.
-pub fn placed_masts(around: &Surroundings, taken: &[Vec3]) -> Vec<(Mast, Spot)> {
-    masts()
+/// The driver's eye at every 10 m from 50 to 300 m before a mast.
+fn eyes(around: &Surroundings, spot: &Spot) -> impl Iterator<Item = Vec3> {
+    (5..=30).map(|k| around.eye(spot.s - spot.dir * 10.0 * k as f32))
+}
+
+/// Where the lamps of a mast are.
+fn lamp_places(around: &Surroundings, (mast, spot): &(Mast, Spot)) -> impl Iterator<Item = Vec3> {
+    let view = spot.view(around.track);
+    mast.lamps()
         .into_iter()
-        .filter_map(|m| {
-            let spot = around.best_spot(m.s, m.dir, LATERAL, m.sight_height(), taken)?;
-            Some((m, spot))
-        })
-        .collect()
+        .map(move |(_, height)| lens_transform(&view, height).translation)
+}
+
+/// Number of distances, every 10 m from 50 to 300 m, from which the driver sees a lamp of the
+/// mast behind `mesh`.
+fn covered(around: &Surroundings, mast: &(Mast, Spot), mesh: &MeshData) -> usize {
+    let lamps: Vec<Vec3> = lamp_places(around, mast).collect();
+    eyes(around, &mast.1)
+        .filter(|&eye| lamps.iter().any(|&lamp| mesh.crosses(eye, lamp)))
+        .count()
+}
+
+/// The masts that have a place to stand, clear of what already stands at `taken`, and where
+/// they are covered as little as possible by that, `fixed`, and by each other. In the order
+/// of [`masts`].
+pub fn placed_masts(around: &Surroundings, taken: &[Vec3], fixed: &MeshData) -> Vec<(Mast, Spot)> {
+    let all = masts();
+    let mut placed: Vec<(usize, (Mast, Spot), MeshData)> = Vec::new();
+    // Those for the return leg are placed last, and so are the ones to give way.
+    for dir in [1.0, -1.0] {
+        for (i, &m) in all.iter().enumerate().filter(|(_, m)| m.dir == dir) {
+            let best = LATERALS
+                .into_iter()
+                .flat_map(|l| around.spots(m.s, dir, l, m.sight_height(), taken))
+                .map(|(hidden, spot)| {
+                    let mast = (m, spot);
+                    let mesh = masts_data(around, &[mast]).frame;
+                    let mut views = covered(around, &mast, fixed);
+                    for (_, other, other_mesh) in &placed {
+                        views += covered(around, &mast, other_mesh);
+                        views += covered(around, other, &mesh);
+                    }
+                    // The hidden ones are out of six distances, the covered ones of 26. A
+                    // place on the right is the last resort.
+                    ((spot.side > 0.0, 4 * hidden + views), (i, mast, mesh))
+                })
+                .min_by_key(|(cost, _)| *cost);
+            placed.extend(best.map(|(_, mast)| mast));
+        }
+    }
+    placed.sort_by_key(|(i, ..)| *i);
+    placed.into_iter().map(|(_, mast, _)| mast).collect()
+}
+
+/// Lines from the driver's eye to the heads of the given masts, from the distances of
+/// [`covered`].
+pub fn sight_lines(around: &Surroundings, masts: &[(Mast, Spot)]) -> Vec<(Vec3, Vec3)> {
+    let mut lines = Vec::new();
+    for mast in masts {
+        for eye in eyes(around, &mast.1) {
+            lines.push((
+                eye,
+                mast.1
+                    .view(around.track)
+                    .at(0.0, mast.0.sight_height(), 0.0),
+            ));
+        }
+    }
+    lines
 }
 
 /// The masts as one mesh per material.
@@ -356,12 +418,14 @@ pub fn light_lamps(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gradient_posts::{post_points, posts_data};
+    use crate::gradient_posts::post_points;
     use crate::lineside::SPACING;
     use crate::lineside::test_util::{assert_well_placed, with_real};
     use crate::mesh_data::test_util::assert_valid;
+    use crate::route::Route;
+    use crate::scenery::place_lineside;
     use crate::service::Leg;
-    use crate::speed_boards::{board_points, boards_data, placed_boards};
+    use crate::speed_boards::{board_points, placed_boards};
     use std::time::Duration;
 
     #[test]
@@ -396,13 +460,22 @@ mod tests {
         assert_eq!(lamps[4].0.place, DistantGreen);
     }
 
+    /// Where posts and boards stand, their mesh, and the masts placed around them.
+    fn place_all(around: &Surroundings, route: &Route) -> (Vec<Vec3>, MeshData, Vec<(Mast, Spot)>) {
+        let posts = around.placed_posts();
+        let mut taken = post_points(around.track, &posts);
+        let boards = placed_boards(around, &route.speed_limits, &taken);
+        taken.extend(board_points(around.track, &boards));
+        let placed = place_lineside(around, route);
+        let mut fixed = placed.posts.frame;
+        fixed.append(placed.boards.frame);
+        (taken, fixed, placed.masts)
+    }
+
     #[test]
     fn real_masts_stand_free_and_face_their_driver() {
         with_real(|around, route| {
-            let mut taken = post_points(around.track, &around.placed_posts());
-            let boards = placed_boards(around, &route.speed_limits, &taken);
-            taken.extend(board_points(around.track, &boards));
-            let placed = placed_masts(around, &taken);
+            let (taken, _, placed) = place_all(around, route);
             assert_eq!(placed.len(), masts().len());
             for (mast, spot) in &placed {
                 let m = masts_data(around, &[(*mast, *spot)]);
@@ -422,34 +495,50 @@ mod tests {
         });
     }
 
-    /// Whether a triangle of `m` lies between `a` and `b`.
-    fn crosses(m: &MeshData, a: Vec3, b: Vec3) -> bool {
-        m.indices.chunks(3).any(|t| {
-            let p = |i: usize| Vec3::from_array(m.positions[t[i] as usize]);
-            // Moeller-Trumbore, along the line from `a` to `b`.
-            let (e1, e2, d) = (p(1) - p(0), p(2) - p(0), b - a);
-            let h = d.cross(e2);
-            let det = e1.dot(h);
-            if det.abs() < 1e-9 {
-                return false;
+    /// Distances of [`SIGHT`] from which a mast was hidden when signals for the outbound leg
+    /// still stood on the right, by nominal place. All others were seen from every distance.
+    const HIDDEN_BEFORE: [(f32, &[f32]); 3] = [
+        (620.0, &[200.0, 250.0, 300.0]),
+        (3520.0, &[300.0]),
+        (2015.0, &[300.0]),
+    ];
+    const SIGHT: [f32; 6] = [50.0, 100.0, 150.0, 200.0, 250.0, 300.0];
+
+    #[test]
+    fn real_signals_are_seen_as_well_as_before_the_second_track() {
+        with_real(|around, route| {
+            let (_, fixed, placed) = place_all(around, route);
+            for (i, (mast, spot)) in placed.iter().enumerate() {
+                assert_eq!(spot.side, -1.0, "not on the left: {spot:?}");
+                let view = spot.view(around.track);
+                let target = view.at(0.0, mast.sight_height(), 0.0);
+                let mut others = fixed.clone();
+                let rest = [&placed[..i], &placed[i + 1..]].concat();
+                others.append(masts_data(around, &rest).frame);
+                let hidden: Vec<f32> = SIGHT
+                    .into_iter()
+                    .filter(|d| {
+                        let s = spot.s - spot.dir * d;
+                        around.hidden_from(&[s], target) > 0
+                            || others.crosses(around.eye(s), target)
+                    })
+                    .collect();
+                let before = HIDDEN_BEFORE
+                    .iter()
+                    .find(|(s, _)| *s == mast.s)
+                    .map_or(&[][..], |(_, d)| d);
+                assert!(
+                    hidden.len() <= before.len(),
+                    "{mast:?} {spot:?}: hidden from {hidden:?}, before {before:?}"
+                );
             }
-            let from = a - p(0);
-            let q = from.cross(e1);
-            let (u, v, along) = (from.dot(h) / det, d.dot(q) / det, e2.dot(q) / det);
-            u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..0.999).contains(&along)
-        })
+        });
     }
 
     #[test]
     fn real_signals_are_not_hidden_by_posts_boards_or_each_other() {
         with_real(|around, route| {
-            let posts = around.placed_posts();
-            let mut taken = post_points(around.track, &posts);
-            let boards = placed_boards(around, &route.speed_limits, &taken);
-            taken.extend(board_points(around.track, &boards));
-            let masts = placed_masts(around, &taken);
-            let mut fixed = posts_data(around, &posts).frame;
-            fixed.append(boards_data(around, &boards).frame);
+            let (_, fixed, masts) = place_all(around, route);
             for (i, (mast, spot)) in masts.iter().enumerate() {
                 let others = [&masts[..i], &masts[i + 1..]].concat();
                 let other = masts_data(around, &others).frame;
@@ -463,7 +552,7 @@ mod tests {
                             let from = spot.s - spot.dir * d;
                             let eye = around.eye(from);
                             around.hidden_from(&[from], target) == 0
-                                && (crosses(&fixed, eye, target) || crosses(&other, eye, target))
+                                && (fixed.crosses(eye, target) || other.crosses(eye, target))
                         })
                         .collect();
                     assert!(hidden.len() <= 5, "{lamp:?} hidden at {hidden:?} m");

@@ -264,6 +264,11 @@ def trees(osm, frame, to_utm, grid, clip: Polygon, blockers: list, seed: int = 7
     return out
 
 
+def clear_trees(tree_list: list[list[float]], line: LineString, gap: float) -> list[list[float]]:
+    """The trees that stand at least `gap` metres from `line`."""
+    return [t for t in tree_list if line.distance(Point(t[0], t[1])) >= gap]
+
+
 def road_blockers(road_list) -> list:
     return [LineString(r["points"]).buffer(r["width"] / 2 + 1.0) for r in road_list]
 

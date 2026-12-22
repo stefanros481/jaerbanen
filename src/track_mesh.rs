@@ -224,12 +224,13 @@ fn ballast_texture() -> Image {
     image
 }
 
-pub fn spawn_track(
+/// Spawns the given tracks, all of the same materials.
+pub fn spawn_tracks(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    track: &Track,
+    tracks: &[&Track],
 ) {
     let ballast_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.75, 0.73, 0.70),
@@ -249,47 +250,39 @@ pub fn spawn_track(
         ..default()
     });
 
-    commands.spawn((
-        Mesh3d(meshes.add(ballast_data(track).into_mesh())),
-        MeshMaterial3d(ballast_mat),
-    ));
+    let red = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.75, 0.08, 0.06),
+        perceptual_roughness: 0.6,
+        ..default()
+    });
+    let white = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.92, 0.92, 0.90),
+        perceptual_roughness: 0.6,
+        ..default()
+    });
+    let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
+        commands.spawn((
+            Mesh3d(meshes.add(m.into_mesh())),
+            MeshMaterial3d(mat.clone()),
+        ));
+    };
 
-    let (sleepers, _) = sleepers_data(track);
-    commands.spawn((
-        Mesh3d(meshes.add(sleepers.into_mesh())),
-        MeshMaterial3d(sleeper_mat),
-    ));
-
-    let (mut rails, right) = rails_data(track);
-    rails.append(right);
-    commands.spawn((
-        Mesh3d(meshes.add(rails.into_mesh())),
-        MeshMaterial3d(rail_mat.clone()),
-    ));
-
-    if !track.is_closed() {
-        let red = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.75, 0.08, 0.06),
-            perceptual_roughness: 0.6,
-            ..default()
-        });
-        let white = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.92, 0.92, 0.90),
-            perceptual_roughness: 0.6,
-            ..default()
-        });
-        for at_start in [true, false] {
-            let (steel_m, red_m, white_m) = buffer_stop_data(track, at_start);
-            for (m, mat) in [(steel_m, &rail_mat), (red_m, &red), (white_m, &white)] {
-                commands.spawn((
-                    Mesh3d(meshes.add(m.into_mesh())),
-                    MeshMaterial3d(mat.clone()),
-                ));
+    for track in tracks {
+        spawn(ballast_data(track), &ballast_mat);
+        spawn(sleepers_data(track).0, &sleeper_mat);
+        let (mut rails, right) = rails_data(track);
+        rails.append(right);
+        spawn(rails, &rail_mat);
+        if !track.is_closed() {
+            for at_start in [true, false] {
+                let (steel_m, red_m, white_m) = buffer_stop_data(track, at_start);
+                for (m, mat) in [(steel_m, &rail_mat), (red_m, &red), (white_m, &white)] {
+                    spawn(m, mat);
+                }
             }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

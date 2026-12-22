@@ -20,6 +20,7 @@ mod terrain;
 mod track;
 mod track_mesh;
 mod train;
+mod wires;
 
 use std::path::Path;
 
@@ -82,7 +83,7 @@ fn setup(
             route::load_features(dir)?,
         ))
     });
-    let track = match loaded {
+    let (track, second) = match loaded {
         Ok((track, route, terrain, features)) => {
             terrain::spawn_terrain(&mut commands, &mut meshes, &mut materials, &terrain);
             buildings::spawn_buildings(
@@ -106,9 +107,10 @@ fn setup(
             if let Some(service) = service::Service::new(&route, service::Leg::Outbound) {
                 commands.insert_resource(service);
             }
+            let second = route.second_track.clone();
             commands.insert_resource(route);
             commands.insert_resource(terrain);
-            track
+            (track, second)
         }
         Err(e) => {
             warn!("could not load the Stavanger - Mariero route ({e}); using the demo loop");
@@ -117,15 +119,16 @@ fn setup(
                 MeshMaterial3d(materials.add(Color::srgb(0.25, 0.4, 0.2))),
                 Transform::from_xyz(0.0, -0.06, 0.0),
             ));
-            track::Track::demo_loop()
+            (track::Track::demo_loop(), None)
         }
     };
-    track_mesh::spawn_track(
+    let tracks: Vec<_> = std::iter::once(&track).chain(&second).collect();
+    track_mesh::spawn_tracks(
         &mut commands,
         &mut meshes,
         &mut materials,
         &mut images,
-        &track,
+        &tracks,
     );
     // Start with the tail 10 m from the buffer stop at Stavanger S, facing Mariero.
     let head_s = train::head_limits(&track).map_or(130.0, |_| train::start_head());

@@ -48,7 +48,11 @@ struct RouteFile {
     stations: Vec<Station>,
     platforms: Vec<Platform>,
     #[serde(default)]
+    other_platforms: Vec<Platform>,
+    #[serde(default)]
     speed_limits: Vec<SpeedLimit>,
+    #[serde(default)]
+    second_track: Vec<[f32; 3]>,
 }
 
 /// Everything about the line apart from its geometry (which lives in [`Track`]).
@@ -58,6 +62,11 @@ pub struct Route {
     pub platforms: Vec<Platform>,
     /// In order of `s`, covering the whole line.
     pub speed_limits: Vec<SpeedLimit>,
+    /// The line's other track, to the right of ours. No train runs there.
+    pub second_track: Option<Track>,
+    /// Platforms that serve only the second track, measured along and beside that. Scenery:
+    /// they must not become stops.
+    pub other_platforms: Vec<Platform>,
 }
 
 impl Route {
@@ -171,12 +180,17 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 pub fn load_route(dir: &Path) -> Result<(Track, Route), String> {
     let file: RouteFile =
         serde_json::from_str(&read(dir, "track.json")?).map_err(|e| format!("track.json: {e}"))?;
-    let points: Vec<Vec3> = file.points.iter().map(|p| Vec3::from_array(*p)).collect();
-    let track = Track::open_line(&points);
+    let line = |points: &[[f32; 3]]| {
+        let points: Vec<Vec3> = points.iter().map(|p| Vec3::from_array(*p)).collect();
+        Track::open_line(&points)
+    };
+    let track = line(&file.points);
     let route = Route {
         stations: file.stations,
         platforms: file.platforms,
         speed_limits: file.speed_limits,
+        other_platforms: file.other_platforms,
+        second_track: (file.second_track.len() >= 2).then(|| line(&file.second_track)),
     };
     Ok((track, route))
 }
@@ -219,6 +233,40 @@ mod tests {
         for p in &route.platforms {
             assert!(p.s0 < p.s1 && p.inner >= 1.6 && p.outer > p.inner, "{p:?}");
         }
+    }
+
+    #[test]
+    fn real_second_track_runs_beside_ours() {
+        let (track, route) = real();
+        let second = route.second_track.expect("second track");
+        let mut s = 0.0;
+        while s < track.length() - 5.0 {
+            let p = track.position(s);
+            let (s2, out) = second.nearest(p);
+            // Ours lies to its left, and both on the same bed.
+            assert!((-16.6..-4.0).contains(&out), "{out} m at {s}");
+            assert!((second.position(s2).y - p.y).abs() < 0.05, "height at {s}");
+            assert!(second.tangent(s2).dot(track.tangent(s)) > 0.95, "{s}");
+            s += 5.0;
+        }
+        let end = track.position(track.length());
+        assert!(second.position(second.length()).distance(end) < 7.0);
+        let mut s2 = 5.0;
+        while s2 < second.length() - 5.0 {
+            assert!(second.curve_radius(s2) > 100.0, "curve at {s2}");
+            s2 += 5.0;
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_second_track_loads() {
+        let dir = std::env::temp_dir().join(format!("train_sim_single_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = r#"{"points":[[0,0,0],[0,0,-100]],"stations":[],"platforms":[]}"#;
+        std::fs::write(dir.join("track.json"), json).unwrap();
+        let loaded = load_route(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(loaded.unwrap().1.second_track.is_none());
     }
 
     #[test]
@@ -319,7 +367,8 @@ mod tests {
 
     #[test]
     fn real_terrain_meets_the_trackbed() {
-        let (track, _) = real();
+        let (track, route) = real();
+        let second = route.second_track.expect("second track");
         let terrain = crate::terrain::Terrain::load(Path::new(ASSET_DIR)).expect("terrain");
         // Bridges are left uncarved on purpose; skip them (plus the blend zone).
         let json: serde_json::Value =
@@ -334,24 +383,79 @@ mod tests {
                 (f("s0") - 30.0, f("s1") + 30.0)
             })
             .collect();
-        let mut s = 0.0;
-        let mut worst: (f32, f32) = (0.0, 0.0);
-        while s < track.length() - 10.0 {
-            if !skip.iter().any(|&(a, b)| (a..b).contains(&s)) {
-                let p = track.position(s);
-                let off = (terrain.height_at(p.x, p.z) - p.y).abs();
-                if off > worst.0 {
-                    worst = (off, s);
+        for line in [&track, &second] {
+            let mut s = 0.0;
+            let mut worst: (f32, f32) = (0.0, 0.0);
+            while s < line.length() - 10.0 {
+                let p = line.position(s);
+                let ours = track.nearest(p).0;
+                if !skip.iter().any(|&(a, b)| (a..b).contains(&ours)) {
+                    let off = (terrain.height_at(p.x, p.z) - p.y).abs();
+                    if off > worst.0 {
+                        worst = (off, s);
+                    }
                 }
+                s += 10.0;
             }
-            s += 10.0;
+            assert!(
+                worst.0 < 0.5,
+                "terrain is {} m off the trackbed at s = {}",
+                worst.0,
+                worst.1
+            );
         }
-        assert!(
-            worst.0 < 0.5,
-            "terrain is {} m off the trackbed at s = {}",
-            worst.0,
-            worst.1
-        );
+    }
+
+    #[test]
+    fn real_second_track_is_free_of_trees_roads_and_buildings() {
+        let (track, route) = real();
+        let second = route.second_track.expect("second track");
+        let f = load_features(Path::new(ASSET_DIR)).expect("features");
+        let away = |x: f32, z: f32| {
+            let p = Vec3::new(x, 0.0, z);
+            second.position(second.nearest(p).0).xz().distance(p.xz())
+        };
+        for t in &f.trees {
+            assert!(away(t[0], t[1]) > 4.9, "tree {t:?}");
+        }
+        for p in f.buildings.iter().flat_map(|b| &b.rings[0]) {
+            assert!(away(p[0], p[1]) > 2.3, "building at {p:?}");
+        }
+        for w in f.roads.iter().flat_map(|r| r.points.windows(2)) {
+            let (a, b) = (Vec2::from_array(w[0]), Vec2::from_array(w[1]));
+            for k in 0..=20 {
+                let p = a.lerp(b, k as f32 / 20.0);
+                let s = track.nearest(Vec3::new(p.x, 0.0, p.y)).0;
+                // One road passes under the bridge.
+                let under = (2925.0..2955.0).contains(&s);
+                assert!(under || away(p.x, p.y) > 2.4, "road at {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn real_other_platforms_are_clear_of_both_tracks_and_no_stops() {
+        let (track, route) = real();
+        let stops = crate::service::stop_points(&route);
+        let second = route.second_track.as_ref().expect("second track");
+        assert_eq!(route.other_platforms.len(), 2);
+        for p in &route.other_platforms {
+            assert!(p.inner >= 1.65, "{p:?}");
+            let mut s = p.s0;
+            while s <= p.s1 {
+                for lateral in [p.inner, p.outer] {
+                    let at = second.position(s) + second.right(s) * (lateral * p.side);
+                    let (ours, out) = track.nearest(at);
+                    assert!(out > 5.0, "{out} m from our track at {ours}");
+                }
+                s += 5.0;
+            }
+            let as_stop = |stop: &crate::service::StopPoint| {
+                (stop.platform.s0, stop.platform.side) == (p.s0, p.side)
+            };
+            assert!(!stops.iter().any(as_stop));
+        }
+        assert_eq!(stops.len(), 3);
     }
 
     #[test]

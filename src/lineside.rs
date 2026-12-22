@@ -22,14 +22,19 @@ const SIGHT_DISTANCES: [f32; 6] = [50.0, 100.0, 150.0, 200.0, 250.0, 300.0];
 pub const MAX_SHIFT: f32 = 5.0;
 /// Closest that two things beside the track may stand (m).
 pub const SPACING: f32 = 4.0;
-/// How many more [`SIGHT_DISTANCES`] the driver's left must offer to be used instead of the
-/// right, where signals and boards belong.
+/// How many more [`SIGHT_DISTANCES`] the right must offer to be used instead of the left,
+/// where signals and boards belong: the line's other track is on the right.
 const WRONG_SIDE_COST: usize = 2;
+/// Closest that anything may stand to the centreline of the second track (m).
+pub const SECOND_TRACK_CLEARANCE: f32 = 2.5;
 
 /// What a post must stand clear of and be seen past.
 pub struct Surroundings<'a> {
     pub track: &'a Track,
+    pub second: Option<&'a Track>,
     pub platforms: &'a [Platform],
+    /// Platforms along the second track.
+    pub other_platforms: &'a [Platform],
     pub features: &'a Features,
     pub terrain: &'a Terrain,
     pub skyline: &'a Skyline,
@@ -100,20 +105,35 @@ impl Surroundings<'_> {
     /// Whether a post can stand at `p`, which is beside the track at `s` on `side`.
     pub fn is_free(&self, s: f32, side: f32, p: Vec3) -> bool {
         let (at, bed) = (p.xz(), self.track.position(s).y);
-        let (right, along) = (self.track.right(s), self.track.tangent(s));
         let platform = |pl: &Platform| pl.side == side && (pl.s0 - 3.0..pl.s1 + 3.0).contains(&s);
-        let building = [-2.0, 0.0, 2.0].iter().any(|&l| {
-            [-2.0, 0.0, 2.0].iter().any(|&t| {
-                let q = p + right * l + along * t;
-                self.skyline.top_at(q.x, q.z) > f32::MIN
-            })
+        let on_second = self.second.is_some_and(|second| {
+            let (s2, out) = second.nearest(p);
+            let platform = |pl: &Platform| {
+                pl.side == out.signum()
+                    && out.abs() < pl.outer + 1.0
+                    && (pl.s0 - 3.0..pl.s1 + 3.0).contains(&s2)
+            };
+            second.position(s2).xz().distance(at) < SECOND_TRACK_CLEARANCE
+                || self.other_platforms.iter().any(platform)
+        });
+        GROUND_RANGE.contains(&(self.terrain.height_at(p.x, p.z) - bed))
+            && !on_second
+            && !self.is_built_or_grown(p, 2.0)
+            && !self.platforms.iter().any(platform)
+    }
+
+    /// Whether there is a building within `gap` metres of `p`, or a tree or a road at it.
+    pub fn is_built_or_grown(&self, p: Vec3, gap: f32) -> bool {
+        let at = p.xz();
+        let building = [-gap, 0.0, gap].iter().any(|dx| {
+            [-gap, 0.0, gap]
+                .iter()
+                .any(|dz| self.skyline.top_at(p.x + dx, p.z + dz) > f32::MIN)
         });
         let tree = |t: &[f32; 5]| at.distance(Vec2::new(t[0], t[1])) < TREE_SPREAD * t[3] + 0.5;
-        GROUND_RANGE.contains(&(self.terrain.height_at(p.x, p.z) - bed))
-            && !building
-            && !self.platforms.iter().any(platform)
-            && !self.features.trees.iter().any(tree)
-            && !self.features.roads.iter().any(|r| on_road(r, at))
+        building
+            || self.features.trees.iter().any(tree)
+            || self.features.roads.iter().any(|r| on_road(r, at))
     }
 
     /// Driver's eye when the front of the train is at `s`.
@@ -141,20 +161,21 @@ impl Surroundings<'_> {
             .count()
     }
 
-    /// The place from which a driver going in direction `dir` sees something at `height`
-    /// above the rails best, at `s` or at most [`MAX_SHIFT`] beyond it. Keeps [`SPACING`] to
-    /// everything in `taken`.
-    pub fn best_spot(
+    /// Every place for something at `height` above the rails that faces a driver going in
+    /// direction `dir`, at `s` or at most [`MAX_SHIFT`] beyond it, the nearest first and the
+    /// left along `s` before the right. Each with the number of [`SIGHT_DISTANCES`] from which
+    /// it is hidden. Keeps [`SPACING`] to everything in `taken`.
+    pub fn spots(
         &self,
         s: f32,
         dir: f32,
         lateral: f32,
         height: f32,
         taken: &[Vec3],
-    ) -> Option<Spot> {
+    ) -> impl Iterator<Item = (usize, Spot)> {
         (0..=MAX_SHIFT as u32)
-            .flat_map(|shift| [(shift, dir), (shift, -dir)])
-            .filter_map(|(shift, side)| {
+            .flat_map(|shift| [(shift, -1.0), (shift, 1.0)])
+            .filter_map(move |(shift, side)| {
                 let spot = Spot {
                     s: s + dir * shift as f32,
                     side,
@@ -167,11 +188,24 @@ impl Surroundings<'_> {
                     return None;
                 }
                 let eyes = SIGHT_DISTANCES.map(|d| spot.s - dir * d);
-                let wrong_side = if side == dir { 0 } else { WRONG_SIDE_COST };
-                let cost = self.hidden_from(&eyes, target) + wrong_side;
-                Some(((cost, shift), spot))
+                Some((self.hidden_from(&eyes, target), spot))
             })
-            .min_by_key(|(cost, _)| *cost)
+    }
+
+    /// The one of the [`Surroundings::spots`] that is seen best, on the left if possible.
+    pub fn best_spot(
+        &self,
+        s: f32,
+        dir: f32,
+        lateral: f32,
+        height: f32,
+        taken: &[Vec3],
+    ) -> Option<Spot> {
+        let cost = |(hidden, spot): &(usize, Spot)| {
+            hidden + if spot.side < 0.0 { 0 } else { WRONG_SIDE_COST }
+        };
+        self.spots(s, dir, lateral, height, taken)
+            .min_by_key(cost)
             .map(|(_, spot)| spot)
     }
 }
@@ -191,12 +225,25 @@ pub mod test_util {
         check(
             &Surroundings {
                 track: &track,
+                second: route.second_track.as_ref(),
                 platforms: &route.platforms,
+                other_platforms: &route.other_platforms,
                 terrain: &Terrain::load(dir).expect("terrain"),
                 skyline: &Skyline::from_buildings(&features.buildings, 2.0),
                 features: &features,
             },
             &route,
+        );
+    }
+
+    /// Asserts that `p`, part of something beside the track, is clear of the second track.
+    pub fn assert_off_second_track(around: &Surroundings, p: Vec3) {
+        let second = around.second.expect("second track");
+        let nearest = second.position(second.nearest(p).0);
+        let away = nearest.xz().distance(p.xz());
+        assert!(
+            away > SECOND_TRACK_CLEARANCE,
+            "{away} m from the second track: {p}"
         );
     }
 
@@ -218,6 +265,7 @@ pub mod test_util {
         for v in meshes.iter().flat_map(|m| &m.positions) {
             let out = (Vec3::from_array(*v) - centre).dot(right) * spot.side;
             assert!(out > 2.5, "{out} m from the centreline: {spot:?}");
+            assert_off_second_track(around, Vec3::from_array(*v));
         }
     }
 }

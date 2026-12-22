@@ -1,7 +1,9 @@
 import numpy as np
-from shapely.geometry import Polygon, box
+from shapely.geometry import LineString, Polygon, box
 
-from landscape.features import _height, clear_platforms, clip_roads, platform_polygon
+from landscape.features import (
+    _height, clear_platforms, clear_trees, clip_roads, platform_polygon,
+)
 
 
 def test_clip_roads_cuts_crossing_drops_inside_keeps_outside():
@@ -65,3 +67,9 @@ def test_unmapped_garages_are_lower_than_houses():
     assert _height({"building": "garage"}) == 4.0
     assert _height({"building": "barn"}) == 6.0
     assert _height({"building": "garage", "building:levels": "2"}) == 7.0
+
+
+def test_clear_trees_removes_only_those_near_the_line():
+    line = LineString([(0, 0), (0, -100)])
+    trees = [[4.0, -50.0, 0.0, 9.0, 1], [-6.0, -50.0, 0.0, 9.0, 1], [0.0, 20.0, 0.0, 9.0, 0]]
+    assert clear_trees(trees, line, 5.0) == trees[1:]
