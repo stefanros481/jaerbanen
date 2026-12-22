@@ -82,10 +82,6 @@ pub enum Leg {
 
 /// The part of the line that is driven, there and back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only the whole line can be driven yet")
-)]
 pub enum Section {
     /// Stavanger - Mariero.
     North,
@@ -96,6 +92,15 @@ pub enum Section {
 }
 
 impl Section {
+    /// In the order in which the player can choose them.
+    const ALL: [Section; 3] = [Section::North, Section::South, Section::Whole];
+
+    /// The one `by` places further on in the list, which goes round.
+    fn step(self, by: usize) -> Self {
+        let now = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(now + by) % Self::ALL.len()]
+    }
+
     /// Its stations, by index along the line.
     fn stations(self) -> std::ops::RangeInclusive<usize> {
         match self {
@@ -628,7 +633,7 @@ fn clock_seed() -> u32 {
         .map_or(0, |t| t.as_millis() as u32)
 }
 
-/// Reads the service keys (Q/E doors, Enter continue, Backspace back to the last station, with
+/// Reads the service keys (Q/E doors, Enter continue, left/right choice of run, Backspace back to the last station, with
 /// Shift to the start of the leg) and advances the
 /// service by the step the train has just made.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -686,6 +691,35 @@ pub fn update_service(
             signals.update(&service, &train, &step);
             if let Some(mut crowd) = crowd {
                 crowd.restart();
+            }
+            rig.cut();
+        }
+        return;
+    }
+    let choice = if keys.just_pressed(KeyCode::ArrowRight) {
+        1
+    } else if keys.just_pressed(KeyCode::ArrowLeft) {
+        Section::ALL.len() - 1
+    } else {
+        0
+    };
+    if service.phase == Phase::Briefing && choice > 0 {
+        let section = service.section.step(choice);
+        if let Some(chosen) = Service::new(&route, section, service.leg) {
+            *service = chosen;
+            *train = Train {
+                head_s: service.stop().head_s,
+                speed: 0.0,
+            };
+            *step = Step::default();
+            *signals = Signals::default();
+            signals.update(&service, &train, &step);
+            last.0 = None;
+            if let Some(mut timetable) = timetable {
+                timetable.begin(section);
+            }
+            if let (Some(mut crowd), Some(track)) = (crowd, track) {
+                crowd.begin_leg(&service, &track, clock_seed());
             }
             rig.cut();
         }
@@ -1218,6 +1252,62 @@ mod tests {
         // Nothing to go back to before the first departure.
         press(&mut world, &[KeyCode::Backspace]);
         assert_eq!(world.resource::<Service>().at, 0);
+    }
+
+    #[test]
+    fn the_run_is_chosen_before_the_start_only() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (track, route) = real();
+        let service = Service::new(&route, Section::default(), Leg::Outbound).unwrap();
+        let mut world = World::new();
+        world.insert_resource(Timetable::new(&route, &track, Section::default()).unwrap());
+        world.insert_resource(Crowd::new(real_areas(), &service, &track, 4));
+        world.insert_resource(standing(service.stop().head_s));
+        world.insert_resource(service);
+        world.insert_resource(route);
+        world.insert_resource(track);
+        world.insert_resource(still(DT));
+        world.init_resource::<Signals>();
+        world.init_resource::<LastDeparture>();
+        world.init_resource::<Controls>();
+        world.init_resource::<CameraRig>();
+        let press = |world: &mut World, key: KeyCode| {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(key);
+            world.insert_resource(keys);
+            world.run_system_once(update_service).unwrap();
+            let s = world.resource::<Service>();
+            let train = world.resource::<Train>();
+            assert_eq!(train.head_s, s.stop().head_s);
+            let waiting = world.resource::<Crowd>().people.iter();
+            let here = waiting.filter(|p| p.is_out());
+            let places = here.map(|p| (p.pos.x as i32, p.pos.z as i32));
+            let number = places.collect::<std::collections::HashSet<_>>().len();
+            assert!(number > 0, "nobody waits");
+            let ends = (
+                s.stops[0].name.clone(),
+                s.stops[s.stops.len() - 1].name.clone(),
+            );
+            let departure = world.resource::<Timetable>().departure;
+            assert_eq!(departure, departures(s.section, Leg::Outbound)[1]);
+            (ends.0, ends.1, s.phase)
+        };
+        let run = |a: &str, b: &str, phase| (a.to_string(), b.to_string(), phase);
+        let (sta, mar, san) = ("Stavanger", "Mariero", "Sandnes sentrum");
+        for (key, want) in [
+            (KeyCode::ArrowRight, run(sta, mar, Phase::Briefing)),
+            (KeyCode::ArrowRight, run(mar, san, Phase::Briefing)),
+            (KeyCode::ArrowRight, run(sta, san, Phase::Briefing)),
+            (KeyCode::ArrowLeft, run(mar, san, Phase::Briefing)),
+            (KeyCode::Enter, run(mar, san, Phase::Boarding)),
+            // Too late to change.
+            (KeyCode::ArrowRight, run(mar, san, Phase::Boarding)),
+            // Until the leg is restarted.
+            (KeyCode::Backspace, run(mar, san, Phase::Briefing)),
+            (KeyCode::ArrowLeft, run(sta, mar, Phase::Briefing)),
+        ] {
+            assert_eq!(press(&mut world, key), want, "{key:?}");
+        }
     }
 
     /// A player in the automated runs. The default one is careful.

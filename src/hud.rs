@@ -380,10 +380,13 @@ pub fn prompt_text(
     match service.phase {
         Phase::Briefing => {
             let name = |i: usize| ascii_name(&service.stops[i].name).to_uppercase();
+            let last = service.stops.len() - 1;
+            let time = service.stops[last].arrive - service.stops[0].depart;
             info(format!(
-                "{} - {}   Press Enter to start",
+                "< {} - {}, {:.0} min >   Press Enter to start",
                 name(0),
-                name(service.stops.len() - 1)
+                name(last),
+                time / 60.0
             ))
         }
         Phase::Finished => info(String::new()),
@@ -872,7 +875,9 @@ mod tests {
             .iter(&world)
             .map(|(_, t)| t.0.clone())
             .collect();
-        assert!(shown.contains(&"STAVANGER - MARIERO   Press Enter to start".to_string()));
+        assert!(
+            shown.contains(&"< STAVANGER - MARIERO, 5 min >   Press Enter to start".to_string())
+        );
     }
 
     #[test]

@@ -20,6 +20,8 @@
 //! `TRAIN_SIM_ASPECT` (`stop`, `reduced`, `go` or `dark`) makes all signals show this, with
 //! the matching distant aspect; flashing lamps stay lit.
 //!
+//! `TRAIN_SIM_STATE=start` shows the choice of run before the start.
+//!
 //! `TRAIN_SIM_BENCH=1` with the settings above takes no picture, but prints how long the game
 //! took to start and the mean time per frame without a frame limit.
 
@@ -203,6 +205,9 @@ pub fn plugin(app: &mut App) {
 
 /// Puts the service and the train in the requested situation.
 fn set_scene(state: &str, service: &mut Service, train: &mut Train) {
+    if state == "start" {
+        return;
+    }
     let (at, phase, doors) = match state {
         "doors" => (1, Phase::Boarding, 1.0),
         "summary" => (service.stops.len() - 1, Phase::Finished, 1.0),

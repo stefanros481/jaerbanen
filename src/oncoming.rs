@@ -299,6 +299,11 @@ impl Timetable {
         })
     }
 
+    /// The departure for the first leg on a section.
+    pub fn begin(&mut self, section: Section) {
+        self.departure = departures(section, Leg::Outbound)[FIRST_DEPARTURE];
+    }
+
     /// Chooses the departure for a new leg.
     pub fn draw(&mut self, section: Section, leg: Leg, seed: u32) {
         self.departure = draw_departure(section, leg, seed);
