@@ -58,3 +58,18 @@ def test_generated_assets_load():
     assert 3000 < track["length"] < 6000
     feats = json.loads((ASSETS / "features.json").read_text())
     assert {"water", "buildings", "roads", "trees"} <= feats.keys()
+
+
+def test_carve_reaches_every_cell_near_a_winding_line():
+    rng = np.random.default_rng(3)
+    grid = Grid(rng.uniform(0, 9, (300, 150)), -300.0, -20.0, 4.0)
+    t = np.linspace(0, 1100, 3000)
+    line = np.stack([200 * np.sin(t / 200), t], axis=1)
+    s = np.append(0, np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1)))
+    out = carve(grid, [Bed(line, s, s / 500, [(300.0, 400.0)])], inner=5.0, outer=22.0, bed_drop=0.0)
+    xs, zs = grid.centres()
+    away = np.stack([np.hypot(xs - x, zs - z) for x, z in line[::3]])
+    d, at = away.min(0), s[::3][away.argmin(0)]
+    bed = (d < 4.5) & ~((at > 298) & (at < 402))
+    assert bed.sum() > 500 and np.allclose(out.h[bed], at[bed] / 500, atol=0.01)
+    assert (out.h[d > 23.5] == grid.h[d > 23.5]).all()

@@ -8,7 +8,7 @@ uv run python -m landscape build   # fetch (cached in .cache/) and write the ass
 uv run pytest                      # unit tests, plus a check that the assets load
 ```
 
-Delete `.cache/` to fetch fresh data. Overpass is often busy; the tool retries with backoff
+Answers are cached per query; delete `.cache/` to fetch fresh data. Overpass is often busy; the tool retries with backoff
 across mirrors, so a first build can take several minutes.
 
 Output (local frame: origin at the Stavanger S buffer stop, +X east, −Z north, Y = metres

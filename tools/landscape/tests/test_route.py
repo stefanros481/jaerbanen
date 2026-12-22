@@ -139,3 +139,34 @@ def test_platform_beside_measures_from_the_line_it_serves():
     other = line + [16.0, 0.0]
     assert route.platform_beside(outline, other, -z) == {
         "s0": 40.0, "s1": 140.0, "side": -1.0, "inner": 2.0, "outer": 8.0}
+
+
+def test_project_finds_the_nearest_of_all_places():
+    t = np.linspace(0, 6, 5000)
+    dense = np.stack([300 * np.sin(t), -400 * t], axis=1)
+    s = route.chainage(dense)
+    fine = np.arange(0, s[-1], 0.05)
+    places = np.stack([np.interp(fine, s, dense[:, k]) for k in (0, 1)], axis=1)
+    for pt in np.random.default_rng(1).uniform((-500, -2600), (500, 200), (200, 2)):
+        _, d, _ = route.project(dense, s, pt)
+        assert abs(d - np.linalg.norm(places - pt, axis=1).min()) < 0.05
+
+
+def test_dips_are_valleys_but_not_hills_or_slopes():
+    s = np.arange(0, 3000, 20.0)
+    ground = 5 + 0.003 * s
+    valley, hill = (s > 1000) & (s < 1300), (s > 2000) & (s < 2200)
+    ground[valley] -= 4.0
+    ground[hill] += 4.0
+    assert (route.dips(s, ground, 400.0, 1.5) == valley).all()
+    assert not route.dips(s, 0.02 * s, 400.0, 1.5).any()
+
+
+def test_a_platform_beyond_the_other_track_is_not_ours():
+    z = np.linspace(0, -200, 101)
+    line, s = np.stack([np.zeros_like(z), z], axis=1), -z
+    platform = lambda side, inner: {"s0": 40.0, "s1": 140.0, "side": side, "inner": inner, "outer": inner + 8}
+    near, far = line + [4.5, 0.0], line + [13.0, 0.0]
+    assert route.beyond(platform(1.0, 5.9), line, s, near, s)
+    assert not route.beyond(platform(1.0, 1.7), line, s, far, s)  # an island between the tracks
+    assert not route.beyond(platform(-1.0, 5.9), line, s, near, s)

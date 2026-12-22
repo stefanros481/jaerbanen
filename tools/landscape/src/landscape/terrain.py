@@ -61,8 +61,22 @@ class Bed:
     skip: list[tuple[float, float]]
 
 
-def _nearest(px: np.ndarray, pz: np.ndarray, bed: Bed) -> tuple[np.ndarray, np.ndarray]:
-    """Distance to the line and chainage of the nearest place on it, for every point."""
+def _near(px: np.ndarray, pz: np.ndarray, beds: list[Bed], reach: float) -> np.ndarray:
+    """Which points may be within `reach` of a line: those in a coarse cell around it."""
+    size = 2 * reach
+    keys = lambda x, z: np.floor(x / size).astype(np.int64) * 1_000_003 + np.floor(z / size).astype(np.int64)
+    cells = []
+    for bed in beds:
+        # Close enough together that no cell on the way is left out.
+        s = np.append(np.arange(bed.s[0], bed.s[-1], reach / 2), bed.s[-1])
+        x, z = (np.interp(s, bed.s, bed.xz[:, k]) for k in (0, 1))
+        cells += [keys(x + dx, z + dz) for dx in (-size, 0, size) for dz in (-size, 0, size)]
+    return np.isin(keys(px, pz), np.concatenate(cells))
+
+
+def _nearest(px: np.ndarray, pz: np.ndarray, bed: Bed, reach: float) -> tuple[np.ndarray, np.ndarray]:
+    """Distance to the line and chainage of the nearest place on it, for every point within
+    `reach` of it; the others get an infinite distance."""
     a, b = bed.xz[:-1], bed.xz[1:]
     ab = b - a
     abl = np.maximum((ab * ab).sum(1), 1e-12)
@@ -70,19 +84,23 @@ def _nearest(px: np.ndarray, pz: np.ndarray, bed: Bed) -> tuple[np.ndarray, np.n
     best_s = np.zeros(px.shape)
     for k in range(0, len(a), 256):
         sa, sab, sl = a[k : k + 256], ab[k : k + 256], abl[k : k + 256]
-        dx = px[:, None] - sa[None, :, 0]
-        dz = pz[:, None] - sa[None, :, 1]
+        lo, hi = bed.xz[k : k + 257].min(0) - reach, bed.xz[k : k + 257].max(0) + reach
+        here = np.nonzero((px >= lo[0]) & (px <= hi[0]) & (pz >= lo[1]) & (pz <= hi[1]))[0]
+        if not len(here):
+            continue
+        dx = px[here, None] - sa[None, :, 0]
+        dz = pz[here, None] - sa[None, :, 1]
         t = np.clip((dx * sab[None, :, 0] + dz * sab[None, :, 1]) / sl[None, :], 0, 1)
         qx = dx - t * sab[None, :, 0]
         qz = dz - t * sab[None, :, 1]
         d = np.hypot(qx, qz)
         j = np.argmin(d, axis=1)
         dj = d[np.arange(len(j)), j]
-        better = dj < best_d
+        better = dj < best_d[here]
         seg = k + j
         sj = bed.s[seg] + t[np.arange(len(j)), j] * (bed.s[seg + 1] - bed.s[seg])
-        best_d = np.where(better, dj, best_d)
-        best_s = np.where(better, sj, best_s)
+        best_d[here[better]] = dj[better]
+        best_s[here[better]] = sj[better]
     return best_d, best_s
 
 
@@ -95,13 +113,15 @@ def carve(grid: Grid, beds: list[Bed], inner: float, outer: float, bed_drop: flo
     lo = np.min([bed.xz.min(0) for bed in beds], axis=0) - outer
     hi = np.max([bed.xz.max(0) for bed in beds], axis=0) + outer
     cand = np.nonzero((xs >= lo[0]) & (xs <= hi[0]) & (zs >= lo[1]) & (zs <= hi[1]))
+    near = _near(xs[cand], zs[cand], beds, outer)
+    cand = (cand[0][near], cand[1][near])
     px, pz = xs[cand], zs[cand]
     natural = h[cand]
     best_d = np.full(px.shape, np.inf)
     level = natural.copy()
     for bed in beds:
-        d, s = _nearest(px, pz, bed)
-        w = smoothstep((d - inner) / (outer - inner))
+        d, s = _nearest(px, pz, bed, outer)
+        w = smoothstep((np.minimum(d, outer) - inner) / (outer - inner))
         ground = (np.interp(s, bed.s, bed.y) - bed_drop) * (1 - w) + natural * w
         for s0, s1 in bed.skip:
             ground = np.where((s >= s0) & (s <= s1), natural, ground)

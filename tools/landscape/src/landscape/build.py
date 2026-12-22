@@ -21,6 +21,7 @@ CTRL_STEP = 20.0
 BEYOND_MARIERO = 250.0
 MAX_GRADE = 0.025
 PROFILE_WINDOW = 200.0
+DIP_WIDTH, DIP_DEPTH = 400.0, 1.5
 CARVE_INNER, CARVE_OUTER, BED_DROP = 5.0, 22.0, 0.03
 ROAD_GAP = 2.5  # roads end this far from the centre of the second track
 TREE_GAP = 5.0  # no trees closer than this to it
@@ -70,6 +71,7 @@ def build() -> None:
     # Cut the line a little beyond Mariero.
     s_mar, _, _ = route.project(dense, s2, frame.to_local(*mariero))
     keep = s2[:: route.SAMPLES_PER_SEGMENT] <= s_mar + BEYOND_MARIERO
+    beyond = ctrl[int(keep.sum()):]  # only for the slope at the end
     ctrl = ctrl[: int(keep.sum())]
 
     # Terrain grid around the line.
@@ -106,8 +108,13 @@ def build() -> None:
     mask = np.zeros(len(ctrl), bool)
     for st in structures:
         mask |= (cs >= st["s0"] - STRUCTURE_MARGIN) & (cs <= st["s1"] + STRUCTURE_MARGIN)
-    ground = grid.sample(ctrl[:, 0], ctrl[:, 1])
-    y = route.profile(cs, ground, mask, PROFILE_WINDOW, MAX_GRADE)
+    longer = np.concatenate([ctrl, beyond])
+    cs = np.concatenate([cs, cs[-1] + route.chainage(np.concatenate([ctrl[-1:], beyond]))[1:]])
+    mask = np.concatenate([mask, np.zeros(len(beyond), bool)])
+    ground = grid.sample(longer[:, 0], longer[:, 1])
+    ground = np.interp(cs, cs[~mask], ground[~mask])
+    mask |= route.dips(cs, ground, DIP_WIDTH, DIP_DEPTH)
+    y = route.profile(cs, ground, mask, PROFILE_WINDOW, MAX_GRADE)[: len(ctrl)]
     ctrl3 = np.stack([ctrl[:, 0], y, ctrl[:, 1]], axis=1)
     dense3 = route.catmull_rom_open(ctrl3)
     s3 = route.chainage(dense3)
@@ -152,7 +159,8 @@ def build() -> None:
     platforms, other_platforms = [], []
     for tags, poly in features.polygons(rail, frame, to_utm, lambda t: t.get("railway") == "platform"):
         pts = np.asarray(poly.exterior.coords)
-        if (p := route.platform_beside(pts, dense_xz, s3)):
+        p = route.platform_beside(pts, dense_xz, s3)
+        if p and not route.beyond(p, dense_xz, s3, second_xz, s_second):
             platforms.append(p)
         elif (p := route.platform_beside(pts, second_xz, s_second)):
             other_platforms.append(p)  # chainage along the second track; no stop of ours

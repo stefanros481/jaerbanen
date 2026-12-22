@@ -184,6 +184,12 @@ def project(dense: np.ndarray, s: np.ndarray, pt) -> tuple[float, float, float]:
     """Projects a 2D point onto a dense polyline. Returns (chainage, distance, side)
     where side is +1 if the point lies to the right of the direction of travel."""
     pt = np.asarray(pt, dtype=float)
+    # Only the stretches around the nearest of some places along the line can hold it.
+    n = SAMPLES_PER_SEGMENT
+    away = np.linalg.norm(dense[::n] - pt, axis=1)
+    close = np.nonzero(away <= away.min() + n * np.diff(s).max())[0] * n
+    first, last = max(0, close[0] - n), close[-1] + n + 1
+    dense, s = dense[first:last], s[first:last]
     a, b = dense[:-1], dense[1:]
     ab = b - a
     t = np.clip(((pt - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0, 1)
@@ -219,6 +225,35 @@ def profile(s: np.ndarray, ground: np.ndarray, structure: np.ndarray, window_m: 
         m = (s >= si - h) & (s <= si + h)
         out[i] = g[m].mean()
     return cap_grade(out, np.diff(s), grade)
+
+
+def dips(s: np.ndarray, ground: np.ndarray, width: float, depth: float) -> np.ndarray:
+    """Where the ground drops by more than `depth` and comes back up within `width` metres: the
+    railway crosses that on a bridge or a viaduct, even if the map does not say so."""
+    half = width / 2
+    # Level beyond both ends, or a slope there would look like one side of a valley.
+    before, after = s[0] - np.arange(width, 0, -20.0), s[-1] + np.arange(20.0, width + 1, 20.0)
+    long = np.concatenate([before, s, after])
+    level = np.concatenate([np.full(len(before), ground[0]), ground, np.full(len(after), ground[-1])])
+
+    def window(values, pick):
+        return np.array([pick(values[(long >= x - half) & (long <= x + half)]) for x in long])
+
+    filled = window(window(level, np.max), np.min)[len(before) : len(before) + len(s)]
+    return filled - ground > depth
+
+
+def beyond(platform: dict, line_xz: np.ndarray, s: np.ndarray, other_xz: np.ndarray,
+           other_s: np.ndarray) -> bool:
+    """Whether another track lies between the line and one of its platforms, which then
+    serves that track."""
+    middle = (platform["s0"] + platform["s1"]) / 2
+    i = min(int(np.searchsorted(s, middle)), len(s) - 1)
+    at = line_xz[i]
+    chainage_there, away, _ = project(other_xz, other_s, at)
+    there = np.array([np.interp(chainage_there, other_s, other_xz[:, k]) for k in (0, 1)])
+    side = project(line_xz, s, there)[2]
+    return side == platform["side"] and away < platform["inner"]
 
 
 def platform_beside(pts, line_xz: np.ndarray, s: np.ndarray) -> dict | None:

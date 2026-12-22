@@ -1,5 +1,6 @@
 """Downloads with an on-disk cache: Overpass (OpenStreetMap) and Kartverket's DTM WCS."""
 
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -21,9 +22,10 @@ TILE_PX = 500
 
 
 def overpass(name: str, query: str) -> dict:
-    """Runs an Overpass QL query, caching the JSON answer as `.cache/<name>.json`."""
+    """Runs an Overpass QL query, caching the JSON answer in `.cache/` for
+    this very query."""
     CACHE.mkdir(exist_ok=True)
-    path = CACHE / f"{name}.json"
+    path = CACHE / f"{name}_{hashlib.sha256(query.encode()).hexdigest()[:12]}.json"
     if path.exists():
         return json.loads(path.read_text())
     wait = 10
