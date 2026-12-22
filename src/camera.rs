@@ -955,10 +955,13 @@ mod tests {
         use crate::wires::supports;
         with_real(|around, route| {
             let avoid = place_lineside(around, route).avoid;
-            let poles: Vec<Vec3> = supports(around, &avoid)
+            let mut poles: Vec<Vec3> = supports(around, &avoid)
                 .iter()
                 .flat_map(|s| s.poles.iter().map(|p| p.base))
                 .collect();
+            for area in crate::passengers::test_util::real_areas() {
+                poles.extend(area.walked(around.track));
+            }
             let obstacles = Obstacles::new(&avoid.things, &poles, &around.features.trees);
             let (track, second) = (around.track, around.second.unwrap());
             let beside = Beside {

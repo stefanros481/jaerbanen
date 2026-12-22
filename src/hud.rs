@@ -327,6 +327,11 @@ pub fn prompt_text(
             "BOARDING   Departs {}   Set the reverser to {gear} (R)",
             clock_text(stop.depart)
         )),
+        Phase::Boarding if service.holding > 0 => info(format!(
+            "BOARDING   Departs {}   {} getting on or off",
+            clock_text(stop.depart),
+            service.holding
+        )),
         Phase::Boarding => info(format!("BOARDING   Departs {}", clock_text(stop.depart))),
         Phase::Ready => info("READY - press Q or E to close doors".to_string()),
         Phase::Running if train.speed != 0.0 => info(String::new()),

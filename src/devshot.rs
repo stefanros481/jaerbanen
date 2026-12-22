@@ -5,6 +5,8 @@
 //!
 //! `TRAIN_SIM_STATE` picks the moment of the service: `running` (the default when a position
 //! is given), `doors` (boarding at Paradis) or `summary` (sample results at Mariero).
+//! `TRAIN_SIM_BOARDING` lets this many seconds of boarding pass at once when the doors are open;
+//! `TRAIN_SIM_OFFSET` stops the train this far past the mark (m).
 //! `TRAIN_SIM_SITUATION` puts a signal against the train: `clear` (the default), `approach`
 //! or `held`. `TRAIN_SIM_SPEED` gives the train a speed to start with, in km/h.
 //! `TRAIN_SIM_LEG=return` looks the way the return leg goes, from the last carriage; the head
@@ -28,6 +30,7 @@ use bevy::winit::WinitPlugin;
 use crate::camera::{CameraRig, CameraView};
 use crate::controls::{self, Controls};
 use crate::oncoming::{self, Pinned};
+use crate::passengers::Ahead;
 use crate::route::Route;
 use crate::service::{Leg, Phase, Service, StopResult, score};
 use crate::signal_masts::ForcedAspect;
@@ -51,6 +54,7 @@ struct ShotRequest {
     speed: Option<f32>,
     leg: Leg,
     oncoming_s: Option<f32>,
+    offset: f32,
     target: RenderTarget,
     frame: u32,
 }
@@ -122,6 +126,9 @@ pub fn plugin(app: &mut App) {
     if let Some(aspect) = env("TRAIN_SIM_ASPECT").and_then(|v| parse_aspect(&v)) {
         app.insert_resource(aspect);
     }
+    if let Some(time) = env("TRAIN_SIM_BOARDING").and_then(|v| v.parse().ok()) {
+        app.insert_resource(Ahead(time));
+    }
     app.insert_resource(ShotRequest {
         path,
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),
@@ -134,6 +141,7 @@ pub fn plugin(app: &mut App) {
             _ => Leg::Outbound,
         },
         oncoming_s: env("TRAIN_SIM_ONCOMING_S").and_then(|v| v.parse().ok()),
+        offset: (env("TRAIN_SIM_OFFSET").and_then(|v| v.parse().ok())).unwrap_or(0.0),
         target: RenderTarget::default(),
         frame: 0,
     })
@@ -202,6 +210,7 @@ fn take_shot(
         let state = req.state.as_deref().or(req.head_s.map(|_| "running"));
         if let (Some(state), Some(mut service)) = (state, service) {
             set_scene(state, &mut service, &mut train);
+            train.head_s += req.offset;
         }
         if let Some(situation) = req.situation {
             *signals = Signals::new(situation);

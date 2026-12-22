@@ -7,6 +7,7 @@ mod hud;
 mod lineside;
 mod mesh_data;
 mod oncoming;
+mod passengers;
 mod physics;
 mod route;
 mod scenery;
@@ -60,6 +61,9 @@ fn main() {
                 )
                     .chain()
                     .run_if(resource_exists::<oncoming::Timetable>),
+                (passengers::run_crowd, passengers::place_figures)
+                    .chain()
+                    .run_if(resource_exists::<passengers::Crowd>),
                 train::animate_doors.run_if(resource_exists::<service::Service>),
                 train::place_vehicles,
                 camera::read_camera_input,
@@ -102,7 +106,7 @@ fn setup(
                 &features.buildings,
                 &terrain,
             );
-            scenery::spawn_scenery(
+            let areas = scenery::spawn_scenery(
                 &mut commands,
                 &mut meshes,
                 &mut materials,
@@ -127,6 +131,13 @@ fn setup(
                     commands.insert_resource(oncoming);
                     commands.insert_resource(timetable);
                 }
+                commands.insert_resource(passengers::Crowd::new(
+                    areas,
+                    &service,
+                    &track,
+                    passengers::FIRST_SEED,
+                ));
+                commands.insert_resource(passengers::Wardrobe::new(&mut meshes, &mut materials));
                 commands.insert_resource(service);
             }
             let second = route.second_track.clone();

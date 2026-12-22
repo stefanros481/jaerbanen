@@ -9,9 +9,11 @@ use bevy::prelude::*;
 use crate::camera::CameraRig;
 use crate::controls::Controls;
 use crate::oncoming::Timetable;
+use crate::passengers::Crowd;
 use crate::physics::DriveInput;
 use crate::route::{Platform, Route, STATION_MATCH};
 use crate::signals::{Signals, Situation};
+use crate::track::Track;
 use crate::train::{Step, Train, start_head, train_length};
 
 /// Clock time (s after midnight) that timetable times count from: 12:00:00.
@@ -239,6 +241,8 @@ pub struct Service {
     pub clock: f32,
     pub results: Vec<StopResult>,
     pub notice: Option<(Notice, f32)>,
+    /// How many passengers the doors have to stay open for.
+    pub holding: usize,
     /// Time since the doors finished opening (s).
     boarded: f32,
     ride: Ride,
@@ -308,6 +312,7 @@ impl Service {
             doors: 1.0,
             results: Vec::new(),
             notice: None,
+            holding: 0,
             boarded: 0.0,
             ride: Ride::default(),
         })
@@ -415,6 +420,7 @@ impl Service {
                         self.phase = Phase::Finished;
                     }
                 } else if self.boarded >= MIN_BOARDING
+                    && self.holding == 0
                     && self.clock >= self.stop().depart - DOOR_CLOSE_TIME
                 {
                     self.phase = Phase::Ready;
@@ -565,7 +571,7 @@ fn clock_seed() -> u32 {
 
 /// Reads the service keys (Q/E doors, Enter continue, Backspace restart) and advances the
 /// service by the step the train has just made.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_service(
     keys: Res<ButtonInput<KeyCode>>,
     route: Res<Route>,
@@ -575,7 +581,11 @@ pub fn update_service(
     mut train: ResMut<Train>,
     mut controls: ResMut<Controls>,
     mut rig: ResMut<CameraRig>,
-    timetable: Option<ResMut<Timetable>>,
+    (track, timetable, crowd): (
+        Option<Res<Track>>,
+        Option<ResMut<Timetable>>,
+        Option<ResMut<Crowd>>,
+    ),
 ) {
     let confirm = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
     if keys.just_pressed(KeyCode::Backspace) {
@@ -589,6 +599,9 @@ pub fn update_service(
             // the clock, and so runs again as it did.
             *signals = Signals::new(signals.situation);
             signals.update(&service, &train, &step);
+            if let Some(mut crowd) = crowd {
+                crowd.restart();
+            }
             rig.cut();
         }
         return;
@@ -602,6 +615,9 @@ pub fn update_service(
             *signals = Signals::new(Situation::draw(service.leg, seed));
             if let Some(mut timetable) = timetable {
                 timetable.draw(service.leg, seed);
+            }
+            if let (Some(mut crowd), Some(track)) = (crowd, track) {
+                crowd.begin_leg(&service, &track, seed);
             }
             signals.update(&service, &train, &Step::default());
         }
@@ -647,6 +663,7 @@ mod tests {
     use super::*;
     use crate::controls::Inputs;
     use crate::oncoming::{Oncoming, departures};
+    use crate::passengers::test_util::real_areas;
     use crate::physics::Reverser;
     use crate::route::{ASSET_DIR, load_route};
     use crate::signals::{DistantAspect, MainAspect, SIGNALS, varying};
@@ -824,6 +841,23 @@ mod tests {
         }
         let waited = s.clock - opened;
         assert!((waited - DOOR_OPEN_TIME - MIN_BOARDING).abs() < 0.2);
+    }
+
+    #[test]
+    fn the_doors_wait_for_the_passengers() {
+        let (_, route) = real();
+        let mut s = running(&route, Leg::Outbound, 1);
+        let train = standing(s.stop().head_s);
+        s.clock = s.stop().depart;
+        s.update(&RIGHT, &route, &train, &still(DT));
+        s.holding = 3;
+        for _ in 0..(30.0 / DT) as usize {
+            s.update(&RIGHT, &route, &train, &still(DT));
+        }
+        assert_eq!((s.phase, s.doors), (Phase::Boarding, 1.0));
+        s.holding = 0;
+        s.update(&NONE, &route, &train, &still(DT));
+        assert_eq!(s.phase, Phase::Ready);
     }
 
     #[test]
@@ -1048,6 +1082,7 @@ mod tests {
         let dir = leg.dir();
         let mut service = Service::new(&route, leg).unwrap();
         let mut signals = Signals::new(driver.situation);
+        let mut crowd = Crowd::new(real_areas(), &service, &track, 4);
         let mut controls = Controls::default();
         let mut train = standing(service.stop().head_s);
         let mut notices = Vec::new();
@@ -1133,6 +1168,11 @@ mod tests {
                 &train,
                 &step,
             );
+            crowd.step(&service, &train, &track, dt, &|_| false);
+            service.holding = crowd.holding();
+            if matches!(service.phase, Phase::Closing | Phase::Running) {
+                assert_eq!(service.holding, 0, "somebody in a closing door");
+            }
             if let Some((new, left)) = service.notice
                 && notice.is_none_or(|(old, before)| old != new || left > before)
             {

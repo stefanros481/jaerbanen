@@ -90,6 +90,9 @@ fn on_road(road: &Road, p: Vec2) -> bool {
     })
 }
 
+/// Widest road that is only a footpath (m).
+const FOOTPATH: f32 = 2.5;
+
 /// Whether a tree (as in [`Features::trees`]) hides `b` from `a`.
 pub fn tree_hides(t: &[f32; 5], a: Vec3, b: Vec3) -> bool {
     let [x, z, y, h, _] = *t;
@@ -124,6 +127,11 @@ impl Surroundings<'_> {
 
     /// Whether there is a building within `gap` metres of `p`, or a tree or a road at it.
     pub fn is_built_or_grown(&self, p: Vec3, gap: f32) -> bool {
+        self.has_no_room_for_path(p, gap) || self.features.roads.iter().any(|r| on_road(r, p.xz()))
+    }
+
+    /// The same, but footpaths do not count.
+    pub fn has_no_room_for_path(&self, p: Vec3, gap: f32) -> bool {
         let at = p.xz();
         let building = [-gap, 0.0, gap].iter().any(|dx| {
             [-gap, 0.0, gap]
@@ -133,7 +141,7 @@ impl Surroundings<'_> {
         let tree = |t: &[f32; 5]| at.distance(Vec2::new(t[0], t[1])) < TREE_SPREAD * t[3] + 0.5;
         building
             || self.features.trees.iter().any(tree)
-            || self.features.roads.iter().any(|r| on_road(r, at))
+            || (self.features.roads.iter()).any(|r| r.width > FOOTPATH && on_road(r, at))
     }
 
     /// Driver's eye when the front of the train is at `s`.

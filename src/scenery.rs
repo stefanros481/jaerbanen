@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use crate::gradient_posts::{PostsData, post_points, posts_data};
 use crate::lineside::{Spot, Surroundings, TREE_SPREAD, tree_hides};
 use crate::mesh_data::{MeshData, hash01};
+use crate::passengers::{Area, exit_data};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Service};
 use crate::signal_masts::{Mast, masts_data, placed_masts, sight_lines, spawn_lamps};
@@ -25,7 +26,7 @@ const ROAD_STEP: f32 = 2.0;
 const ROAD_LIFT: f32 = 0.12;
 const LAKE_LIFT: f32 = 0.05;
 /// Platform top above the rail head (m).
-const PLATFORM_HEIGHT: f32 = 0.55;
+pub const PLATFORM_HEIGHT: f32 = 0.55;
 const PLATFORM_STEP: f32 = 2.0;
 /// Trees are modelled 10 m tall and scaled to their height.
 const TREE_MODEL_HEIGHT: f32 = 10.0;
@@ -106,7 +107,7 @@ pub fn road_data(road: &Road, terrain: &Terrain) -> MeshData {
 }
 
 /// Point beside the track at `s`: `lateral` metres out on `side`, `up` above the track bed.
-fn beside(track: &Track, side: f32, s: f32, lateral: f32, up: f32) -> Vec3 {
+pub fn beside(track: &Track, side: f32, s: f32, lateral: f32, up: f32) -> Vec3 {
     track.position(s) + track.right(s) * (lateral * side) + Vec3::Y * up
 }
 
@@ -131,6 +132,27 @@ pub fn stop_mark_data(p: &Platform, track: &Track, lead_s: f32) -> MeshData {
     m.push_oriented_box(at(p.inner + 1.0, 2.4), axes, Vec3::new(0.32, 0.09, 0.05));
     m.fill_color(srgb(0.08, 0.08, 0.09));
     m
+}
+
+/// Distances from the track of the front and back posts of a platform's shelter (m).
+fn shelter_depth(p: &Platform) -> [f32; 2] {
+    let width = (p.outer - p.inner).min(6.0);
+    [p.inner + 1.5, p.inner + (width - 0.5).max(2.5)]
+}
+
+/// Along the platform from its middle: the posts of the shelter and of the name board (m).
+const SHELTER_POSTS: [f32; 2] = [-4.0, 4.0];
+const NAME_POSTS: [f32; 2] = [7.0, 9.4];
+
+/// Where the posts on a platform stand, as (distance along, distance from) the track.
+pub fn platform_posts(p: &Platform, track: &Track) -> Vec<Vec2> {
+    let mid = (p.s0.max(0.0) + p.s1.min(track.length())) / 2.0;
+    let [front, back] = shelter_depth(p);
+    let shelter = SHELTER_POSTS
+        .iter()
+        .flat_map(|ds| [front, back].map(|out| Vec2::new(mid + ds, out)));
+    let name = NAME_POSTS.iter().map(|ds| Vec2::new(mid + ds, front));
+    shelter.chain(name).collect()
 }
 
 /// Platform slab beside the track, with a shelter and a blank name board at mid-length.
@@ -205,15 +227,14 @@ fn platform_mesh(p: &Platform, track: &Track, outer: impl Fn(f32) -> f32) -> Mes
 
     // Shelter: four posts and a roof, set back from the edge.
     let mid = (s0 + s1) / 2.0;
-    let width = (p.outer - p.inner).min(6.0);
-    let (l0, l1) = (p.inner + 1.5, p.inner + (width - 0.5).max(2.5));
+    let [l0, l1] = shelter_depth(p);
     let t = track.tangent(mid);
     let axes = [
         track.right(mid),
         Vec3::Y,
         Vec3::new(t.x, 0.0, t.z).normalize(),
     ];
-    for ds in [-4.0, 4.0] {
+    for ds in SHELTER_POSTS {
         for l in [l0, l1] {
             let base = at(mid + ds, l, lift);
             m.push_beam(base, base + Vec3::Y * 2.6, 0.12, 0.12);
@@ -226,7 +247,7 @@ fn platform_mesh(p: &Platform, track: &Track, outer: impl Fn(f32) -> f32) -> Mes
         Vec3::new((l1 - l0) / 2.0 + 0.4, 0.1, 4.6),
     );
     // Name board on two posts beyond the shelter.
-    for ds in [7.0, 9.4] {
+    for ds in NAME_POSTS {
         let base = at(mid + ds, l0, lift);
         m.push_beam(base, base + Vec3::Y * 2.4, 0.08, 0.08);
     }
@@ -311,7 +332,7 @@ pub struct Skyline {
 }
 
 /// Even-odd point-in-polygon test on an (x, z) ring.
-fn inside(ring: &[[f32; 2]], x: f32, z: f32) -> bool {
+pub fn inside(ring: &[[f32; 2]], x: f32, z: f32) -> bool {
     let mut odd = false;
     let n = ring.len();
     for i in 0..n {
@@ -468,6 +489,20 @@ fn stop_marks(route: &Route) -> Vec<(Platform, f32)> {
     marks
 }
 
+/// The platforms that a train of ours fits at, with the ways of the passengers.
+pub fn passenger_areas(
+    around: &Surroundings,
+    route: &Route,
+    things: &[Vec3],
+    poles: &[Vec3],
+) -> Vec<Area> {
+    let fits = |p: &&Platform| p.s1 - p.s0 >= train_length();
+    let platforms = route.platforms.iter().filter(fits);
+    platforms
+        .map(|p| Area::new(around, p, things, poles))
+        .collect()
+}
+
 /// Everything that is placed beside the track.
 pub struct Lineside {
     pub posts: PostsData,
@@ -509,7 +544,7 @@ pub fn spawn_scenery(
     route: &Route,
     track: &Track,
     terrain: &Terrain,
-) {
+) -> Vec<Area> {
     let painted = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 0.85,
@@ -597,9 +632,21 @@ pub fn spawn_scenery(
     spawn(masts_mesh.edges, &reflective);
     spawn_lamps(commands, meshes, materials, &around, &placed.masts);
     let poles = spawn_wires(commands, meshes, &painted, &around, &placed.avoid);
+    let areas = passenger_areas(&around, route, &placed.avoid.things, &poles);
+    let mut keep_off = poles;
+    for area in &areas {
+        let exit = exit_data(&area.platform, &area.exit, track, terrain);
+        if !exit.positions.is_empty() {
+            commands.spawn((
+                Mesh3d(meshes.add(exit.into_mesh())),
+                MeshMaterial3d(painted.clone()),
+            ));
+        }
+        keep_off.extend(area.walked(track));
+    }
     commands.insert_resource(Obstacles::new(
         &placed.avoid.things,
-        &poles,
+        &keep_off,
         &features.trees,
     ));
     commands.insert_resource(skyline);
@@ -618,6 +665,7 @@ pub fn spawn_scenery(
                 .with_scale(Vec3::splat(h / TREE_MODEL_HEIGHT)),
         ));
     }
+    areas
 }
 
 #[cfg(test)]

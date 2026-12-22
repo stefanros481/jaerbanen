@@ -277,6 +277,31 @@ pub fn animate_doors(service: Res<Service>, mut leaves: Query<(&DoorLeaf, &mut T
     }
 }
 
+/// A door of the train when it stands at a platform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoorPlace {
+    /// Distance along the track of its middle (m).
+    pub s: f32,
+    /// Direction along the track to the middle of its carriage (+1 / -1), away from the door of
+    /// the next carriage.
+    pub inwards: f32,
+}
+
+/// The passenger doors on one side of a train standing with its head at `head_s`.
+pub fn door_places(track: &Track, head_s: f32) -> Vec<DoorPlace> {
+    let mut doors = Vec::new();
+    for v in consist_vehicles().iter().skip(1) {
+        let (pos, rot) = vehicle_pose(track, head_s - v.centre_offset, v.bogie_half);
+        for z in [-DOOR_Z, DOOR_Z] {
+            doors.push(DoorPlace {
+                s: track.nearest(pos + rot * Vec3::Z * z).0,
+                inwards: z.signum(),
+            });
+        }
+    }
+    doors
+}
+
 /// Passenger carriage, 24 m, 2.9 m wide, 3.8 m above the rail head.
 pub fn carriage_data() -> VehicleData {
     let mut d = VehicleData::default();
