@@ -63,3 +63,14 @@ About the size of the sound or gradient work. The parts build on each other, so 
 
 ## Not included
 Other trains than this one, signals for the second track, freight trains, passengers, and any effect on your score.
+
+## Built: what differs from the plan
+- **Meetings** were checked with the automated driver in every signal situation: exactly one per leg for each departure, within 30 m of the table when the signals are clear.
+- **No markers:** the other train's vehicles have a component of their own instead, so nothing that follows your train can match them.
+- **The other train is not always at a terminus when a leg ends.** It is then moved for the next leg, but never closer than about 1.2 km to you.
+- **Smallest gap** between the trains: 0.96 m, overhang in curves included.
+- **Platform at Stavanger:** the end of the platform between the tracks reached into the second track. It is now drawn narrower there; stops are unaffected.
+- **Rail joints** of the other train are left out: there was too little volume left for them.
+- **Volume:** your own train is never turned down; the other train gives way. In outside views the horn during the rush of air could exceed the output in theory (1.29 if every clip peaked at once). A rendered pass with both peaked at 0.58.
+- **A second, softer rush of air** as the rear passes.
+- **Frame time** without a frame limit, 2560 x 1440, during a pass: cab 7.1 ms (7.0 before), chase 8.5 ms (9.6 before), one run each. With the limit it held 60 fps, slowest frame 20 ms.

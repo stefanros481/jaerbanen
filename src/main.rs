@@ -6,7 +6,6 @@ mod gradient_posts;
 mod hud;
 mod lineside;
 mod mesh_data;
-#[allow(dead_code)] // some of it is for the sound of the other train
 mod oncoming;
 mod physics;
 mod route;
