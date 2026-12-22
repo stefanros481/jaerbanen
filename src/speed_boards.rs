@@ -8,6 +8,7 @@ use crate::lineside::{Spot, Surroundings, View};
 use crate::mesh_data::MeshData;
 use crate::route::SpeedLimit;
 use crate::scenery::srgb;
+use crate::track::Track;
 
 /// How far ahead of a lower limit its warning stands (m): at 1000 m for the 40 km/h into
 /// Stavanger. Slowing down from 80 km/h takes 370 m at a gentle 0.5 m/s^2.
@@ -83,6 +84,14 @@ pub fn placed_boards(
         .into_iter()
         .filter(on_line)
         .filter_map(|b| Some((b, around.best_spot(b.s, b.dir, LATERAL, height, taken)?)))
+        .collect()
+}
+
+/// Where the given boards stand.
+pub fn board_points(track: &Track, boards: &[(Board, Spot)]) -> Vec<Vec3> {
+    boards
+        .iter()
+        .map(|(_, spot)| spot.view(track).origin)
         .collect()
 }
 

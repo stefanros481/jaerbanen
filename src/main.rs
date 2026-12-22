@@ -9,6 +9,7 @@ mod physics;
 mod route;
 mod scenery;
 mod service;
+mod signal_masts;
 mod signals;
 mod sound;
 mod speed_boards;
@@ -56,6 +57,10 @@ fn main() {
                 hud::update_service_hud,
             )
                 .chain(),
+        )
+        .add_systems(
+            Update,
+            signal_masts::light_lamps.after(service::update_service),
         )
         .run();
 }

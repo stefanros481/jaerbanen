@@ -7,6 +7,8 @@
 //! is given), `doors` (boarding at Paradis) or `summary` (sample results at Mariero).
 //! `TRAIN_SIM_LEG=return` looks the way the return leg goes, from the last carriage; the head
 //! position is still that of the locomotive.
+//! `TRAIN_SIM_ASPECT` (`stop`, `reduced`, `go` or `dark`) makes all signals show this, with
+//! the matching distant aspect; flashing lamps stay lit.
 
 use std::time::Duration;
 
@@ -21,6 +23,8 @@ use bevy::winit::WinitPlugin;
 use crate::camera::{CameraRig, CameraView};
 use crate::controls::{self, Controls};
 use crate::service::{Leg, Phase, Service, StopResult, score};
+use crate::signal_masts::ForcedAspect;
+use crate::signals::{DistantAspect, MainAspect};
 use crate::train::Train;
 
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
@@ -48,6 +52,17 @@ fn parse_view(s: &str) -> Option<CameraView> {
         "orbit" => Some(CameraView::Orbit),
         _ => None,
     }
+}
+
+fn parse_aspect(s: &str) -> Option<ForcedAspect> {
+    let (main, distant) = match s.to_ascii_lowercase().as_str() {
+        "stop" => (MainAspect::Stop, DistantAspect::ExpectStop),
+        "reduced" => (MainAspect::Reduced, DistantAspect::ExpectReduced),
+        "go" => (MainAspect::Go, DistantAspect::ExpectGo),
+        "dark" => (MainAspect::Dark, DistantAspect::Dark),
+        _ => return None,
+    };
+    Some(ForcedAspect { main, distant })
 }
 
 /// True when the game only runs to take a screenshot.
@@ -82,6 +97,9 @@ pub fn plugin(app: &mut App) {
         return;
     };
     let env = |k: &str| std::env::var(k).ok();
+    if let Some(aspect) = env("TRAIN_SIM_ASPECT").and_then(|v| parse_aspect(&v)) {
+        app.insert_resource(aspect);
+    }
     app.insert_resource(ShotRequest {
         path,
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),
