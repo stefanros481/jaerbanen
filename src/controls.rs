@@ -13,7 +13,7 @@ const BRAKE_APPLY_RATE: f32 = 1.5;
 const BRAKE_RELEASE_RATE: f32 = 2.0;
 /// Reverser can only be moved below this speed (m/s).
 const REVERSER_MAX_SPEED: f32 = 0.5;
-/// The emergency latch releases below this speed (m/s).
+/// Below this speed (m/s) the brake counts as having stopped the train.
 const STOPPED_SPEED: f32 = 0.01;
 /// Forward -> Neutral -> Reverse -> Neutral -> Forward.
 const REVERSER_CYCLE: [Reverser; 4] = [
@@ -69,7 +69,9 @@ impl Controls {
         if input.emergency_pressed {
             self.emergency = true;
         }
-        if self.emergency && speed.abs() < STOPPED_SPEED {
+        // Only at an exact stand, where the holding brake takes over: any earlier and a
+        // descent would set the train rolling again.
+        if self.emergency && speed == 0.0 {
             self.emergency = false;
             self.brake = 0.0;
         }

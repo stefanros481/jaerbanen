@@ -718,6 +718,37 @@ mod tests {
     }
 
     #[test]
+    fn emergency_stop_on_a_descent_holds_the_train() {
+        use crate::controls::{Controls, Inputs};
+        let track = real_track();
+        let [(up_s, _), (down_s, _)] = steepest(&track);
+        // Down towards Mariero, and with the carriages leading down towards Paradis.
+        for (head_s, dir) in [(down_s, 1.0), (up_s, -1.0)] {
+            for fps in [30.0, 60.0, 144.0] {
+                // Many speeds, as the last step before the stand differs for each.
+                for i in 0..100 {
+                    let speed = dir * (3.0 + 0.037 * i as f32);
+                    let mut train = Train { head_s, speed };
+                    let mut controls = Controls::default();
+                    let mut inputs = Inputs {
+                        emergency_pressed: true,
+                        ..default()
+                    };
+                    for _ in 0..(15.0 * fps) as usize {
+                        controls.update(&inputs, 1.0 / fps, train.speed);
+                        inputs.emergency_pressed = false;
+                        step_train(&track, &mut train, &controls.drive_input(), 1.0 / fps);
+                    }
+                    let slope = slope_accel(train.gradient(&track));
+                    assert!(slope * dir > 0.05, "not a descent");
+                    assert_eq!(train.speed, 0.0, "from {speed} m/s at {fps} fps");
+                    assert!(!controls.emergency && controls.brake == 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn curve_warning_leaves_room_to_brake_on_the_steepest_descent() {
         let track = real_track();
         let slope = slope_accel(steepest(&track)[1].1);
