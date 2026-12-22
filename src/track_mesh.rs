@@ -20,6 +20,8 @@ const SLEEPER_LENGTH: f32 = 0.25;
 const SLEEPER_SPACING: f32 = 0.6;
 const RING_STEP: f32 = 0.5;
 const TEXTURE_TILE: f32 = 2.0;
+/// Side of the square cells that the track is cut into for drawing (m).
+const PIECE: f32 = 128.0;
 
 /// Number of extrusion rings (excluding the duplicated closing ring) and their spacing.
 fn ring_layout(track: &Track, step: f32) -> (usize, f32) {
@@ -261,10 +263,12 @@ pub fn spawn_tracks(
         ..default()
     });
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
-        commands.spawn((
-            Mesh3d(meshes.add(m.into_mesh())),
-            MeshMaterial3d(mat.clone()),
-        ));
+        for part in m.split(PIECE) {
+            commands.spawn((
+                Mesh3d(meshes.add(part.into_mesh())),
+                MeshMaterial3d(mat.clone()),
+            ));
+        }
     };
 
     for track in tracks {
@@ -283,6 +287,7 @@ pub fn spawn_tracks(
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +300,29 @@ mod tests {
             Vec3::new(80.0, 2.0, -400.0),
             Vec3::new(200.0, 2.0, -500.0),
         ])
+    }
+
+    #[test]
+    fn splitting_keeps_every_triangle() {
+        let whole = ballast_data(&open_track());
+        let parts = whole.split(PIECE);
+        assert!(parts.len() > 3);
+        let corners = |m: &MeshData| -> Vec<[u32; 3]> {
+            let corner = |i: &u32| m.positions[*i as usize].map(f32::to_bits);
+            m.indices.iter().map(corner).collect()
+        };
+        for p in &parts {
+            assert_valid(p, "piece of ballast");
+        }
+        let sorted = |mut v: Vec<[[u32; 3]; 3]>| {
+            v.sort_unstable();
+            v
+        };
+        let triangles = |m: &MeshData| corners(m).as_chunks::<3>().0.to_vec();
+        assert_eq!(
+            sorted(triangles(&whole)),
+            sorted(parts.iter().flat_map(triangles).collect())
+        );
     }
 
     #[test]

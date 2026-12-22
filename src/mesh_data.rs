@@ -1,6 +1,8 @@
 //! CPU-side mesh construction helpers shared by the track and train builders.
 //! Keeping geometry as plain data (not `Mesh`) lets it be unit tested without a GPU.
 
+use std::collections::HashMap;
+
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -25,6 +27,36 @@ pub fn hash01(x: u32, y: u32, seed: u32) -> f32 {
 }
 
 impl MeshData {
+    /// Cuts the mesh into square cells of the ground, by the first corner of each triangle,
+    /// so that what is out of view is not drawn.
+    pub fn split(&self, cell: f32) -> Vec<MeshData> {
+        let mut parts: Vec<MeshData> = Vec::new();
+        let mut cells: HashMap<(i32, i32), usize> = HashMap::new();
+        // Where each vertex went last: in which part, and as which vertex.
+        let mut moved = vec![(usize::MAX, 0); self.positions.len()];
+        for t in self.indices.as_chunks::<3>().0 {
+            let [x, _, z] = self.positions[t[0] as usize];
+            let key = ((x / cell).floor() as i32, (z / cell).floor() as i32);
+            let k = *cells.entry(key).or_insert_with(|| {
+                parts.push(MeshData::default());
+                parts.len() - 1
+            });
+            let part = &mut parts[k];
+            for &i in t {
+                let i = i as usize;
+                if moved[i].0 != k {
+                    moved[i] = (k, part.positions.len() as u32);
+                    part.positions.push(self.positions[i]);
+                    part.normals.push(self.normals[i]);
+                    part.uvs.extend(self.uvs.get(i));
+                    part.colors.extend(self.colors.get(i));
+                }
+                part.indices.push(moved[i].1);
+            }
+        }
+        parts
+    }
+
     pub fn push_vertex(&mut self, p: Vec3, n: Vec3, uv: Vec2) -> u32 {
         self.positions.push(p.to_array());
         self.normals.push(n.to_array());

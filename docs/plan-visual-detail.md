@@ -81,3 +81,12 @@ Each one leaves the game playable, with `cargo test`, clippy and the tool's test
 
 ## Not included
 A train on the second track, depot and sidings, switches, road bridges, and lit windows.
+
+## Built: what differs from the plan
+- **Poles and signals:** no layout keeps every pole out of every line of sight, so a pole may slide past in front of a signal. Counting poles and wires, a signal is hidden at no more than 4 of 26 checked distances. Without them, every signal is seen from at least as many distances as before.
+- **Masts:** those at 620 and 2650 m stand 5.0 m out instead of 3.7 m, as signals for both directions now share a side and hid each other. The mast for 620 is at 615 m and the one for 1900 at 1903 m.
+- **Gradient posts:** one, at 2955 m, stands beyond the second track, as the ground on the left is too low by the bridge.
+- **Garages and sheds** without a mapped height are now 4 m high (barns and boathouses 6 m) instead of 9 m.
+- **Stavanger platform 1** is not drawn, although it lies beside the second track.
+- **Contact wire height:** 5.60 m is supported by search extracts of older Norwegian rules (JD 542). The documents themselves could not be opened, and the current edition was not checked.
+- **Track in pieces:** the track was one mesh for the whole line and drawn in full every frame. It is now cut into 128 m cells. This more than made up for the second track, wires and windows: the average frame at 2560 x 1440 without a frame limit took 8.7-9.9 ms afterwards, 10.2-10.7 ms before (M4, ten places, cab and chase, two runs each).
