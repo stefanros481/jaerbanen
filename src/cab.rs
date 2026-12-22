@@ -845,7 +845,12 @@ mod tests {
         assert_eq!(lit(&r), [false, true, false]);
         let dir = std::path::Path::new(crate::route::ASSET_DIR);
         let (_, route) = crate::route::load_route(dir).unwrap();
-        let service = Service::new(&route, crate::service::Leg::Outbound).unwrap();
+        let service = Service::new(
+            &route,
+            crate::service::Section::North,
+            crate::service::Leg::Outbound,
+        )
+        .unwrap();
         let stand = Train {
             head_s: 500.0,
             speed: 0.0,

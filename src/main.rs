@@ -128,8 +128,10 @@ fn setup(
                 &terrain,
             );
             // Without the timetable's stations the line can still be driven freely.
-            if let Some(service) = service::Service::new(&route, service::Leg::Outbound) {
-                if let Some(timetable) = oncoming::Timetable::new(&route, &track) {
+            if let Some(service) =
+                service::Service::new(&route, service::Section::default(), service::Leg::Outbound)
+            {
+                if let Some(timetable) = oncoming::Timetable::new(&route, &track, service.section) {
                     let oncoming = timetable.at(&service);
                     if let Some(second) = oncoming::track(&route) {
                         oncoming::spawn_oncoming(

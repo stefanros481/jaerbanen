@@ -4,7 +4,7 @@
 //! `TRAIN_SIM_SHOT=out.png TRAIN_SIM_HEAD_S=1300 TRAIN_SIM_VIEW=trackside cargo run --release`
 //!
 //! `TRAIN_SIM_STATE` picks the moment of the service: `running` (the default when a position
-//! is given), `doors` (boarding at Paradis) or `summary` (sample results at Mariero).
+//! is given), `doors` (boarding at Paradis) or `summary` (sample results at the end).
 //! `TRAIN_SIM_BOARDING` lets this many seconds of boarding pass at once when the doors are open;
 //! `TRAIN_SIM_OFFSET` stops the train this far past the mark (m).
 //! `TRAIN_SIM_SITUATION` puts a signal against the train: `clear` (the default), `approach`
@@ -205,10 +205,14 @@ pub fn plugin(app: &mut App) {
 fn set_scene(state: &str, service: &mut Service, train: &mut Train) {
     let (at, phase, doors) = match state {
         "doors" => (1, Phase::Boarding, 1.0),
-        "summary" => (2, Phase::Finished, 1.0),
+        "summary" => (service.stops.len() - 1, Phase::Finished, 1.0),
         _ => {
             let ahead = |s: &crate::service::StopPoint| s.head_s > train.head_s;
-            let at = service.stops.iter().position(ahead).unwrap_or(2);
+            let at = service
+                .stops
+                .iter()
+                .position(ahead)
+                .unwrap_or(service.stops.len() - 1);
             (at.max(1), Phase::Running, 0.0)
         }
     };
@@ -219,7 +223,8 @@ fn set_scene(state: &str, service: &mut Service, train: &mut Train) {
         train.head_s = service.stop().head_s;
     }
     if phase == Phase::Finished {
-        for (i, error_m, decel, late) in [(1, 1.5, 0.2, 4.0), (2, -7.0, 1.0, 20.0)] {
+        for i in 1..service.stops.len() {
+            let (error_m, decel, late) = [(1.5, 0.2, 4.0), (-7.0, 1.0, 20.0)][(i + 1) % 2];
             service.results.push(StopResult {
                 name: service.stops[i].name.clone(),
                 missed: false,

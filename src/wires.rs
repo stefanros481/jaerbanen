@@ -55,6 +55,12 @@ const MAX_SIGHTS: usize = 2;
 const SIGHT_COST: f32 = 0.3;
 /// Ground that a pole can stand on, relative to the track bed (m).
 const GROUND_RANGE: std::ops::RangeInclusive<f32> = -2.5..=1.2;
+/// The track is on a bridge where the ground under its middle is this far below the bed (m).
+const BRIDGE_DEPTH: f32 = 1.0;
+/// Lower end of a pole on a bridge, below the top of the rails (m).
+const BRIDGE_FOOT: f32 = 1.0;
+/// What a place costs, in poles, where they have to stand on the left of the tracks.
+const LEFT_COST: f32 = 1.0;
 
 /// Supports whose meshes are merged into one.
 const CHUNK: usize = 8;
@@ -66,8 +72,17 @@ pub struct Pole {
     pub base: Vec3,
     /// Horizontal, away from the tracks.
     out: Vec3,
+    /// It is fixed to the side of a bridge, not to the ground.
+    on_bridge: bool,
     /// Places on the contact wires.
     holds: Vec<Vec3>,
+}
+
+impl Pole {
+    fn is_left_of(&self, track: &Track) -> bool {
+        let (_, lateral) = track.nearest(self.base);
+        lateral < 0.0
+    }
 }
 
 /// The poles at one place along the line.
@@ -151,8 +166,8 @@ fn covers(avoid: &Avoid, p: Vec3) -> usize {
     avoid.sights.iter().filter(crosses).count()
 }
 
-/// Whether a pole can stand at `p`.
-fn is_clear(around: &Surroundings, avoid: &Avoid, p: Vec3) -> bool {
+/// Whether a pole can stand at `p`, on the ground or on a bridge.
+fn is_clear(around: &Surroundings, avoid: &Avoid, p: Vec3, on_bridge: bool) -> bool {
     let at = p.xz();
     let beside = |track: &Track, platforms: &[Platform]| {
         let (s, out) = track.nearest(p);
@@ -160,7 +175,7 @@ fn is_clear(around: &Surroundings, avoid: &Avoid, p: Vec3) -> bool {
             && platforms.iter().all(|pl| platform_allows(pl, s, out))
     };
     let ground = around.terrain.height_at(p.x, p.z);
-    GROUND_RANGE.contains(&(ground - (p.y - RAIL_TOP)))
+    (on_bridge || GROUND_RANGE.contains(&(ground - (p.y - RAIL_TOP))))
         && !around.is_built_or_grown(p, 1.0)
         && beside(around.track, around.platforms)
         && around
@@ -175,11 +190,19 @@ fn is_clear(around: &Surroundings, avoid: &Avoid, p: Vec3) -> bool {
 
 /// The poles at `s` along the outer one of the tracks, if there is room for them.
 fn support(around: &Surroundings, avoid: &Avoid, s: f32, sign: f32) -> Option<Support> {
-    let pole = |track: &Track, s: f32, holds: Vec<Vec3>| {
-        let base = track.position(s) + track.right(s) * POLE_LATERAL + Vec3::Y * RAIL_TOP;
-        let out = track.right(s);
-        is_clear(around, avoid, base).then_some(Pole { base, out, holds })
+    let pole_at = |track: &Track, s: f32, side: f32, holds: Vec<Vec3>| {
+        let (centre, out) = (track.position(s), track.right(s) * side);
+        let base = centre + out * POLE_LATERAL + Vec3::Y * RAIL_TOP;
+        let below = |p: Vec3| centre.y - around.terrain.height_at(p.x, p.z);
+        let on_bridge = below(centre) > BRIDGE_DEPTH && below(base) > BRIDGE_DEPTH;
+        is_clear(around, avoid, base, on_bridge).then_some(Pole {
+            base,
+            out,
+            on_bridge,
+            holds,
+        })
     };
+    let pole = |track: &Track, s: f32, holds| pole_at(track, s, 1.0, holds);
     let Some(second) = around.second else {
         let ours = contact(around.track, s, sign);
         return Some(Support {
@@ -203,7 +226,9 @@ fn support(around: &Surroundings, avoid: &Avoid, s: f32, sign: f32) -> Option<Su
             pole(second, s, vec![theirs.1])?,
         ]
     } else {
-        vec![pole(second, s, vec![theirs.1, ours.1])?]
+        let holds = vec![theirs.1, ours.1];
+        let right = pole(second, s, holds.clone());
+        vec![right.or_else(|| pole_at(around.track, s1, -1.0, holds))?]
     };
     Some(Support {
         poles,
@@ -240,7 +265,8 @@ pub fn supports(around: &Surroundings, avoid: &Avoid) -> Vec<Support> {
                 continue;
             };
             let sights: usize = here.poles.iter().map(|p| covers(avoid, p.base)).sum();
-            let price = 1.0 + SIGHT_COST * sights as f32;
+            let left = here.poles.iter().any(|p| p.is_left_of(around.track));
+            let price = 1.0 + SIGHT_COST * sights as f32 + LEFT_COST * f32::from(left);
             if s <= END_GAP as usize {
                 best[s][k].0 = 0.0;
             }
@@ -257,7 +283,8 @@ pub fn supports(around: &Surroundings, avoid: &Avoid) -> Vec<Support> {
             }
         }
     }
-    let ends = (places.len().saturating_sub(END_GAP as usize)..places.len())
+    let near_end = (outer.length() - END_GAP).ceil() as usize;
+    let ends = (near_end..places.len())
         .flat_map(|s| [(s, 0), (s, 1)])
         .filter(|&(s, k)| best[s][k].0.is_finite());
     let Some((mut s, mut k)) = ends.min_by(|a, b| best[a.0][a.1].0.total_cmp(&best[b.0][b.1].0))
@@ -278,10 +305,24 @@ pub fn supports(around: &Surroundings, avoid: &Avoid) -> Vec<Support> {
 
 /// Adds a pole with its arm and what holds the wires.
 fn push_pole(m: &mut MeshData, pole: &Pole, ground: f32) {
-    let Pole { base, out, holds } = pole;
+    let Pole {
+        base,
+        out,
+        on_bridge,
+        holds,
+    } = pole;
     let along = out.cross(Vec3::Y);
     let axes = [*out, Vec3::Y, along];
-    let foot = Vec3::new(base.x, ground - 0.5, base.z);
+    let foot = if *on_bridge {
+        // Brackets reach for the side of the bridge.
+        for down in [0.35, 0.8] {
+            let at = *base - Vec3::Y * down;
+            m.push_beam(at, at - *out * 1.4, 0.14, 0.14);
+        }
+        *base - Vec3::Y * BRIDGE_FOOT
+    } else {
+        Vec3::new(base.x, ground - 0.5, base.z)
+    };
     m.push_beam(foot, *base + Vec3::Y * POLE_TOP, POLE_WIDTH, POLE_WIDTH);
     let reach = |p: Vec3| (*base - p).dot(*out);
     let longest = holds.iter().map(|p| reach(*p)).fold(0.0, f32::max) + 0.4;
@@ -499,13 +540,14 @@ mod tests {
                     let mut m = MeshData::default();
                     push_pole(&mut m, pole, ground);
                     assert_valid(&m, "pole");
-                    assert!(m.bounds().0.y < ground, "floating at {p}");
+                    assert!(pole.on_bridge || m.bounds().0.y < ground, "floating at {p}");
                     // Up to the wires, nothing comes near a train on either track.
                     for v in m.positions.iter().map(|v| Vec3::from_array(*v)) {
                         for track in [around.track, around.second.unwrap()] {
                             let away = track.position(track.nearest(v).0).xz().distance(v.xz());
                             assert!(
-                                away > 2.5 || v.y > p.y + CONTACT_HEIGHT - 0.1,
+                                away > 2.5
+                                    || !(p.y - 0.2..p.y + CONTACT_HEIGHT - 0.1).contains(&v.y),
                                 "{v} is {away} m from the centre"
                             );
                         }
@@ -514,7 +556,7 @@ mod tests {
             }
             // At Stavanger and around Paradis the tracks are far apart.
             assert!(
-                (10..25).contains(&own),
+                (10..35).contains(&own),
                 "{own} supports with separate poles"
             );
         });

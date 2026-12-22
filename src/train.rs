@@ -809,7 +809,7 @@ mod tests {
     fn gradient_on_the_real_route() {
         let track = real_track();
         let [(_, up), (_, down)] = steepest(&track);
-        assert!((0.009..=0.010).contains(&up), "steepest climb {up}");
+        assert!((0.015..=0.017).contains(&up), "steepest climb {up}");
         assert!((-0.010..=-0.009).contains(&down), "steepest descent {down}");
         // At the Paradis stop: up on the way out, so the pull is backwards, and helps
         // the train along on the way back.

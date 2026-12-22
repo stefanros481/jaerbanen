@@ -23,7 +23,7 @@ GREEN_DENSITY = {
     "park": (1 / 250, (1, 2, 2)),
     "grass": (1 / 1500, (1, 2)),
 }
-MAX_TREES = 25_000
+MAX_TREES = 70_000
 # Buildings without windows, apart from garages, sheds and barns.
 WINDOWLESS = roofs.LOW_KINDS | {
     "roof", "stairwell", "service", "transformer", "transformer_kiosk", "transformer_bay",
@@ -265,8 +265,10 @@ def trees(osm, frame, to_utm, grid, clip: Polygon, blockers: list, seed: int = 7
 
 
 def clear_trees(tree_list: list[list[float]], line: LineString, gap: float) -> list[list[float]]:
-    """The trees that stand at least `gap` metres from `line`."""
-    return [t for t in tree_list if line.distance(Point(t[0], t[1])) >= gap]
+    """The trees that stand at least `gap` metres from `line`, and wide ones further away, so
+    that no crown reaches a passing train."""
+    room = lambda t: max(gap, 2.0 + 0.36 * t[3])
+    return [t for t in tree_list if line.distance(Point(t[0], t[1])) >= room(t)]
 
 
 def road_blockers(road_list) -> list:

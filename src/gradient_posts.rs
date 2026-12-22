@@ -243,7 +243,7 @@ mod tests {
     fn real_line_has_a_sensible_number_of_posts() {
         with_real(|around, _| {
             let posts = gradient_posts(around.track);
-            assert!((8..=15).contains(&posts.len()), "{}", posts.len());
+            assert!((25..=40).contains(&posts.len()), "{}", posts.len());
             for w in posts.windows(2) {
                 assert!(w[1].s - w[0].s >= MIN_STRETCH, "{w:?}");
             }
@@ -254,8 +254,8 @@ mod tests {
                     .min_by(|a, b| (a.s - s).abs().total_cmp(&(b.s - s).abs()))
                     .unwrap()
             };
-            assert!(near(1120.0).onward > 0.008 && near(1330.0).back < -0.008);
-            assert!(near(2550.0).onward < -0.008 && near(2960.0).back > 0.008);
+            assert!(near(940.0).onward > 0.006 && near(1740.0).back < -0.006);
+            assert!(near(2550.0).onward < -0.008 && near(3000.0).back > 0.008);
         });
     }
 
@@ -263,7 +263,8 @@ mod tests {
     fn real_posts_stand_free_and_in_view() {
         with_real(|around, _| {
             let placed = around.placed_posts();
-            assert_eq!(placed.len(), gradient_posts(around.track).len());
+            // Two have no room, one of them on the bridge at Jåttåvågen.
+            assert!(placed.len() + 2 >= gradient_posts(around.track).len());
             for (post, lateral) in placed {
                 let (s, side) = (post.s, lateral.signum());
                 // In view of the drivers of both directions.
@@ -297,20 +298,18 @@ mod tests {
     #[test]
     fn real_posts_stay_where_they_are() {
         let expected = [
-            270.4, 580.9, 781.3, 961.6, 1111.8, 1332.2, 1532.5, 1712.8, 1923.1, 2393.9, 2544.1,
-            2954.8, 3205.2,
+            310.2, 560.3, 770.4, 940.5, 1740.9, 1941.0, 2411.2, 2561.3, 3001.5, 4502.2, 4922.4,
+            5672.8, 6163.0, 6373.1, 6523.2, 7503.7, 8344.1, 9014.4, 9344.6, 9494.7, 9934.9,
+            10135.0, 10655.2, 11495.6, 12336.1, 12486.1, 12756.3, 12906.3, 13376.6, 13666.7,
         ];
         with_real(|around, _| {
             let placed = around.placed_posts();
             assert_eq!(placed.len(), expected.len());
             for ((post, lateral), s) in placed.into_iter().zip(expected) {
                 assert!((post.s - s).abs() < 0.1, "{post:?} at {s}");
-                // Beside the bridge the ground on the left is too low.
-                if s == 2954.8 {
-                    assert!((9.0..9.6).contains(&lateral), "{lateral} at {s}");
-                } else {
-                    assert_eq!(lateral, -LATERAL, "at {s}");
-                }
+                // On the right only where there is no room on the left.
+                let right = [9014.4, 13666.7].contains(&s);
+                assert_eq!(lateral > 0.0, right, "{lateral} at {s}");
             }
         });
     }

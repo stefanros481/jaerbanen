@@ -1145,6 +1145,7 @@ mod tests {
         app.insert_resource(other(-THEIRS));
         let service = Service::new(
             app.world().resource::<Route>(),
+            crate::service::Section::North,
             crate::service::Leg::Outbound,
         );
         app.insert_resource(service.unwrap());

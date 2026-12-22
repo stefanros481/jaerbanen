@@ -8,20 +8,21 @@ use bevy::prelude::*;
 
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Platform, Route, STATION_MATCH};
-use crate::service::{Leg, Service};
+use crate::service::{Leg, Section, Service};
 use crate::track::Track;
 use crate::train::{Livery, SpawnedVehicle, Vehicle, spawn_vehicles, train_length, vehicle_pose};
 
 /// Rate of speeding up and slowing down (m/s^2).
 const ACCELERATION: f32 = 0.6;
-/// How long it stands at Paradis (s).
+/// How long it stands at the stations between (s).
 const STOP_TIME: f32 = 25.0;
 /// When it departs, in seconds after the player's own scheduled departure. Below zero it is
 /// under way when the leg starts.
-const OUTBOUND_DEPARTURES: [f32; 3] = [-120.0, 120.0, 180.0];
-const RETURN_DEPARTURES: [f32; 3] = [-120.0, 30.0, 180.0];
-/// The first leg of the game always gets the fast meeting on the open line.
-const FIRST_DEPARTURE: f32 = 120.0;
+const NORTH_DEPARTURES: [[f32; 3]; 2] = [[-700.0, -470.0, -410.0], [-120.0, 30.0, 180.0]];
+const SOUTH_DEPARTURES: [[f32; 3]; 2] = [[-400.0, 230.0, 420.0], [-650.0, -480.0, 200.0]];
+const WHOLE_DEPARTURES: [[f32; 3]; 2] = [[0.0, -470.0, 650.0], [-620.0, -470.0, 180.0]];
+/// Which of them the first leg of the game gets: a fast meeting on the open line.
+const FIRST_DEPARTURE: usize = 1;
 
 /// Where the other train is. Missing when the route has no second track.
 ///
@@ -37,7 +38,7 @@ pub struct Oncoming {
 }
 
 impl Oncoming {
-    /// The end of the train nearest to Mariero (m).
+    /// The end of the train nearest to Sandnes (m).
     pub fn tail_s(&self) -> f32 {
         self.front_s + train_length()
     }
@@ -59,17 +60,19 @@ pub fn track(route: &Route) -> Option<&Track> {
 }
 
 /// The departures that a leg can have.
-pub fn departures(leg: Leg) -> [f32; 3] {
-    match leg {
-        Leg::Outbound => OUTBOUND_DEPARTURES,
-        Leg::Return => RETURN_DEPARTURES,
-    }
+pub fn departures(section: Section, leg: Leg) -> [f32; 3] {
+    let both = match section {
+        Section::North => NORTH_DEPARTURES,
+        Section::South => SOUTH_DEPARTURES,
+        Section::Whole => WHOLE_DEPARTURES,
+    };
+    both[usize::from(leg == Leg::Return)]
 }
 
 /// The departure for a seed; each comes up about equally often, whatever
-/// [`crate::signals::Situation::draw`] makes of the same seed.
-fn draw_departure(leg: Leg, seed: u32) -> f32 {
-    let options = departures(leg);
+/// [`crate::signals::Situations::draw`] makes of the same seed.
+fn draw_departure(section: Section, leg: Leg, seed: u32) -> f32 {
+    let options = departures(section, leg);
     let n = options.len();
     options[(hash01(seed, 2, 7) * n as f32) as usize % n]
 }
@@ -284,7 +287,7 @@ pub struct Timetable {
 
 impl Timetable {
     /// For the first leg of the game. `None` without a second track or its stations.
-    pub fn new(route: &Route, ours: &Track) -> Option<Self> {
+    pub fn new(route: &Route, ours: &Track, section: Section) -> Option<Self> {
         let second = track(route)?;
         let mut stops = halts(route, ours, second).filter(|stops| stops.len() >= 2)?;
         let stretches = stretches(route, ours, second);
@@ -292,13 +295,13 @@ impl Timetable {
         stops.reverse();
         Some(Self {
             runs: [Run::new(&stops, &stretches), back],
-            departure: FIRST_DEPARTURE,
+            departure: departures(section, Leg::Outbound)[FIRST_DEPARTURE],
         })
     }
 
     /// Chooses the departure for a new leg.
-    pub fn draw(&mut self, leg: Leg, seed: u32) {
-        self.departure = draw_departure(leg, seed);
+    pub fn draw(&mut self, section: Section, leg: Leg, seed: u32) {
+        self.departure = draw_departure(section, leg, seed);
     }
 
     /// Where the train is, which depends on nothing but the leg and its clock.
@@ -528,7 +531,7 @@ mod tests {
 
     fn real() -> (Track, Route, Timetable) {
         let (track, route) = load_route(Path::new(ASSET_DIR)).expect("route data");
-        let timetable = Timetable::new(&route, &track).expect("second track");
+        let timetable = Timetable::new(&route, &track, Section::North).expect("second track");
         (track, route, timetable)
     }
 
@@ -560,10 +563,10 @@ mod tests {
         // Where our limit changes, found from the other side.
         let low_until = route.speed_limits[0].s1;
         for run in &timetable.runs {
-            assert!((270.0..290.0).contains(&duration(run)), "{}", duration(run));
+            assert!((850.0..890.0).contains(&duration(run)), "{}", duration(run));
             let mut before = run.at(-10.0);
             let mut fastest = [0.0_f32; 2];
-            for i in 0..(300.0 / DT) as usize {
+            for i in 0..(900.0 / DT) as usize {
                 let now = run.at(i as f32 * DT);
                 let jump = now.front_s - before.front_s - (now.speed + before.speed) / 2.0 * DT;
                 assert!(i == 0 || jump.abs() < 0.01, "{before:?} {now:?}");
@@ -586,27 +589,30 @@ mod tests {
     fn it_stands_within_its_platforms() {
         let (track, route, timetable) = real();
         let second = route.second_track.as_ref().unwrap();
-        for (run, dir) in timetable.runs.iter().zip([-1.0, 1.0]) {
-            let paradis = run
-                .pieces
-                .iter()
-                .position(|p| p.speed == 0.0 && p.accel == 0.0)
-                .unwrap();
-            let stand = run.pieces[paradis + 1].t - run.pieces[paradis].t;
-            assert!((stand - STOP_TIME).abs() < 1e-3);
-            let mut stands = [-100.0, run.pieces[paradis].t + 10.0, 1000.0].map(|t| run.at(t));
-            if dir < 0.0 {
-                stands.reverse();
+        // Those it shares with us are measured along ours.
+        let on_second = |s: f32| second.nearest(track.position(s)).0;
+        let shared = route.platforms.iter().filter(|p| p.side > 0.0);
+        let platforms: Vec<(f32, f32)> = (route.other_platforms.iter().map(|p| (p.s0, p.s1)))
+            .chain(shared.map(|p| (on_second(p.s0), on_second(p.s1))))
+            .collect();
+        for run in &timetable.runs {
+            let stands: Vec<usize> = (0..run.pieces.len() - 1)
+                .filter(|&i| run.pieces[i].speed == 0.0 && run.pieces[i].accel == 0.0)
+                .collect();
+            assert_eq!(stands.len(), 4);
+            let mut times = vec![-100.0, 1500.0];
+            for i in stands {
+                let stand = run.pieces[i + 1].t - run.pieces[i].t;
+                assert!((stand - STOP_TIME).abs() < 1e-2, "{stand}");
+                times.push(run.pieces[i].t + 10.0);
             }
-            assert!(stands.iter().all(|s| s.speed == 0.0));
-            let [stavanger, paradis, mariero] = stands;
-            for (at, p) in [paradis, mariero].iter().zip(&route.other_platforms) {
-                assert!(at.front_s > p.s0 && at.tail_s() < p.s1, "{at:?} {p:?}");
+            let mut found = std::collections::HashSet::new();
+            for at in times.into_iter().map(|t| run.at(t)) {
+                assert_eq!(at.speed, 0.0);
+                let fits = |&(s0, s1): &(f32, f32)| at.front_s > s0 && at.tail_s() < s1;
+                found.insert(platforms.iter().position(fits).expect("a platform"));
             }
-            // Beside the platform between the tracks, which is measured along ours.
-            let beside = |s: f32| track.nearest(second.position(s)).0;
-            let p = &route.platforms[0];
-            assert!(beside(stavanger.front_s) > p.s0 && beside(stavanger.tail_s()) < p.s1);
+            assert_eq!(found.len(), 6);
         }
     }
 
@@ -614,8 +620,8 @@ mod tests {
     fn it_follows_the_clock_only_and_stands_with_it() {
         let (_, route, mut timetable) = real();
         for leg in LEGS {
-            let mut service = Service::new(&route, leg).unwrap();
-            for departure in departures(leg) {
+            let mut service = Service::new(&route, Section::North, leg).unwrap();
+            for departure in departures(Section::North, leg) {
                 timetable.departure = departure;
                 service.phase = Phase::Running;
                 service.clock = service.stops[0].depart + departure + 60.0;
@@ -638,19 +644,19 @@ mod tests {
 
     #[test]
     fn departures_vary_independently_of_the_signals() {
-        use crate::signals::Situation;
+        use crate::signals::{Situation, Situations};
         let (_, _, mut timetable) = real();
-        assert_eq!(timetable.departure, 120.0);
+        assert_eq!(timetable.departure, -470.0);
         for leg in LEGS {
             // Seeds as they come: milliseconds, some seconds apart.
             let mut counts = [[0; 3]; 3];
             for i in 0..3000_u32 {
                 let seed = 1_234_567_890_u32.wrapping_add(i * 7919);
-                timetable.draw(leg, seed);
-                let k = departures(leg)
+                timetable.draw(Section::North, leg, seed);
+                let k = departures(Section::North, leg)
                     .iter()
                     .position(|d| *d == timetable.departure);
-                let situation = match Situation::draw(leg, seed) {
+                let situation = match Situations::draw(leg, seed).0[0] {
                     Situation::Clear => 0,
                     Situation::OpensOnApproach(_) => 1,
                     Situation::Held(_) => 2,
@@ -668,10 +674,10 @@ mod tests {
     fn no_other_train_without_a_second_track_or_stations() {
         let (track, mut route, _) = real();
         route.second_track = None;
-        assert!(Timetable::new(&route, &track).is_none());
+        assert!(Timetable::new(&route, &track, Section::North).is_none());
         let (track, mut route, _) = real();
         route.stations.clear();
-        assert!(Timetable::new(&route, &track).is_none());
+        assert!(Timetable::new(&route, &track, Section::North).is_none());
     }
 
     /// Half the width of a vehicle with its doors, a little over the real one (m).
@@ -751,7 +757,8 @@ mod tests {
             s += 2.0;
         }
         println!("smallest gap between the trains: {smallest:?}");
-        assert!(smallest.0 > 0.95, "{smallest:?}");
+        // The tracks come together to 4 m in the cutting at 11.9 km.
+        assert!(smallest.0 > 0.5, "{smallest:?}");
     }
 
     #[test]
@@ -789,7 +796,8 @@ mod tests {
                 points
                     .filter(|p| {
                         let rails = second.position(second.nearest(*p).0).y + RAIL_TOP;
-                        p.y < rails + CONTACT_HEIGHT - 0.1
+                        // Brackets on bridges are below the rails.
+                        (rails - 0.2..rails + CONTACT_HEIGHT - 0.1).contains(&p.y)
                     })
                     .collect()
             };
@@ -923,7 +931,7 @@ mod tests {
     /// Everything of both trains in a world without a window.
     fn world() -> World {
         let (track, route, timetable) = real();
-        let mut service = Service::new(&route, Leg::Outbound).unwrap();
+        let mut service = Service::new(&route, Section::North, Leg::Outbound).unwrap();
         service.phase = Phase::Running;
         let mut world = World::new();
         let (mut meshes, mut materials) = (Assets::default(), Assets::default());

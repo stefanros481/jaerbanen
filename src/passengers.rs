@@ -69,6 +69,9 @@ const LOOK_AHEAD: f32 = 1.3;
 /// Turning rate (1/s).
 const TURN: f32 = 8.0;
 
+/// The house over stairs down from a platform (m).
+const STAIRS_LENGTH: f32 = 4.0;
+const STAIRS_HALF_WIDTH: f32 = 1.3;
 /// Length and half width of a ramp, and of the landing at its top (m).
 const RAMP_LENGTH: f32 = 10.0;
 const RAMP_HALF_WIDTH: f32 = 0.8;
@@ -92,6 +95,8 @@ pub struct Exit {
     pub out: f32,
     /// Through a door instead of down a ramp.
     pub indoors: bool,
+    /// They go down stairs from a small house on the platform, which stands above the streets.
+    pub stairs: bool,
     /// Feet of someone leaving: the landing, the foot of the ramp and on along the path.
     pub way: Vec<Vec3>,
 }
@@ -264,6 +269,7 @@ fn station_door(around: &Surroundings, p: &Platform) -> Option<Exit> {
                 dir,
                 out,
                 indoors: true,
+                stairs: false,
                 way,
             });
         }
@@ -338,11 +344,26 @@ fn place_exit(around: &Surroundings, p: &Platform, poles: &[Vec3]) -> Exit {
                         dir,
                         out,
                         indoors: false,
+                        stairs: false,
                         way,
                     },
                 ));
             }
         }
+    }
+    if best.is_none() && p.outer - p.inner > 3.0 * STAIRS_HALF_WIDTH {
+        let (s, out) = (s1 - STAIRS_LENGTH - 2.0, p.outer - STAIRS_HALF_WIDTH - 0.4);
+        return Exit {
+            s,
+            dir: 1.0,
+            out,
+            indoors: true,
+            stairs: true,
+            way: vec![
+                beside(track, p.side, s, out, top),
+                beside(track, p.side, s + 1.0, out, top),
+            ],
+        };
     }
     best.map_or_else(
         || Exit {
@@ -350,10 +371,39 @@ fn place_exit(around: &Surroundings, p: &Platform, poles: &[Vec3]) -> Exit {
             dir: 0.0,
             out: p.outer - 0.5,
             indoors: false,
+            stairs: false,
             way: vec![beside(track, p.side, s1 - 1.0, p.outer - 0.5, top)],
         },
         |b| b.1,
     )
+}
+
+/// The house over the stairs down from a platform, behind the wall with the door.
+fn stairs_data(p: &Platform, exit: &Exit, track: &Track) -> MeshData {
+    let mut m = MeshData::default();
+    let middle = exit.s + exit.dir * (0.4 + STAIRS_LENGTH / 2.0);
+    let t = track.tangent(middle);
+    let axes = [
+        track.right(middle),
+        Vec3::Y,
+        Vec3::new(t.x, 0.0, t.z).normalize(),
+    ];
+    let at = |up: f32| {
+        beside(
+            track,
+            p.side,
+            middle,
+            exit.out,
+            RAIL_TOP + PLATFORM_HEIGHT + up,
+        )
+    };
+    let half = Vec3::new(STAIRS_HALF_WIDTH, 1.4, STAIRS_LENGTH / 2.0);
+    m.push_oriented_box(at(half.y - 0.1), axes, half);
+    m.fill_color(srgb(0.62, 0.64, 0.65));
+    let roof = Vec3::new(half.x + 0.2, 0.08, half.z + 0.2);
+    m.push_oriented_box(at(2.0 * half.y - 0.02), axes, roof);
+    m.fill_color(srgb(0.25, 0.27, 0.29));
+    m
 }
 
 /// The dark opening of an exit into a building, in front of the wall.
@@ -382,7 +432,11 @@ pub fn exit_data(p: &Platform, exit: &Exit, track: &Track, terrain: &Terrain) ->
         return m;
     }
     if exit.indoors {
-        return door_data(p, exit, track);
+        let mut door = door_data(p, exit, track);
+        if exit.stairs {
+            door.append(stairs_data(p, exit, track));
+        }
+        return door;
     }
     let top = track.position(exit.s).y + RAIL_TOP + PLATFORM_HEIGHT;
     let foot = exit.way[1].y;
@@ -1251,6 +1305,7 @@ mod tests {
     use crate::mesh_data::test_util::assert_valid;
     use crate::route::{ASSET_DIR, Route, load_route};
     use crate::service::Leg;
+    use crate::service::Section;
 
     const DT: f32 = 1.0 / 60.0;
 
@@ -1264,7 +1319,7 @@ mod tests {
 
     /// A service standing at stop `at` with open doors, and the train `off` metres past the mark.
     fn standing(route: &Route, leg: Leg, at: usize, off: f32) -> (Service, Train) {
-        let mut service = Service::new(route, leg).unwrap();
+        let mut service = Service::new(route, Section::North, leg).unwrap();
         (service.at, service.phase, service.doors) = (at, Phase::Boarding, 1.0);
         service.door_side = service.stop().platform.side;
         let head_s = service.stop().head_s + off;
@@ -1336,7 +1391,7 @@ mod tests {
                         if service.alignment(&train) != crate::service::Alignment::Full {
                             continue;
                         }
-                        let start = Service::new(&route, leg).unwrap();
+                        let start = Service::new(&route, Section::North, leg).unwrap();
                         let mut crowd = Crowd::new(real_areas(), &start, &track, seed);
                         let waiting = count(&crowd, |s| *s == Stage::Waiting);
                         assert_eq!(waiting, 3 * WAITING);
@@ -1431,7 +1486,7 @@ mod tests {
             here.map(|p| (p.id, p.pos)).collect()
         };
         let visible = there(&crowd);
-        let back = Service::new(&route, Leg::Return).unwrap();
+        let back = Service::new(&route, Section::North, Leg::Return).unwrap();
         crowd.begin_leg(&back, &track, 10);
         assert_eq!(there(&crowd), visible);
         board(&mut crowd, &back, &train, &track, DT);
@@ -1462,7 +1517,11 @@ mod tests {
             for area in real_areas() {
                 let (p, exit) = (&area.platform, &area.exit);
                 assert!(exit.dir != 0.0, "no way out of {p:?}");
-                assert_eq!(exit.indoors, p.s0 > 1000.0 && p.s0 < 2000.0, "{exit:?}");
+                // Paradis and Gausel; at Sandnes the platform is above the streets.
+                let sandnes = p.s0 > 14_000.0;
+                let station = (1000.0..2000.0).contains(&p.s0) || (8700.0..9000.0).contains(&p.s0);
+                assert_eq!(exit.indoors, station || sandnes, "{exit:?}");
+                assert_eq!(exit.stairs, sandnes);
                 assert_valid(&exit_data(p, exit, around.track, around.terrain), "ramp");
                 if exit.indoors {
                     println!("a door at {:.1}", exit.s);

@@ -1,4 +1,4 @@
-"""Builds assets/stavanger_mariero/ from OpenStreetMap and Kartverket data."""
+"""Builds assets/stavanger_sandnes/ from OpenStreetMap and Kartverket data."""
 
 import datetime as dt
 import json
@@ -12,13 +12,14 @@ from . import features, fetch, route
 from .geo import Frame, to_utm, to_wgs
 from .terrain import Bed, Grid, carve, fill_sea
 
-OUT = Path(__file__).resolve().parents[4] / "assets" / "stavanger_mariero"
-RAIL_BBOX = (58.920, 5.720, 58.972, 5.770)  # south, west, north, east
+OUT = Path(__file__).resolve().parents[4] / "assets" / "stavanger_sandnes"
+RAIL_BBOX = (58.825, 5.690, 58.972, 5.790)  # south, west, north, east
+LAST_STATION = "Sandnes sentrum"
 CELL = 4.0
 MARGIN = 1500.0
 NEAR = 600.0  # buildings and roads within this distance of the line
 CTRL_STEP = 20.0
-BEYOND_MARIERO = 250.0
+BEYOND_END = 250.0
 MAX_GRADE = 0.025
 PROFILE_WINDOW = 200.0
 DIP_WIDTH, DIP_DEPTH = 400.0, 1.5
@@ -56,9 +57,9 @@ def build() -> None:
     buffers = [to_utm(e["lon"], e["lat"]) for e in nodes if e["tags"].get("railway") == "buffer_stop"]
     buffer_pt = min(buffers, key=lambda p: (p[0] - stavanger[0]) ** 2 + (p[1] - stavanger[1]) ** 2)
     start = route.nearest_node(coords, *buffer_pt)
-    # Any main-line node well south of Mariero will do (either of the two tracks).
-    mariero = next(p for n, p in stations if n == "Mariero")
-    goal = {k for k, (_, n) in coords.items() if n < mariero[1] - 2 * BEYOND_MARIERO}
+    # Any main-line node well south of the last station will do (either of the two tracks).
+    last = next(p for n, p in stations if n == LAST_STATION)
+    goal = {k for k, (_, n) in coords.items() if n < last[1] - 2 * BEYOND_END}
     path = route.shortest_path(adj, start, goal, coords)
 
     frame = Frame(*coords[start])
@@ -68,9 +69,9 @@ def build() -> None:
     dense = route.catmull_rom_open(ctrl)
     s2 = route.chainage(dense)
 
-    # Cut the line a little beyond Mariero.
-    s_mar, _, _ = route.project(dense, s2, frame.to_local(*mariero))
-    keep = s2[:: route.SAMPLES_PER_SEGMENT] <= s_mar + BEYOND_MARIERO
+    # Cut the line a little beyond the last station.
+    s_last, _, _ = route.project(dense, s2, frame.to_local(*last))
+    keep = s2[:: route.SAMPLES_PER_SEGMENT] <= s_last + BEYOND_END
     beyond = ctrl[int(keep.sum()):]  # only for the slope at the end
     ctrl = ctrl[: int(keep.sum())]
 

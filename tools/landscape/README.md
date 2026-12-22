@@ -1,6 +1,6 @@
 # landscape
 
-Builds the game's Stavanger S – Mariero data set in `assets/stavanger_mariero/` from
+Builds the game's Stavanger S – Sandnes sentrum data set in `assets/stavanger_sandnes/` from
 OpenStreetMap (via Overpass) and Kartverket's terrain model (DTM, WCS, EPSG:25832).
 
 ```sh

@@ -431,8 +431,8 @@ mod tests {
     #[test]
     fn every_signal_has_its_heads_on_a_mast_for_its_leg() {
         let masts = masts();
-        // Eight main signals; six distant ones, of which one shares a mast.
-        assert_eq!(masts.len(), 13);
+        // 18 main signals; 16 distant ones, of which one shares a mast.
+        assert_eq!(masts.len(), 33);
         for (i, signal) in SIGNALS.iter().enumerate() {
             let main: Vec<_> = masts.iter().filter(|m| m.main == Some(i)).collect();
             assert_eq!(main.len(), 1);

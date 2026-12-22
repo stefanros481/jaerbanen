@@ -11,7 +11,7 @@ use crate::mesh_data::{MeshData, hash01};
 use crate::nearby::Nearby;
 use crate::passengers::{Area, exit_data};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
-use crate::service::{Leg, Service};
+use crate::service::{Leg, Section, Service};
 use crate::signal_masts::{Mast, masts_data, placed_masts, sight_lines, spawn_lamps};
 use crate::speed_boards::{BoardsData, board_points, boards_data, placed_boards};
 use crate::terrain::Terrain;
@@ -516,7 +516,7 @@ pub fn road_chunks(roads: &[Road], terrain: &Terrain) -> Vec<MeshData> {
 fn stop_marks(route: &Route) -> Vec<(Platform, f32)> {
     let mut marks = Vec::new();
     for leg in [Leg::Outbound, Leg::Return] {
-        let stops = Service::new(route, leg).map_or(Vec::new(), |s| s.stops);
+        let stops = Service::new(route, Section::Whole, leg).map_or(Vec::new(), |s| s.stops);
         for stop in stops.into_iter().skip(1) {
             let lead_s = match leg {
                 Leg::Outbound => stop.head_s,

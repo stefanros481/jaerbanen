@@ -5,7 +5,7 @@ import numpy as np
 
 from landscape.terrain import Bed, Grid, carve, fill_sea
 
-ASSETS = Path(__file__).resolve().parents[3] / "assets" / "stavanger_mariero"
+ASSETS = Path(__file__).resolve().parents[3] / "assets" / "stavanger_sandnes"
 
 
 def test_fill_sea():
@@ -54,8 +54,8 @@ def test_generated_assets_load():
     assert raw.size == meta["cols"] * meta["rows"]
     track = json.loads((ASSETS / "track.json").read_text())
     names = [st["name"] for st in track["stations"]]
-    assert names[0] == "Stavanger" and names[-1] == "Mariero"
-    assert 3000 < track["length"] < 6000
+    assert names[0] == "Stavanger" and names[-1] == "Sandnes sentrum"
+    assert 14000 < track["length"] < 16000
     feats = json.loads((ASSETS / "features.json").read_text())
     assert {"water", "buildings", "roads", "trees"} <= feats.keys()
 

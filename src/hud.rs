@@ -272,8 +272,10 @@ pub fn warning_text(speed: f32, limit: f32) -> (String, Color) {
 }
 
 /// Spells Norwegian letters the bundled font lacks in ASCII (e.g. "Jattavagen").
+/// Leaves out "sentrum", which no other station needs to be told apart by.
 fn ascii_name(name: &str) -> String {
-    name.chars()
+    name.trim_end_matches(" sentrum")
+        .chars()
         .map(|c| match c {
             'å' | 'Å' => if c == 'å' { "aa" } else { "Aa" }.to_string(),
             'ø' => "o".into(),
@@ -426,7 +428,7 @@ pub fn prompt_text(
 /// Score table at the end of a leg.
 pub fn results_text(service: &Service) -> String {
     let mut out = format!(
-        "{} - RUN COMPLETE\n\n{:<11}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
+        "{} - RUN COMPLETE\n\n{:<14}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
         ascii_name(&service.stop().name).to_uppercase(),
         "",
         "Stop",
@@ -440,12 +442,12 @@ pub fn results_text(service: &Service) -> String {
     for r in &service.results {
         let name = ascii_name(&r.name);
         if r.missed {
-            out += &format!("{name:<11}{:>8}{:>50}\n", "MISSED", 0);
+            out += &format!("{name:<14}{:>8}{:>50}\n", "MISSED", 0);
             continue;
         }
         let p = &r.points;
         out += &format!(
-            "{name:<11}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
+            "{name:<14}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
             format!("{:+.1} m", r.error_m),
             format!("{:.0}/40", p.accuracy),
             format!("{:.0}/30", p.smoothness),
@@ -604,6 +606,7 @@ pub fn update_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::Section;
 
     #[test]
     fn bar_fills_proportionally_and_clamps() {
@@ -661,8 +664,8 @@ mod tests {
             let mut status = world.query_filtered::<&Text, With<StatusText>>();
             status.single(&world).unwrap().0.clone()
         };
-        assert!(shown(10.0).contains("Slope    UP 10 o/oo"));
-        assert!(shown(-10.0).contains("Slope    DOWN 10 o/oo"));
+        assert!(shown(10.0).contains("Slope    UP 8 o/oo"));
+        assert!(shown(-10.0).contains("Slope    DOWN 8 o/oo"));
     }
 
     #[test]
@@ -766,7 +769,7 @@ mod tests {
     fn real_service(leg: Leg) -> Service {
         let dir = std::path::Path::new(crate::route::ASSET_DIR);
         let (_, route) = crate::route::load_route(dir).unwrap();
-        Service::new(&route, leg).unwrap()
+        Service::new(&route, Section::North, leg).unwrap()
     }
 
     #[test]
@@ -818,7 +821,7 @@ mod tests {
     fn results_table_lines_up() {
         let mut s = real_service(Leg::Outbound);
         s.at = 2;
-        for (name, missed) in [("Paradis", true), ("Mariero", false)] {
+        for (name, missed) in [("Jåttåvågen", true), ("Sandnes sentrum", false)] {
             s.results.push(crate::service::StopResult {
                 name: name.into(),
                 missed,
