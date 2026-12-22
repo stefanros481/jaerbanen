@@ -1,7 +1,7 @@
 import numpy as np
 from shapely.geometry import Polygon, box
 
-from landscape.features import clear_platforms, clip_roads, platform_polygon
+from landscape.features import _height, clear_platforms, clip_roads, platform_polygon
 
 
 def test_clip_roads_cuts_crossing_drops_inside_keeps_outside():
@@ -58,3 +58,10 @@ def test_garages_stay_without_windows_when_cut_back():
     platform = box(0, 0, 5, 40)
     cut = clear_platforms([_house(box(3, 0, 13, 10), k) for k in ("garage", "house")], [platform])
     assert [b.get("windowless", False) for b in cut] == [True, False]
+
+
+def test_unmapped_garages_are_lower_than_houses():
+    assert _height({"building": "house"}) == 9.0
+    assert _height({"building": "garage"}) == 4.0
+    assert _height({"building": "barn"}) == 6.0
+    assert _height({"building": "garage", "building:levels": "2"}) == 7.0

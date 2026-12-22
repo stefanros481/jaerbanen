@@ -112,7 +112,11 @@ def _height(tags) -> float:
     m = re.match(r"\s*([0-9.]+)", tags.get("building:levels", ""))
     if m:
         return max(1.0, float(m.group(1))) * 3.0 + 1.0
-    return 9.0
+    # The map gives almost no garage or shed a height; those have one storey.
+    kind = tags.get("building")
+    if kind in ("barn", "boathouse"):
+        return 6.0
+    return 4.0 if kind in WINDOWLESS else 9.0
 
 
 def _building(poly: Polygon, base: float, height: float, kind: str, slope: float | None) -> dict:
