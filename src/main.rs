@@ -1,3 +1,4 @@
+mod buildings;
 mod camera;
 mod controls;
 mod devshot;

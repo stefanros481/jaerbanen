@@ -125,14 +125,23 @@ pub struct Lake {
     pub indices: Vec<u32>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 pub struct Building {
     /// Outer ring first, then holes; each as unclosed (x, z) loops.
     pub rings: Vec<Vec<[f32; 2]>>,
-    /// Roof triangles indexing the concatenated rings.
+    /// Roof triangles indexing the concatenated rings, followed by the `ridge` points.
     pub roof: Vec<u32>,
     pub base: f32,
+    /// From `base` to the highest point of the roof.
     pub height: f32,
+    /// For a pitched roof: where the outline crosses the ridge, as (i, x, z) on the edge
+    /// from corner i to the next.
+    #[serde(default)]
+    pub ridge: Vec<(usize, f32, f32)>,
+    /// For a pitched roof: how far below the ridge the wall ends at each corner. Empty for
+    /// a flat roof.
+    #[serde(default)]
+    pub drop: Vec<f32>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -347,7 +356,7 @@ mod tests {
         let f = load_features(Path::new(ASSET_DIR)).expect("features");
         assert!(!f.buildings.is_empty() && !f.roads.is_empty() && !f.trees.is_empty());
         for b in &f.buildings {
-            let verts: usize = b.rings.iter().map(Vec::len).sum();
+            let verts = b.rings.iter().map(Vec::len).sum::<usize>() + b.ridge.len();
             assert!(b.roof.iter().all(|&i| (i as usize) < verts));
         }
         for lake in &f.water {

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 
+use crate::buildings::building_data;
 use crate::gradient_posts::{post_points, posts_data};
 use crate::lineside::Surroundings;
 use crate::mesh_data::{MeshData, hash01};
@@ -19,8 +20,6 @@ use crate::train::train_length;
 
 /// Side of the square cells that buildings and roads are merged into (m).
 const CHUNK: f32 = 256.0;
-/// How far walls reach below the lowest ground point of a footprint (m).
-const WALL_FOOTING: f32 = 1.0;
 /// Largest spacing of road vertices, along and across (m); finer than the terrain cells.
 const ROAD_STEP: f32 = 2.0;
 const ROAD_LIFT: f32 = 0.12;
@@ -53,76 +52,6 @@ pub fn lake_data(lake: &Lake) -> MeshData {
     for t in lake.indices.as_chunks::<3>().0 {
         m.tri(t[0], t[1], t[2], Vec3::Y);
     }
-    m
-}
-
-/// Signed area of an (x, z) ring; positive when counter-clockwise in (x, z).
-fn ring_area(ring: &[[f32; 2]]) -> f32 {
-    let n = ring.len();
-    (0..n)
-        .map(|i| {
-            let (a, b) = (ring[i], ring[(i + 1) % n]);
-            a[0] * b[1] - b[0] * a[1]
-        })
-        .sum::<f32>()
-        / 2.0
-}
-
-const WALL_COLOURS: [(f32, f32, f32); 6] = [
-    (0.92, 0.91, 0.87),
-    (0.86, 0.83, 0.74),
-    (0.70, 0.70, 0.68),
-    (0.55, 0.28, 0.20),
-    (0.78, 0.74, 0.62),
-    (0.42, 0.44, 0.46),
-];
-const ROOF_COLOURS: [(f32, f32, f32); 3] =
-    [(0.22, 0.22, 0.23), (0.35, 0.18, 0.13), (0.45, 0.45, 0.44)];
-
-/// Extruded building: walls around every ring plus a flat roof, vertex coloured by `seed`.
-pub fn building_data(b: &Building, seed: u32) -> MeshData {
-    let mut m = MeshData::default();
-    let bottom = b.base - WALL_FOOTING;
-    let top = b.base + b.height;
-    let pick = |n: usize, k: u32| ((hash01(seed, k, 3) * n as f32) as usize).min(n - 1);
-    let (wr, wg, wb) = WALL_COLOURS[pick(WALL_COLOURS.len(), 1)];
-    let (rr, rg, rb) = ROOF_COLOURS[pick(ROOF_COLOURS.len(), 2)];
-
-    for (k, ring) in b.rings.iter().enumerate() {
-        let ccw = ring_area(ring) > 0.0;
-        let is_hole = k > 0;
-        let n = ring.len();
-        for i in 0..n {
-            let (a, c) = (ring[i], ring[(i + 1) % n]);
-            let d = Vec2::new(c[0] - a[0], c[1] - a[1]);
-            if d.length_squared() < 1e-6 {
-                continue;
-            }
-            let d = d.normalize();
-            // Right of the edge direction in (x, z); outward for a CCW outer ring.
-            let right = Vec3::new(-d.y, 0.0, d.x) * -1.0;
-            let outward = if ccw != is_hole { right } else { -right };
-            m.push_quad(
-                [
-                    Vec3::new(a[0], bottom, a[1]),
-                    Vec3::new(c[0], bottom, c[1]),
-                    Vec3::new(c[0], top, c[1]),
-                    Vec3::new(a[0], top, a[1]),
-                ],
-                outward,
-            );
-        }
-    }
-    m.fill_color(srgb(wr, wg, wb));
-
-    let base = m.positions.len() as u32;
-    for p in b.rings.iter().flatten() {
-        m.push_vertex(Vec3::new(p[0], top, p[1]), Vec3::Y, Vec2::new(p[0], p[1]));
-    }
-    for t in b.roof.as_chunks::<3>().0 {
-        m.tri(base + t[0], base + t[1], base + t[2], Vec3::Y);
-    }
-    m.fill_color(srgb(rr, rg, rb));
     m
 }
 
@@ -611,59 +540,13 @@ mod tests {
     }
 
     #[test]
-    fn building_walls_face_outwards_for_either_winding() {
-        for cw in [false, true] {
-            let b = Building {
-                rings: vec![square(cw)],
-                roof: vec![0, 1, 2, 0, 2, 3],
-                base: 3.0,
-                height: 9.0,
-            };
-            let m = building_data(&b, 1);
-            assert_valid(&m, "building");
-            assert_eq!(m.colors.len(), m.positions.len());
-            let centre = Vec3::new(5.0, 0.0, 5.0);
-            // Every wall normal points away from the centre.
-            for (p, n) in m.positions.iter().zip(&m.normals) {
-                let (p, n) = (Vec3::from_array(*p), Vec3::from_array(*n));
-                if n.y.abs() < 0.5 {
-                    let out = Vec3::new(p.x - centre.x, 0.0, p.z - centre.z);
-                    assert!(out.dot(n) > 0.0, "cw={cw} p={p} n={n}");
-                }
-            }
-            let (lo, hi) = m.bounds();
-            assert!((lo.y - (3.0 - WALL_FOOTING)).abs() < 1e-4 && (hi.y - 12.0).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn courtyard_walls_face_into_the_hole() {
-        let hole = vec![[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0]];
-        let b = Building {
-            rings: vec![square(false), hole],
-            roof: vec![],
-            base: 0.0,
-            height: 5.0,
-        };
-        let m = building_data(&b, 2);
-        let centre = Vec3::new(5.0, 0.0, 5.0);
-        for (p, n) in m.positions.iter().zip(&m.normals) {
-            let (p, n) = (Vec3::from_array(*p), Vec3::from_array(*n));
-            let to_centre = Vec3::new(centre.x - p.x, 0.0, centre.z - p.z);
-            let inner = (p.x - 5.0).abs() <= 1.01 && (p.z - 5.0).abs() <= 1.01;
-            if inner && n.y.abs() < 0.5 {
-                assert!(to_centre.dot(n) > 0.0, "p={p} n={n}");
-            }
-        }
-    }
-
-    #[test]
     fn skyline_sees_buildings_in_the_way() {
         let b = Building {
             rings: vec![square(false)],
             roof: vec![],
             base: 2.0,
             height: 10.0,
+            ..default()
         };
         let sky = Skyline::from_buildings(&[b], 1.0);
         assert_eq!(sky.top_at(5.0, 5.0), 12.0);
