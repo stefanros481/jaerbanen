@@ -150,3 +150,13 @@ Each passes `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check`; 
 
 ## Left out
 Other trains, switches and routes, shunting signals, the real safety system's braking curves, and temporary speed restrictions.
+
+## Implementation notes
+- **Departure signals go by the clock.** The four signals after a stop (255, 1460, 4005 and 1215 m) clear 10 s before the scheduled departure, or once the train has left or missed that stop. The doors close 3 s before departure at the earliest, so nobody waits for them.
+- **Driving through Paradis ahead of time passes a red signal**, 70 m past the mark. The 30 points then come off Paradis, which scores nothing anyway when missed.
+- **A signal the train has passed shows red until the train has backed past it.** Clearing after 10 s at a stand is therefore only seen by a train that backs up. The train is not held for those 10 s.
+- **Points for passing red come off once per signal and leg**, but the emergency brake is applied every time. This matters at 4215 m, which never clears.
+- **The panel goes by the main signal**, so it also shows what to expect at 620 m while the distant signal on the 1215 m mast is dark.
+- The curve check covers the line up to the end of the last platform. A 5 m kink near the buffer stop (4309 m, 90 km/h) lies beyond the end signal.
+- With all signals clear, the automated driver reaches Paradis 10 s early, Mariero 12 s early, Paradis on the return 12 s early and Stavanger on time (0-1 s late).
+- `TRAIN_SIM_SITUATION` (`clear`, `approach`, `held`) and `TRAIN_SIM_SPEED` (km/h) were added for screenshots.

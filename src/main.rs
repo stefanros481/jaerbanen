@@ -38,6 +38,7 @@ fn main() {
         .init_resource::<controls::Controls>()
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
+        .init_resource::<signals::Signals>()
         .add_plugins((devshot::plugin, sound::plugin))
         .add_systems(Startup, (setup, hud::spawn_hud, hud::spawn_service_hud))
         .add_systems(

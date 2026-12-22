@@ -5,6 +5,8 @@
 //!
 //! `TRAIN_SIM_STATE` picks the moment of the service: `running` (the default when a position
 //! is given), `doors` (boarding at Paradis) or `summary` (sample results at Mariero).
+//! `TRAIN_SIM_SITUATION` puts a signal against the train: `clear` (the default), `approach`
+//! or `held`. `TRAIN_SIM_SPEED` gives the train a speed to start with, in km/h.
 
 use std::time::Duration;
 
@@ -18,7 +20,8 @@ use bevy::winit::WinitPlugin;
 
 use crate::camera::{CameraRig, CameraView};
 use crate::controls;
-use crate::service::{Phase, Service, StopResult, score};
+use crate::service::{Leg, Phase, Service, StopResult, score};
+use crate::signals::{Signals, Situation, varying};
 use crate::train::Train;
 
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
@@ -33,6 +36,8 @@ struct ShotRequest {
     head_s: Option<f32>,
     view: Option<CameraView>,
     state: Option<String>,
+    situation: Option<Situation>,
+    speed: Option<f32>,
     target: RenderTarget,
     frame: u32,
 }
@@ -43,6 +48,17 @@ fn parse_view(s: &str) -> Option<CameraView> {
         "cab" => Some(CameraView::Cab),
         "trackside" => Some(CameraView::Trackside),
         "orbit" => Some(CameraView::Orbit),
+        _ => None,
+    }
+}
+
+/// The game starts with the outbound leg, so the situation concerns its varying signal.
+fn parse_situation(s: &str) -> Option<Situation> {
+    let signal = varying(Leg::Outbound)[0];
+    match s.to_ascii_lowercase().as_str() {
+        "clear" => Some(Situation::Clear),
+        "approach" => Some(Situation::OpensOnApproach(signal)),
+        "held" => Some(Situation::Held(signal)),
         _ => None,
     }
 }
@@ -84,6 +100,8 @@ pub fn plugin(app: &mut App) {
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),
         view: env("TRAIN_SIM_VIEW").and_then(|v| parse_view(&v)),
         state: env("TRAIN_SIM_STATE"),
+        situation: env("TRAIN_SIM_SITUATION").and_then(|v| parse_situation(&v)),
+        speed: env("TRAIN_SIM_SPEED").and_then(|v| v.parse().ok()),
         target: RenderTarget::default(),
         frame: 0,
     })
@@ -127,6 +145,7 @@ fn take_shot(
     mut train: ResMut<Train>,
     mut rig: ResMut<CameraRig>,
     service: Option<ResMut<Service>>,
+    mut signals: ResMut<Signals>,
     mut exit: MessageWriter<AppExit>,
     camera: Single<(Entity, &Transform), With<Camera3d>>,
     mut images: ResMut<Assets<Image>>,
@@ -149,6 +168,12 @@ fn take_shot(
         let state = req.state.as_deref().or(req.head_s.map(|_| "running"));
         if let (Some(state), Some(mut service)) = (state, service) {
             set_scene(state, &mut service, &mut train);
+        }
+        if let Some(situation) = req.situation {
+            *signals = Signals::new(situation);
+        }
+        if let Some(kmh) = req.speed {
+            train.speed = kmh / 3.6;
         }
         if let Some(view) = req.view {
             while rig.view != view {

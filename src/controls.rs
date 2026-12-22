@@ -58,6 +58,11 @@ impl Controls {
         }
     }
 
+    /// Triggers the emergency brake for the driver, as passing a red signal does.
+    pub fn trip_emergency(&mut self) {
+        self.emergency = true;
+    }
+
     /// Applies one frame of key input. `speed` is the current signed train speed (m/s).
     pub fn update(&mut self, input: &Inputs, dt: f32, speed: f32) {
         let dt = dt.clamp(0.0, MAX_DT);
@@ -67,7 +72,7 @@ impl Controls {
         }
 
         if input.emergency_pressed {
-            self.emergency = true;
+            self.trip_emergency();
         }
         // Only at an exact stand, where the holding brake takes over: any earlier and a
         // descent would set the train rolling again.

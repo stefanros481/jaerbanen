@@ -10,6 +10,7 @@ use crate::camera::CameraRig;
 use crate::controls::Controls;
 use crate::physics::DriveInput;
 use crate::route::{Platform, Route};
+use crate::signals::{Signals, Situation};
 use crate::train::{Step, Train, start_head, train_length};
 
 /// Clock time (s after midnight) that timetable times count from: 12:00:00.
@@ -34,6 +35,8 @@ const STATION_MATCH: f32 = 50.0;
 const PASSING_SPEED: f32 = 0.5;
 /// How long a message such as "wrong side" stays up (s).
 const NOTICE_TIME: f32 = 4.0;
+/// The same for what happens at speed because of a signal (s).
+const SIGNAL_NOTICE_TIME: f32 = 8.0;
 
 /// Final deceleration is averaged over this long before standstill (s).
 const FINAL_WINDOW: f32 = 0.5;
@@ -45,6 +48,9 @@ const SAFE_BUFFER_SPEED: f32 = 15.0 / 3.6;
 const BUFFER_PENALTY: f32 = 10.0;
 const WRONG_DOOR_PENALTY: f32 = 5.0;
 const MAX_OVERSPEED_PENALTY: f32 = 10.0;
+const RED_SIGNAL_PENALTY: f32 = 30.0;
+/// The timetable allows this much for a held signal (s).
+const HOLD_DELAY: f32 = 50.0;
 /// Exceeding the speed limit costs points from this much over it (km/h).
 const SPEEDING_MARGIN: f32 = 5.0;
 
@@ -110,6 +116,9 @@ pub enum Notice {
     WrongSide,
     Missed(usize),
     BufferTouched,
+    PassedRed,
+    /// The timetable has been moved because of a held signal.
+    Delayed,
 }
 
 /// Points of one stop, by category.
@@ -427,7 +436,29 @@ impl Service {
     }
 
     fn notify(&mut self, notice: Notice) {
-        self.notice = Some((notice, NOTICE_TIME));
+        let time = match notice {
+            Notice::PassedRed | Notice::Delayed => SIGNAL_NOTICE_TIME,
+            _ => NOTICE_TIME,
+        };
+        self.notice = Some((notice, time));
+    }
+
+    /// The train has passed a red signal, which costs points only if `penalty` is set.
+    fn passed_red(&mut self, penalty: bool) {
+        if penalty {
+            self.ride.penalty += RED_SIGNAL_PENALTY;
+        }
+        self.ride.emergency = true;
+        self.notify(Notice::PassedRed);
+    }
+
+    /// Moves the rest of the timetable, so that waiting at a signal costs no points.
+    fn delay(&mut self) {
+        for stop in &mut self.stops[self.at..] {
+            stop.arrive += HOLD_DELAY;
+            stop.depart += HOLD_DELAY;
+        }
+        self.notify(Notice::Delayed);
     }
 
     fn run(&mut self, input: &ServiceInput, route: &Route, train: &Train, step: &Step) {
@@ -496,6 +527,35 @@ impl Service {
     }
 }
 
+/// Advances the service and the signals by the step the train has just made, and lets a red
+/// signal brake the train.
+fn advance(
+    service: &mut Service,
+    signals: &mut Signals,
+    controls: &mut Controls,
+    input: &ServiceInput,
+    route: &Route,
+    train: &Train,
+    step: &Step,
+) {
+    service.update(input, route, train, step);
+    let events = signals.update(service, train, step);
+    if events.delayed {
+        service.delay();
+    }
+    if events.passed_red {
+        service.passed_red(events.penalty);
+        controls.trip_emergency();
+    }
+}
+
+/// Something different every time, to draw a situation with.
+fn clock_seed() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as u32)
+}
+
 /// Reads the service keys (Q/E doors, Enter continue, Backspace restart) and advances the
 /// service by the step the train has just made.
 #[allow(clippy::too_many_arguments)]
@@ -504,6 +564,7 @@ pub fn update_service(
     route: Res<Route>,
     mut step: ResMut<Step>,
     mut service: ResMut<Service>,
+    mut signals: ResMut<Signals>,
     mut train: ResMut<Train>,
     mut controls: ResMut<Controls>,
     mut rig: ResMut<CameraRig>,
@@ -516,6 +577,9 @@ pub fn update_service(
             *service = fresh;
             *controls = Controls::default();
             *step = Step::default();
+            // The same situation again, so that a leg can be practised.
+            *signals = Signals::new(signals.situation);
+            signals.update(&service, &train, &step);
             rig.cut();
         }
         return;
@@ -525,6 +589,8 @@ pub fn update_service(
         if let Some(mut next) = Service::new(&route, service.leg.other()) {
             next.phase = Phase::Boarding;
             *service = next;
+            *signals = Signals::new(Situation::draw(service.leg, clock_seed()));
+            signals.update(&service, &train, &Step::default());
         }
         return;
     }
@@ -534,7 +600,15 @@ pub fn update_service(
         confirm,
         emergency: controls.emergency,
     };
-    service.update(&input, &route, &train, &step);
+    advance(
+        &mut service,
+        &mut signals,
+        &mut controls,
+        &input,
+        &route,
+        &train,
+        &step,
+    );
     if service.holds_train() {
         // The lever must not be set up in advance, or the train would jerk away.
         controls.throttle = 0.0;
@@ -558,8 +632,10 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::controls::Inputs;
     use crate::physics::Reverser;
     use crate::route::{ASSET_DIR, load_route};
+    use crate::signals::{DistantAspect, MainAspect, SIGNALS, varying};
     use crate::track::Track;
     use crate::train::step_train;
 
@@ -851,6 +927,7 @@ mod tests {
         world.insert_resource(route);
         world.insert_resource(standing(start_head()));
         world.insert_resource(still(DT));
+        world.init_resource::<Signals>();
         world.init_resource::<Controls>();
         world.init_resource::<CameraRig>();
         let press = |world: &mut World, key: KeyCode| {
@@ -886,27 +963,114 @@ mod tests {
         assert_eq!((service.leg, service.phase), (Leg::Return, Phase::Boarding));
         assert_eq!(service.stop().name, "Mariero");
         assert_eq!(world.resource::<Train>().head_s, 4160.0);
+        // Its signals are on, those of the outbound leg dark.
+        let lit = |world: &World| {
+            let main = world.resource::<Signals>().main;
+            main.map(|m| m != MainAspect::Dark)
+        };
+        let back = SIGNALS.map(|s| s.leg == Leg::Return);
+        assert_eq!(lit(&world), back);
 
         // Restarting the return goes back to Mariero, not to Stavanger.
         press(&mut world, KeyCode::Backspace);
         assert!((world.resource::<Train>().head_s - 4166.65).abs() < 0.1);
     }
 
-    /// Drives a whole leg like a careful player and returns the service at its end.
-    fn drive_leg(leg: Leg, dt: f32) -> Service {
+    /// A player in the automated runs. The default one is careful.
+    #[derive(Clone, Copy, Debug)]
+    struct Driver {
+        leg: Leg,
+        situation: Situation,
+        dt: f32,
+        /// Drives past this signal whatever it shows.
+        ignores: Option<usize>,
+        /// Stops this far from a red signal at first (m), and after half a minute moves up.
+        first_halt: f32,
+        /// Does not stop at Paradis.
+        skips_paradis: bool,
+        /// Leaves the first station this late (s).
+        late: f32,
+    }
+
+    /// Where a careful driver stops in front of a red signal (m).
+    const HALT: f32 = 30.0;
+
+    impl Driver {
+        fn new(leg: Leg, situation: Situation, fps: f32) -> Self {
+            Self {
+                leg,
+                situation,
+                dt: 1.0 / fps,
+                ignores: None,
+                first_halt: HALT,
+                skips_paradis: false,
+                late: 0.0,
+            }
+        }
+    }
+
+    /// A finished run.
+    #[derive(Debug)]
+    struct Run {
+        service: Service,
+        /// Every notice, once for each time it came up.
+        notices: Vec<Notice>,
+        /// Longest wait before a red signal at one spot (s) and how far it was (m).
+        waits: Vec<(f32, f32)>,
+    }
+
+    impl Run {
+        fn count(&self, notice: Notice) -> usize {
+            self.notices.iter().filter(|n| **n == notice).count()
+        }
+    }
+
+    /// Drives a whole leg.
+    fn drive(driver: Driver) -> Run {
         let (track, route) = real();
+        let Driver { leg, dt, .. } = driver;
+        let dir = leg.dir();
         let mut service = Service::new(&route, leg).unwrap();
+        let mut signals = Signals::new(driver.situation);
+        let mut controls = Controls::default();
         let mut train = standing(service.stop().head_s);
+        let mut notices = Vec::new();
+        let mut waits: Vec<(f32, f32)> = Vec::new();
+        let mut waited = 0.0;
         for _ in 0..(1200.0 / dt) as usize {
             if matches!(service.phase, Phase::Finished | Phase::Failed) {
                 break;
             }
             let v = train.speed.abs();
-            let d = service.distance_to_mark(&train).max(0.05);
+            let skips = driver.skips_paradis && service.at == 1;
+            let target = &service.stops[service.at + usize::from(skips)];
+            let mut d = (target.head_s - train.head_s) * dir;
+            if let Some((DistantAspect::ExpectStop, ahead)) = signals.ahead(leg, &train) {
+                let at = train.leading_s(dir) + ahead * dir;
+                let ignored = driver
+                    .ignores
+                    .is_some_and(|i| (SIGNALS[i].s - at).abs() < 1.0);
+                let halt = if waited < 30.0 {
+                    driver.first_halt
+                } else {
+                    HALT
+                };
+                if !ignored && ahead - halt < d {
+                    d = ahead - halt;
+                    if v == 0.0 && service.phase == Phase::Running {
+                        waited += dt;
+                        match waits.last_mut() {
+                            Some(w) if (w.1 - ahead).abs() < 0.1 => w.0 += dt,
+                            _ => waits.push((dt, ahead)),
+                        }
+                    }
+                }
+            }
+            let d = d.max(0.05);
             let limit = 0.95 * route.limit_at(&train).unwrap() / 3.6;
             // Braking needed for the stop, and for a lower limit further on.
             let mut needed = v * v / (2.0 * d);
-            if let Some((next, ahead)) = route.next_limit(&train, leg.dir()) {
+            if let Some((next, ahead)) = route.next_limit(&train, dir) {
                 let slower = 0.95 * next / 3.6;
                 needed = needed.max((v * v - slower * slower) / (2.0 * ahead.max(1.0)));
             }
@@ -919,10 +1083,11 @@ mod tests {
             };
             // Ease off just before the halt.
             let brake = if v < 0.5 && brake > 0.0 { 0.2 } else { brake };
+            controls.update(&Inputs::default(), dt, train.speed);
             let input = service.interlock(DriveInput {
                 throttle,
                 brake: if d <= 0.3 { 0.3 } else { brake },
-                emergency: false,
+                emergency: controls.emergency,
                 reverser: if leg == Leg::Outbound {
                     Reverser::Forward
                 } else {
@@ -932,32 +1097,70 @@ mod tests {
             let step = step_train(&track, &mut train, &input, dt);
             let at_mark = train.speed == 0.0 && service.distance_to_mark(&train) < 2.0;
             let right = service.platform_side() > 0.0;
-            let doors = service.phase == Phase::Ready || at_mark;
+            let ready = service.phase == Phase::Ready
+                && (service.at > 0 || service.clock >= service.stop().depart + driver.late);
+            let doors = ready || at_mark && !skips;
             let input = ServiceInput {
                 left: doors && !right,
                 right: doors && right,
                 confirm: true,
-                emergency: false,
+                emergency: controls.emergency,
             };
-            service.update(&input, &route, &train, &step);
+            let notice = service.notice;
+            advance(
+                &mut service,
+                &mut signals,
+                &mut controls,
+                &input,
+                &route,
+                &train,
+                &step,
+            );
+            if let Some((new, left)) = service.notice
+                && notice.is_none_or(|(old, before)| old != new || left > before)
+            {
+                notices.push(new);
+            }
         }
-        service
+        Run {
+            service,
+            notices,
+            waits,
+        }
+    }
+
+    /// Every situation of a leg.
+    fn situations(leg: Leg) -> Vec<Situation> {
+        let mut all = vec![Situation::Clear];
+        for &i in varying(leg) {
+            all.extend([Situation::OpensOnApproach(i), Situation::Held(i)]);
+        }
+        all
     }
 
     fn check_leg(leg: Leg) {
-        let runs = [drive_leg(leg, 1.0 / 30.0), drive_leg(leg, 1.0 / 144.0)];
-        for s in &runs {
-            assert_eq!(s.phase, Phase::Finished, "{s:?}");
-            assert_eq!(s.results.len(), 2);
-            for r in &s.results {
-                assert!(!r.missed && r.error_m.abs() < 2.0, "{r:?}");
-                assert!(r.late < 10.0, "timetable too tight: {r:?}");
-                assert!(r.late > -40.0, "timetable too slack: {r:?}");
-                assert!(r.points.total() >= 90, "{r:?}");
+        for situation in situations(leg) {
+            let runs = [30.0, 144.0].map(|fps| drive(Driver::new(leg, situation, fps)));
+            for run in &runs {
+                let s = &run.service;
+                assert_eq!(s.phase, Phase::Finished, "{s:?}");
+                assert_eq!(s.results.len(), 2);
+                for r in &s.results {
+                    assert!(!r.missed && r.error_m.abs() < 2.0, "{r:?}");
+                    assert!(r.late < 10.0, "timetable too tight: {r:?}");
+                    assert!(r.late > -40.0, "timetable too slack: {r:?}");
+                    assert!(r.points.total() >= 90, "{r:?}");
+                    assert_eq!(r.points.penalty, 0.0, "speeding: {r:?}");
+                }
+                assert_eq!(run.count(Notice::PassedRed), 0);
+                let held = matches!(situation, Situation::Held(_));
+                assert_eq!(run.count(Notice::Delayed), usize::from(held));
+                // Only a held signal is worth a halt.
+                assert_eq!(run.waits.len(), usize::from(held), "{:?}", run.waits);
             }
+            let (a, b) = (runs[0].service.total().0, runs[1].service.total().0);
+            assert!(a.abs_diff(b) <= 5, "30 fps {a}, 144 fps {b}");
         }
-        let (a, b) = (runs[0].total().0, runs[1].total().0);
-        assert!(a.abs_diff(b) <= 5, "30 fps {a}, 144 fps {b}");
     }
 
     #[test]
@@ -968,5 +1171,195 @@ mod tests {
     #[test]
     fn complete_return_run() {
         check_leg(Leg::Return);
+    }
+
+    /// Runs `driver` at both frame rates and checks that the leg could be finished.
+    fn finish(driver: Driver) -> [Run; 2] {
+        [30.0, 144.0].map(|fps| {
+            let run = drive(Driver {
+                dt: 1.0 / fps,
+                ..driver
+            });
+            assert_eq!(run.service.phase, Phase::Finished, "{driver:?}");
+            assert_eq!(run.service.results.len(), 2, "{driver:?}");
+            run
+        })
+    }
+
+    #[test]
+    fn ignoring_a_held_signal_costs_30_points_once() {
+        for (leg, signal, stop) in [
+            (Leg::Outbound, 2, 1),
+            (Leg::Return, 5, 0),
+            (Leg::Return, 7, 1),
+        ] {
+            let mut driver = Driver::new(leg, Situation::Held(signal), 30.0);
+            driver.ignores = Some(signal);
+            for run in finish(driver) {
+                assert_eq!(run.count(Notice::PassedRed), 1, "{:?}", run.notices);
+                for (i, r) in run.service.results.iter().enumerate() {
+                    let here = i == stop;
+                    let penalty = if here { RED_SIGNAL_PENALTY } else { 0.0 };
+                    assert_eq!(r.points.penalty, penalty, "{r:?}");
+                    assert_eq!(r.points.smoothness == 0.0, here, "{r:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_signal_waits_for_a_train_that_stops_short_to_move_up() {
+        for leg in [Leg::Outbound, Leg::Return] {
+            for &signal in varying(leg) {
+                let mut driver = Driver::new(leg, Situation::Held(signal), 30.0);
+                driver.first_halt = 250.0;
+                for run in finish(driver) {
+                    assert_eq!(run.count(Notice::PassedRed), 0);
+                    let [(far_time, far), (near_time, near)] = run.waits[..] else {
+                        panic!("{:?}", run.waits)
+                    };
+                    assert!((far - 250.0).abs() < 3.0 && far_time > 29.0);
+                    assert!((near - HALT).abs() < 3.0 && (near_time - 10.0).abs() < 0.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_departure_meets_no_red_departure_signals() {
+        for leg in [Leg::Outbound, Leg::Return] {
+            for situation in situations(leg) {
+                let mut driver = Driver::new(leg, situation, 30.0);
+                driver.late = 200.0;
+                for run in finish(driver) {
+                    assert_eq!(run.count(Notice::PassedRed), 0);
+                    let held = matches!(situation, Situation::Held(_));
+                    assert_eq!(run.waits.len(), usize::from(held), "{:?}", run.waits);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missed_paradis_never_leaves_the_train_at_a_red_signal() {
+        for (leg, signal) in [(Leg::Outbound, 1), (Leg::Return, 6)] {
+            for situation in situations(leg) {
+                let mut driver = Driver::new(leg, situation, 30.0);
+                driver.skips_paradis = true;
+                // On time it has to wait for the departure time, late it need not.
+                for (late, ignores, reds) in
+                    [(0.0, None, 0), (200.0, None, 0), (0.0, Some(signal), 1)]
+                {
+                    let driver = Driver {
+                        late,
+                        ignores,
+                        ..driver
+                    };
+                    for run in finish(driver) {
+                        assert_eq!(run.count(Notice::PassedRed), reds, "{driver:?}");
+                        assert_eq!(run.count(Notice::Missed(1)), 1);
+                        let r = &run.service.results;
+                        assert!(r[0].missed && !r[1].missed && r[1].points.penalty == 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_train_past_the_end_signal_can_back_up_to_the_platform() {
+        let (track, route) = real();
+        for dt in [1.0 / 30.0, 1.0 / 144.0] {
+            let mut service = running(&route, Leg::Outbound, 2);
+            let mut signals = Signals::default();
+            let mut controls = Controls::default();
+            let mut train = Train {
+                head_s: 4180.0,
+                speed: 12.0,
+            };
+            let mut furthest: f32 = 0.0;
+            for _ in 0..(120.0 / dt) as usize {
+                let mark = service.distance_to_mark(&train);
+                let stood = train.speed == 0.0;
+                if stood && mark < -10.0 {
+                    controls.reverser_index = 2;
+                }
+                let backing = controls.reverser() == Reverser::Reverse;
+                let keys = Inputs {
+                    throttle_up: backing && mark < -15.0 && train.speed > -3.0,
+                    throttle_down: mark > -15.0 || train.speed < -3.0,
+                    brake: backing && mark > -10.0,
+                    ..default()
+                };
+                controls.update(&keys, dt, train.speed);
+                let drive = service.interlock(controls.drive_input());
+                let step = step_train(&track, &mut train, &drive, dt);
+                furthest = furthest.max(train.head_s);
+                let doors = stood && backing && mark > -10.0;
+                let input = ServiceInput {
+                    left: doors,
+                    emergency: controls.emergency,
+                    ..NONE
+                };
+                advance(
+                    &mut service,
+                    &mut signals,
+                    &mut controls,
+                    &input,
+                    &route,
+                    &train,
+                    &step,
+                );
+            }
+            assert!(furthest > 4220.0, "{furthest}");
+            assert_eq!(service.phase, Phase::Finished, "{train:?} {controls:?}");
+            let points = service.results[0].points;
+            assert_eq!((points.penalty, points.smoothness), (30.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn a_red_signal_trips_the_brake_and_a_restart_resets_everything() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (_, route) = real();
+        let mut world = World::new();
+        world.insert_resource(running(&route, Leg::Outbound, 2));
+        world.insert_resource(route);
+        let held = Situation::Held(2);
+        world.insert_resource(Signals::new(held));
+        world.insert_resource(standing(1890.0));
+        world.insert_resource(still(DT));
+        world.init_resource::<Controls>();
+        world.init_resource::<CameraRig>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        let at = |world: &mut World, head_s: f32| {
+            world.insert_resource(Train {
+                head_s,
+                speed: 20.0,
+            });
+            world.run_system_once(update_service).unwrap();
+        };
+        at(&mut world, 1890.0);
+        at(&mut world, 1901.0);
+        assert_eq!(world.resource::<Service>().stop().arrive, 365.0);
+        at(&mut world, 2699.0);
+        assert!(!world.resource::<Controls>().emergency);
+        at(&mut world, 2701.0);
+        assert!(world.resource::<Controls>().emergency);
+        assert_eq!(world.resource::<Service>().ride.penalty, RED_SIGNAL_PENALTY);
+
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::Backspace);
+        world.insert_resource(keys);
+        world.run_system_once(update_service).unwrap();
+        let fresh = {
+            let mut signals = Signals::new(held);
+            let service = world.resource::<Service>();
+            assert_eq!(service.stops[2].arrive, 315.0);
+            signals.update(service, world.resource::<Train>(), &Step::default());
+            signals
+        };
+        assert_eq!(*world.resource::<Signals>(), fresh);
+        assert!(!world.resource::<Controls>().emergency);
     }
 }

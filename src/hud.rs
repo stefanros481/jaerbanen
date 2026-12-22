@@ -8,6 +8,7 @@ use crate::controls::Controls;
 use crate::physics::Reverser;
 use crate::route::Route;
 use crate::service::{Alignment, Leg, Notice, Phase, Service, clock_text, is_speeding, stars};
+use crate::signals::{DistantAspect, Signals};
 use crate::track::Track;
 use crate::train::{Train, at_buffer_stop};
 
@@ -173,6 +174,19 @@ pub fn limit_text(limit: f32, next: Option<(f32, f32)>) -> String {
     format!("Limit    {limit:.0} km/h{next}")
 }
 
+/// "Signal   EXPECT STOP 640 m": what the last distant signal shows now and the distance to
+/// its main signal. Only the label before the first one, so that the panel keeps its height.
+pub fn signal_text(ahead: Option<(DistantAspect, f32)>) -> String {
+    let expect = match ahead {
+        Some((DistantAspect::ExpectStop, _)) => "EXPECT STOP",
+        Some((DistantAspect::ExpectReduced, _)) => "EXPECT REDUCED SPEED",
+        Some((DistantAspect::ExpectGo, _)) => "EXPECT GO",
+        Some((DistantAspect::Dark, _)) | None => return "Signal".to_string(),
+    };
+    let distance = ahead.map_or(String::new(), |(_, d)| ahead_text(d));
+    format!("Signal   {expect} {distance}")
+}
+
 /// Warning line text and colour for a speed (m/s) and limit (km/h); empty text means no
 /// warning. It is red when the speeding costs points.
 pub fn warning_text(speed: f32, limit: f32) -> (String, Color) {
@@ -283,6 +297,8 @@ pub fn prompt_text(
                 RED,
             ),
             Notice::BufferTouched => ("TOUCHED THE BUFFER STOP".to_string(), RED),
+            Notice::PassedRed => ("PASSED A RED SIGNAL".to_string(), RED),
+            Notice::Delayed => alert(format!("DELAYED - arrive {}", clock_text(stop.arrive))),
         };
     }
     let wrong_gear = reverser.direction() != service.leg.dir();
@@ -465,6 +481,7 @@ pub fn update_hud(
     rig: Res<CameraRig>,
     route: Option<Res<Route>>,
     service: Option<Res<Service>>,
+    signals: Option<Res<Signals>>,
     mut status: Single<&mut Text, StatusFilter>,
     mut station: Single<&mut Text, (With<StationText>, Without<WarningText>)>,
     mut warning: Single<(&mut Text, &mut TextColor), With<WarningText>>,
@@ -486,6 +503,10 @@ pub fn update_hud(
     if let (Some(route), Some(limit)) = (&route, limit) {
         status.0 += "\n";
         status.0 += &limit_text(limit, route.next_limit(&train, dir));
+    }
+    if let (Some(service), Some(signals)) = (&service, &signals) {
+        status.0 += "\n";
+        status.0 += &signal_text(signals.ahead(service.leg, &train));
     }
     station.0 = if let Some(service) = &service {
         service_text(service, &train)
@@ -732,6 +753,7 @@ mod tests {
         world.init_resource::<Controls>();
         world.init_resource::<CameraRig>();
         world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<Signals>();
         world.run_system_once(spawn_hud).unwrap();
         world.run_system_once(spawn_service_hud).unwrap();
         world.run_system_once(update_hud).unwrap();
@@ -752,6 +774,37 @@ mod tests {
         assert_eq!(at(44.9).1, AMBER);
         assert_eq!(at(45.1), ("SPEED LIMIT 40".to_string(), RED));
         assert_eq!(at(-45.1).1, RED);
+    }
+
+    #[test]
+    fn signal_text_names_what_to_expect() {
+        let text = |aspect, d| signal_text(Some((aspect, d)));
+        assert_eq!(signal_text(None), "Signal");
+        assert_eq!(
+            text(DistantAspect::ExpectStop, 641.0),
+            "Signal   EXPECT STOP 640 m"
+        );
+        assert_eq!(
+            text(DistantAspect::ExpectReduced, 41.7),
+            "Signal   EXPECT REDUCED SPEED 42 m"
+        );
+        assert_eq!(text(DistantAspect::ExpectGo, 0.0), "Signal   EXPECT GO 0 m");
+    }
+
+    #[test]
+    fn signal_notices_are_shown_under_way() {
+        let mut s = real_service(Leg::Outbound);
+        (s.at, s.phase) = (2, Phase::Running);
+        let train = Train {
+            head_s: 2000.0,
+            speed: 20.0,
+        };
+        s.stops[2].arrive += 50.0;
+        s.notice = Some((Notice::Delayed, 1.0));
+        let prompt = |s: &Service| prompt_text(s, &train, Reverser::Forward, false);
+        assert_eq!(prompt(&s).0, "DELAYED - arrive 12:06:05");
+        s.notice = Some((Notice::PassedRed, 1.0));
+        assert_eq!(prompt(&s), ("PASSED A RED SIGNAL".to_string(), RED));
     }
 
     #[test]
