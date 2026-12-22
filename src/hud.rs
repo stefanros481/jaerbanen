@@ -32,7 +32,7 @@ const ATTRIBUTION: &str =
 /// Within this distance of a station the HUD says "At" instead of "Next".
 const AT_STATION: f32 = 60.0;
 
-const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   Esc quit";
+const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   H horn   M sound   Esc quit";
 
 pub fn spawn_hud(mut commands: Commands) {
     commands.spawn((

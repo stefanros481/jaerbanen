@@ -91,3 +91,13 @@ Each one compiles and passes `cargo test`, `cargo clippy --all-targets` and `car
 
 ## Not in this version
 Announcements, passengers, other traffic, birds and city, music, echo in cuttings, a settings menu.
+
+## Implementation notes
+Built as planned, with these differences:
+- **Pitch is changed in `ClipReader`, not with `AudioSink::set_speed`.** rodio 0.22 reads the sample rate of a source without spans only once, so `set_speed` had no effect on the running loops. The reader steps through the samples at the wanted pitch itself.
+- **The cab is muffled by a low-pass filter** in the same reader (`CAB_CUTOFF`), applied to every sound.
+- **Rail joints have five clips**, with the two axles of a bogie closer together the faster the train goes.
+- Playback was committed in one piece rather than in four.
+- Left/right panning for the trackside view was not tried.
+
+Checked in the running game with a scripted drive (departure, acceleration to 31 km/h, cab view, stop): 60 fps, loops follow the train, and one-shots play once and are cleaned up. The sound itself has not been judged by ear.

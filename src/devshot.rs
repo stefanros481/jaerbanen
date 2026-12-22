@@ -47,10 +47,15 @@ fn parse_view(s: &str) -> Option<CameraView> {
     }
 }
 
+/// True when the game only runs to take a screenshot.
+pub fn requested() -> bool {
+    std::env::var_os("TRAIN_SIM_SHOT").is_some()
+}
+
 /// Bevy's default plugins with the game window, or without any window for a screenshot:
 /// nothing is drawn while macOS cannot show the window, e.g. with the screen locked.
 pub fn default_plugins(window: Window) -> PluginGroupBuilder {
-    if std::env::var_os("TRAIN_SIM_SHOT").is_none() {
+    if !requested() {
         return DefaultPlugins.set(WindowPlugin {
             primary_window: Some(window),
             ..default()

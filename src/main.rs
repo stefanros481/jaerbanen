@@ -7,6 +7,7 @@ mod physics;
 mod route;
 mod scenery;
 mod service;
+mod sound;
 mod synth;
 mod terrain;
 #[allow(dead_code)]
@@ -35,7 +36,7 @@ fn main() {
         .init_resource::<controls::Controls>()
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
-        .add_plugins(devshot::plugin)
+        .add_plugins((devshot::plugin, sound::plugin))
         .add_systems(Startup, (setup, hud::spawn_hud, hud::spawn_service_hud))
         .add_systems(
             Update,
