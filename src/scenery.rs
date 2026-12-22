@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 
 use crate::gradient_posts::{PostsData, post_points, posts_data};
-use crate::lineside::{Spot, Surroundings};
+use crate::lineside::{Spot, Surroundings, TREE_SPREAD, tree_hides};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Service};
@@ -135,6 +135,30 @@ pub fn stop_mark_data(p: &Platform, track: &Track, lead_s: f32) -> MeshData {
 
 /// Platform slab beside the track, with a shelter and a blank name board at mid-length.
 pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
+    platform_mesh(p, track, |_| p.outer)
+}
+
+/// The same for a platform between its track and the `other` one: where that comes closer, at
+/// the end at Stavanger, the platform gets narrower instead of reaching into it.
+pub fn platform_between_data(p: &Platform, track: &Track, other: &Track) -> MeshData {
+    platform_mesh(p, track, |s| {
+        // Less wide in small steps, until the edge is as far away as from its own track.
+        let steps = ((p.outer - p.inner) / 0.05) as u32;
+        (0..steps)
+            .map(|i| p.outer - 0.05 * i as f32)
+            .find(|&lateral| {
+                let edge = beside(track, p.side, s, lateral, 0.0);
+                let centre = other.position(other.nearest(edge).0);
+                // On this side of the other track, and not past it.
+                let out = (centre - edge).dot(track.right(s)) * p.side;
+                out > 0.0 && centre.xz().distance(edge.xz()) >= p.inner
+            })
+            .unwrap_or(p.outer)
+    })
+}
+
+/// A platform whose back edge is `outer(s)` metres from the centreline.
+fn platform_mesh(p: &Platform, track: &Track, outer: impl Fn(f32) -> f32) -> MeshData {
     let mut m = MeshData::default();
     let (s0, s1) = (p.s0.max(0.0), p.s1.min(track.length()));
     if s1 - s0 < 1.0 {
@@ -152,8 +176,8 @@ pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
         let top = [
             at(a, p.inner, lift),
             at(b, p.inner, lift),
-            at(b, p.outer, lift),
-            at(a, p.outer, lift),
+            at(b, outer(b), lift),
+            at(a, outer(a), lift),
         ];
         m.push_quad(top, Vec3::Y);
         // Edge facing the track, and the back face down to the ground.
@@ -162,7 +186,7 @@ pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
             towards_track((a + b) / 2.0),
         );
         m.push_quad(
-            [at(a, p.outer, -1.0), at(b, p.outer, -1.0), top[2], top[3]],
+            [at(a, outer(a), -1.0), at(b, outer(b), -1.0), top[2], top[3]],
             -towards_track((a + b) / 2.0),
         );
     }
@@ -170,8 +194,8 @@ pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
         m.push_quad(
             [
                 at(s, p.inner, -0.3),
-                at(s, p.outer, -1.0),
-                at(s, p.outer, lift),
+                at(s, outer(s), -1.0),
+                at(s, outer(s), lift),
                 at(s, p.inner, lift),
             ],
             track.tangent(s) * sign,
@@ -368,6 +392,41 @@ impl Skyline {
     }
 }
 
+/// What stands beside the tracks apart from buildings: a camera must not be inside it.
+#[derive(Resource, Debug, Default)]
+pub struct Obstacles {
+    /// Place and radius of posts, boards, signal masts and poles.
+    things: Vec<(Vec2, f32)>,
+    /// As in [`Features::trees`].
+    trees: Vec<[f32; 5]>,
+}
+
+impl Obstacles {
+    /// `things` are the posts, boards and masts, `poles` those of the overhead line.
+    pub fn new(things: &[Vec3], poles: &[Vec3], trees: &[[f32; 5]]) -> Self {
+        // The arms of a gradient post reach 2 m out, those of a pole hang high up.
+        let around = |points: &[Vec3], r: f32| points.iter().map(|p| (p.xz(), r)).collect();
+        let mut all: Vec<(Vec2, f32)> = around(things, 2.5);
+        all.extend::<Vec<_>>(around(poles, 1.0));
+        Self {
+            things: all,
+            trees: trees.to_vec(),
+        }
+    }
+
+    /// Whether `p` is inside or right beside one of them.
+    pub fn contains(&self, p: Vec3) -> bool {
+        let near = |at: Vec2, r: f32| at.distance(p.xz()) < r;
+        self.things.iter().any(|&(at, r)| near(at, r))
+            || (self.trees.iter()).any(|t| near(Vec2::new(t[0], t[1]), TREE_SPREAD * t[3] + 0.5))
+    }
+
+    /// Whether a tree hides `b` from `a`.
+    pub fn hide(&self, a: Vec3, b: Vec3) -> bool {
+        self.trees.iter().any(|t| tree_hides(t, a, b))
+    }
+}
+
 /// Buildings or roads merged per chunk.
 pub fn merge_by_chunk<'a, T: 'a>(
     items: impl Iterator<Item = (usize, &'a T)>,
@@ -501,7 +560,11 @@ pub fn spawn_scenery(
         spawn(chunk, &road_mat);
     }
     for p in &route.platforms {
-        spawn(platform_data(p, track), &painted);
+        let data = match &route.second_track {
+            Some(second) if p.side > 0.0 => platform_between_data(p, track, second),
+            _ => platform_data(p, track),
+        };
+        spawn(data, &painted);
     }
     if let Some(second) = &route.second_track {
         for p in &route.other_platforms {
@@ -533,7 +596,12 @@ pub fn spawn_scenery(
     spawn(masts_mesh.frame, &painted);
     spawn(masts_mesh.edges, &reflective);
     spawn_lamps(commands, meshes, materials, &around, &placed.masts);
-    spawn_wires(commands, meshes, &painted, &around, &placed.avoid);
+    let poles = spawn_wires(commands, meshes, &painted, &around, &placed.avoid);
+    commands.insert_resource(Obstacles::new(
+        &placed.avoid.things,
+        &poles,
+        &features.trees,
+    ));
     commands.insert_resource(skyline);
 
     let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)

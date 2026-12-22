@@ -392,17 +392,18 @@ pub fn wires_data(around: &Surroundings, supports: &[Support]) -> WiresData {
     data
 }
 
+/// Spawns the overhead line and returns where its poles stand.
 pub fn spawn_wires(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     material: &Handle<StandardMaterial>,
     around: &Surroundings,
     avoid: &Avoid,
-) {
+) -> Vec<Vec3> {
     let supports = supports(around, avoid);
     if supports.is_empty() {
         warn!("no room for the poles of the overhead line");
-        return;
+        return Vec::new();
     }
     let data = wires_data(around, &supports);
     let mut mesh = |m: MeshData| {
@@ -425,6 +426,8 @@ pub fn spawn_wires(
         };
         commands.spawn((mesh(m), NotShadowCaster, near));
     }
+    let poles = supports.iter().flat_map(|s| &s.poles);
+    poles.map(|pole| pole.base).collect()
 }
 
 #[cfg(test)]

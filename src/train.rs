@@ -246,11 +246,11 @@ pub struct DoorLeaf {
 }
 
 /// Door leaf centred on its own origin, standing on the carriage floor.
-pub fn door_leaf_data() -> MeshData {
+pub fn door_leaf_data(colour: Color) -> MeshData {
     let mut m = MeshData::default();
     let half = DOOR_WIDTH / 2.0;
     m.push_aabb(Vec3::new(-0.015, 1.1, -half), Vec3::new(0.015, 3.2, half));
-    m.fill_color(Color::srgb(0.12, 0.27, 0.60).to_linear().to_f32_array());
+    m.fill_color(colour.to_linear().to_f32_array());
     m.push_aabb(Vec3::new(-0.02, 1.9, -0.35), Vec3::new(0.02, 2.95, 0.35));
     m.fill_color(Color::srgb(0.04, 0.05, 0.07).to_linear().to_f32_array());
     m
@@ -334,6 +334,8 @@ pub fn carriage_data() -> VehicleData {
     d
 }
 
+/// A vehicle of the player's train. Those of the other train carry it inside a component of
+/// their own, so that what moves, films or listens to the player's train passes them by.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct Vehicle {
     /// Distance from the head of the train back to this vehicle's centre.
@@ -415,13 +417,37 @@ pub fn vehicle_pose(track: &Track, s_centre: f32, bogie_half: f32) -> (Vec3, Qua
     ((front + rear) * 0.5, rotation)
 }
 
-pub fn spawn_train(
+/// Colours of a train.
+pub struct Livery {
+    pub loco_paint: Color,
+    pub loco_accent: Color,
+    pub car_paint: Color,
+    pub car_accent: Color,
+    pub doors: Color,
+}
+
+const OWN_LIVERY: Livery = Livery {
+    loco_paint: Color::srgb(0.08, 0.18, 0.45),
+    loco_accent: Color::srgb(0.95, 0.75, 0.10),
+    car_paint: Color::srgb(0.78, 0.80, 0.83),
+    car_accent: Color::srgb(0.08, 0.18, 0.45),
+    doors: Color::srgb(0.12, 0.27, 0.60),
+};
+
+/// A vehicle that has been spawned, with the leaves of its doors.
+pub struct SpawnedVehicle {
+    pub id: Entity,
+    pub vehicle: Vehicle,
+    leaves: Vec<(Entity, DoorLeaf)>,
+}
+
+/// Spawns the vehicles of a train at the origin, from the locomotive back, with closed doors.
+pub fn spawn_vehicles(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    track: &Track,
-    train: &Train,
-) {
+    livery: &Livery,
+) -> Vec<SpawnedVehicle> {
     let mut paint = |c: Color, metallic: f32, rough: f32| {
         materials.add(StandardMaterial {
             base_color: c,
@@ -430,17 +456,17 @@ pub fn spawn_train(
             ..default()
         })
     };
-    let loco_paint = paint(Color::srgb(0.08, 0.18, 0.45), 0.3, 0.45);
-    let loco_accent = paint(Color::srgb(0.95, 0.75, 0.10), 0.1, 0.5);
-    let car_paint = paint(Color::srgb(0.78, 0.80, 0.83), 0.3, 0.45);
-    let car_accent = paint(Color::srgb(0.08, 0.18, 0.45), 0.1, 0.5);
+    let loco_paint = paint(livery.loco_paint, 0.3, 0.45);
+    let loco_accent = paint(livery.loco_accent, 0.1, 0.5);
+    let car_paint = paint(livery.car_paint, 0.3, 0.45);
+    let car_accent = paint(livery.car_accent, 0.1, 0.5);
     let dark = paint(Color::srgb(0.04, 0.05, 0.07), 0.2, 0.2);
     let steel = paint(Color::srgb(0.40, 0.41, 0.43), 0.9, 0.4);
 
     let leaf_paint = paint(Color::WHITE, 0.1, 0.5); // coloured per vertex
 
     let mut add = |d: MeshData| meshes.add(d.into_mesh());
-    let leaf_mesh = add(door_leaf_data());
+    let leaf_mesh = add(door_leaf_data(livery.doors));
     let loco = locomotive_data();
     let loco_handles = [
         add(loco.paint),
@@ -456,23 +482,16 @@ pub fn spawn_train(
         add(car.steel),
     ];
 
+    let mut spawned = Vec::new();
     for (i, vehicle) in consist_vehicles().into_iter().enumerate() {
         let (handles, mats) = if i == 0 {
             (&loco_handles, [&loco_paint, &loco_accent, &dark, &steel])
         } else {
             (&car_handles, [&car_paint, &car_accent, &dark, &steel])
         };
-        let (pos, rot) = vehicle_pose(
-            track,
-            train.head_s - vehicle.centre_offset,
-            vehicle.bogie_half,
-        );
-        commands
-            .spawn((
-                vehicle,
-                Transform::from_translation(pos).with_rotation(rot),
-                Visibility::default(),
-            ))
+        let mut leaves = Vec::new();
+        let id = commands
+            .spawn((Transform::default(), Visibility::default()))
             .with_children(|parent| {
                 for (h, m) in handles.iter().zip(mats) {
                     parent.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.clone())));
@@ -483,15 +502,47 @@ pub fn spawn_train(
                 for side in [-1.0, 1.0] {
                     for closed_z in [-DOOR_Z, DOOR_Z] {
                         let leaf = DoorLeaf { side, closed_z };
-                        parent.spawn((
+                        let door = parent.spawn((
                             Mesh3d(leaf_mesh.clone()),
                             MeshMaterial3d(leaf_paint.clone()),
                             Transform::from_translation(door_leaf_position(&leaf, 0.0)),
-                            leaf,
                         ));
+                        leaves.push((door.id(), leaf));
                     }
                 }
-            });
+            })
+            .id();
+        spawned.push(SpawnedVehicle {
+            id,
+            vehicle,
+            leaves,
+        });
+    }
+    spawned
+}
+
+/// Spawns the player's train.
+pub fn spawn_train(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &Track,
+    train: &Train,
+) {
+    for spawned in spawn_vehicles(commands, meshes, materials, &OWN_LIVERY) {
+        let vehicle = spawned.vehicle;
+        let (pos, rot) = vehicle_pose(
+            track,
+            train.head_s - vehicle.centre_offset,
+            vehicle.bogie_half,
+        );
+        commands
+            .entity(spawned.id)
+            .insert((vehicle, Transform::from_translation(pos).with_rotation(rot)));
+        // Only these open: the doors of the other train stay shut.
+        for (door, leaf) in spawned.leaves {
+            commands.entity(door).insert(leaf);
+        }
     }
 }
 
@@ -794,7 +845,7 @@ mod tests {
 
     #[test]
     fn door_leaves_stay_between_body_and_platform() {
-        let data = door_leaf_data();
+        let data = door_leaf_data(OWN_LIVERY.doors);
         assert_valid(&data, "door leaf");
         let (lo, hi) = data.bounds();
         for side in [-1.0, 1.0] {

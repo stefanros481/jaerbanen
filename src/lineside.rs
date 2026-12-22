@@ -12,7 +12,7 @@ use crate::track_mesh::RAIL_TOP;
 /// Ground that a post can stand on, relative to the track bed (m).
 const GROUND_RANGE: std::ops::RangeInclusive<f32> = -2.5..=1.2;
 /// Radius of a tree's crown relative to its height.
-const TREE_SPREAD: f32 = 0.36;
+pub const TREE_SPREAD: f32 = 0.36;
 /// Height of the driver's eye above the rails (m).
 const EYE_HEIGHT: f32 = 3.0;
 
@@ -91,7 +91,7 @@ fn on_road(road: &Road, p: Vec2) -> bool {
 }
 
 /// Whether a tree (as in [`Features::trees`]) hides `b` from `a`.
-fn tree_hides(t: &[f32; 5], a: Vec3, b: Vec3) -> bool {
+pub fn tree_hides(t: &[f32; 5], a: Vec3, b: Vec3) -> bool {
     let [x, z, y, h, _] = *t;
     let (from, to) = (a.xz(), b.xz());
     let d = to - from;

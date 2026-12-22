@@ -8,8 +8,9 @@ use bevy::prelude::*;
 
 use crate::camera::CameraRig;
 use crate::controls::Controls;
+use crate::oncoming::Timetable;
 use crate::physics::DriveInput;
-use crate::route::{Platform, Route};
+use crate::route::{Platform, Route, STATION_MATCH};
 use crate::signals::{Signals, Situation};
 use crate::train::{Step, Train, start_head, train_length};
 
@@ -29,8 +30,6 @@ const MIN_BOARDING: f32 = 15.0;
 const TERMINUS_PAUSE: f32 = 1.0;
 /// How far either end may stick out of the platform with the doors still usable (m).
 const PLATFORM_TOLERANCE: f32 = 0.5;
-/// A station belongs to a platform that reaches within this distance of it (m).
-const STATION_MATCH: f32 = 50.0;
 /// Below this speed the train cannot be passing a platform (m/s).
 const PASSING_SPEED: f32 = 0.5;
 /// How long a message such as "wrong side" stays up (s).
@@ -327,6 +326,14 @@ impl Service {
         self.phase != Phase::Running
     }
 
+    /// Whether time passes: not before the player starts, nor once the leg has ended.
+    pub fn clock_runs(&self) -> bool {
+        !matches!(
+            self.phase,
+            Phase::Briefing | Phase::Finished | Phase::Failed
+        )
+    }
+
     /// The driver's input as the train gets it: brakes on, no traction while it is held.
     pub fn interlock(&self, input: DriveInput) -> DriveInput {
         if self.holds_train() {
@@ -568,6 +575,7 @@ pub fn update_service(
     mut train: ResMut<Train>,
     mut controls: ResMut<Controls>,
     mut rig: ResMut<CameraRig>,
+    timetable: Option<ResMut<Timetable>>,
 ) {
     let confirm = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
     if keys.just_pressed(KeyCode::Backspace) {
@@ -577,7 +585,8 @@ pub fn update_service(
             *service = fresh;
             *controls = Controls::default();
             *step = Step::default();
-            // The same situation again, so that a leg can be practised.
+            // The same situation again, so that a leg can be practised. The other train follows
+            // the clock, and so runs again as it did.
             *signals = Signals::new(signals.situation);
             signals.update(&service, &train, &step);
             rig.cut();
@@ -589,7 +598,11 @@ pub fn update_service(
         if let Some(mut next) = Service::new(&route, service.leg.other()) {
             next.phase = Phase::Boarding;
             *service = next;
-            *signals = Signals::new(Situation::draw(service.leg, clock_seed()));
+            let seed = clock_seed();
+            *signals = Signals::new(Situation::draw(service.leg, seed));
+            if let Some(mut timetable) = timetable {
+                timetable.draw(service.leg, seed);
+            }
             signals.update(&service, &train, &Step::default());
         }
         return;
@@ -633,6 +646,7 @@ mod tests {
 
     use super::*;
     use crate::controls::Inputs;
+    use crate::oncoming::{Oncoming, departures};
     use crate::physics::Reverser;
     use crate::route::{ASSET_DIR, load_route};
     use crate::signals::{DistantAspect, MainAspect, SIGNALS, varying};
@@ -1017,6 +1031,8 @@ mod tests {
         notices: Vec<Notice>,
         /// Longest wait before a red signal at one spot (s) and how far it was (m).
         waits: Vec<(f32, f32)>,
+        /// (clock, head, speed) after every step.
+        trace: Vec<(f32, f32, f32)>,
     }
 
     impl Run {
@@ -1037,6 +1053,7 @@ mod tests {
         let mut notices = Vec::new();
         let mut waits: Vec<(f32, f32)> = Vec::new();
         let mut waited = 0.0;
+        let mut trace = Vec::new();
         for _ in 0..(1200.0 / dt) as usize {
             if matches!(service.phase, Phase::Finished | Phase::Failed) {
                 break;
@@ -1121,11 +1138,13 @@ mod tests {
             {
                 notices.push(new);
             }
+            trace.push((service.clock, train.head_s, train.speed));
         }
         Run {
             service,
             notices,
             waits,
+            trace,
         }
     }
 
@@ -1361,5 +1380,147 @@ mod tests {
         };
         assert_eq!(*world.resource::<Signals>(), fresh);
         assert!(!world.resource::<Controls>().emergency);
+    }
+
+    /// Where and how the trains pass: the front ends on our line (m), the clock (s) and the
+    /// speeds of ours and the other (km/h).
+    #[derive(Clone, Copy, Debug)]
+    struct Meeting {
+        s: f32,
+        clock: f32,
+        speeds: [f32; 2],
+    }
+
+    /// The other train beside our track: its ends as distances along ours.
+    fn beside(track: &Track, route: &Route, other: &Oncoming) -> (f32, f32) {
+        let second = route.second_track.as_ref().unwrap();
+        let on_ours = |s: f32| track.nearest(second.position(s)).0;
+        (on_ours(other.front_s), on_ours(other.tail_s()))
+    }
+
+    /// Every time in a run that the leading ends of the two trains come past each other.
+    fn meetings(track: &Track, route: &Route, times: &Timetable, run: &Run) -> Vec<Meeting> {
+        let leg = run.service.leg;
+        let mut service = Service::new(route, leg).unwrap();
+        service.phase = Phase::Running;
+        let mut found = Vec::new();
+        let mut apart = None;
+        for &(clock, head_s, speed) in &run.trace {
+            service.clock = clock;
+            let other = times.at(&service);
+            let (front, tail) = beside(track, route, &other);
+            let (ours, theirs) = match leg {
+                Leg::Outbound => (head_s, front),
+                Leg::Return => (head_s - train_length(), tail),
+            };
+            let now = (theirs - ours) * leg.dir() > 0.0;
+            if apart.replace(now).is_some_and(|before| before != now) {
+                found.push(Meeting {
+                    s: ours,
+                    clock,
+                    speeds: [speed, other.speed].map(|v| v.abs() * 3.6),
+                });
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_trains_meet_once_on_every_leg() {
+        let (track, route) = real();
+        let mut times = Timetable::new(&route, &track).unwrap();
+        // The meeting places of the plan, with all signals clear.
+        let places = |leg| match leg {
+            Leg::Outbound => [1040.0, 2330.0, 3120.0],
+            Leg::Return => [2640.0, 1390.0, 770.0],
+        };
+        for leg in [Leg::Outbound, Leg::Return] {
+            for situation in situations(leg) {
+                let run = drive(Driver::new(leg, situation, 30.0));
+                for (k, departure) in departures(leg).into_iter().enumerate() {
+                    times.departure = departure;
+                    let met = meetings(&track, &route, &times, &run);
+                    println!("{leg:?} {situation:?} {departure}: {met:.1?}");
+                    let [met] = met[..] else {
+                        panic!("{leg:?} {situation:?} {departure}: {met:?}")
+                    };
+                    // On the way, not at either terminus.
+                    assert!(met.clock > run.trace[0].0 + 60.0, "{met:?}");
+                    assert!((400.0..4000.0).contains(&met.s), "{met:?}");
+                    if situation == Situation::Clear {
+                        assert!((met.s - places(leg)[k]).abs() < 60.0, "{met:?}");
+                    }
+                    if (leg, situation, departure) == (Leg::Outbound, Situation::Clear, 120.0) {
+                        assert!(met.speeds[0] + met.speeds[1] > 150.0, "{met:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_train_never_jumps_in_view() {
+        let (track, route) = real();
+        let mut times = Timetable::new(&route, &track).unwrap();
+        let mut closest = f32::INFINITY;
+        for leg in [Leg::Outbound, Leg::Return] {
+            let next = Service::new(&route, leg.other()).unwrap();
+            for situation in situations(leg) {
+                let run = drive(Driver::new(leg, situation, 30.0));
+                let stands = standing(run.trace[run.trace.len() - 1].1);
+                let mut away = |other: Oncoming| {
+                    let (front, tail) = beside(&track, &route, &other);
+                    let gap = (front - stands.head_s).max(stands.leading_s(-1.0) - tail);
+                    closest = closest.min(gap);
+                };
+                for departure in departures(leg) {
+                    times.departure = departure;
+                    away(times.at(&run.service));
+                }
+                for departure in departures(leg.other()) {
+                    times.departure = departure;
+                    away(times.at(&next));
+                }
+            }
+        }
+        println!("closest when the leg changes: {closest} m");
+        assert!(closest > 700.0, "{closest}");
+    }
+
+    #[test]
+    fn a_restart_repeats_the_other_train_and_a_new_leg_draws_one() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (track, route) = real();
+        let mut world = World::new();
+        world.insert_resource(Timetable::new(&route, &track).unwrap());
+        world.insert_resource(running(&route, Leg::Outbound, 2));
+        world.insert_resource(route);
+        world.insert_resource(standing(2000.0));
+        world.insert_resource(still(DT));
+        world.init_resource::<Signals>();
+        world.init_resource::<Controls>();
+        world.init_resource::<CameraRig>();
+        let press = |world: &mut World, key: KeyCode| {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(key);
+            world.insert_resource(keys);
+            world.run_system_once(update_service).unwrap();
+            world.resource::<Timetable>().departure
+        };
+        assert_eq!(press(&mut world, KeyCode::Backspace), 120.0);
+        // New legs, some milliseconds apart.
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            world.resource_mut::<Service>().phase = Phase::Finished;
+            let drawn = press(&mut world, KeyCode::Enter);
+            let leg = world.resource::<Service>().leg;
+            assert!(departures(leg).contains(&drawn));
+            assert_eq!(press(&mut world, KeyCode::Backspace), drawn);
+            if !seen.contains(&(leg, drawn)) {
+                seen.push((leg, drawn));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(seen.len(), 6, "{seen:?}");
     }
 }

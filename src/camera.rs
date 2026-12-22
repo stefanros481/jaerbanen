@@ -8,7 +8,8 @@ use bevy::prelude::*;
 
 use crate::controls::Controls;
 use crate::physics::{Reverser, V_MAX};
-use crate::scenery::Skyline;
+use crate::route::Route;
+use crate::scenery::{Obstacles, Skyline};
 use crate::terrain::Terrain;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
@@ -33,6 +34,11 @@ const CAB_PITCH_LIMIT: f32 = 35.0 * PI / 180.0;
 const CAB_FOV: f32 = 70.0 * PI / 180.0;
 // Trackside view.
 const TRACKSIDE_OFFSET: f32 = 10.0;
+/// The places to choose from beside two tracks, in metres to the right of ours, the best
+/// first: the other train would pass in front of a camera on the right.
+const TRACKSIDE_PLACES: [f32; 6] = [-10.0, -8.0, -13.0, -6.0, 18.0, 27.0];
+/// Closest that the camera may be to the centre of any track (m).
+const TRACKSIDE_CLEARANCE: f32 = 4.0;
 const TRACKSIDE_HEIGHT: f32 = 2.5;
 const TRACKSIDE_AHEAD: f32 = 60.0;
 const TRACKSIDE_PASSED: f32 = 100.0;
@@ -330,8 +336,13 @@ pub fn above_ground(eye: Vec3, terrain: &Terrain) -> Vec3 {
 
 /// Trackside eye `TRACKSIDE_OFFSET` metres to the right (`side` +1) or left (-1).
 pub fn trackside_eye(track: &Track, station: f32, side: f32) -> Vec3 {
+    trackside_place(track, station, TRACKSIDE_OFFSET * side)
+}
+
+/// Trackside eye `lateral` metres to the right of the track.
+fn trackside_place(track: &Track, station: f32, lateral: f32) -> Vec3 {
     track.position(station)
-        + track.right(station) * (TRACKSIDE_OFFSET * side)
+        + track.right(station) * lateral
         + Vec3::Y * (RAIL_TOP + TRACKSIDE_HEIGHT)
 }
 
@@ -355,6 +366,60 @@ pub fn choose_trackside_eye(
         (None, _) => right,
         (_, None) => left,
         (Some(top), _) => right + Vec3::Y * (top - right.y + 3.0).max(0.0),
+    }
+}
+
+/// What a trackside camera beside two tracks must keep clear of and see past.
+pub struct Beside<'a> {
+    pub second: &'a Track,
+    pub skyline: Option<&'a Skyline>,
+    pub obstacles: Option<&'a Obstacles>,
+    pub terrain: Option<&'a Terrain>,
+}
+
+impl Beside<'_> {
+    /// Whether the camera can be at `eye`: off both tracks and not inside anything.
+    fn is_free(&self, track: &Track, eye: Vec3) -> bool {
+        let off = |t: &Track| {
+            let nearest = t.position(t.nearest(eye).0);
+            nearest.xz().distance(eye.xz()) >= TRACKSIDE_CLEARANCE
+        };
+        off(track) && off(self.second) && !self.obstacles.is_some_and(|o| o.contains(eye))
+    }
+
+    /// How much is in the way of the view: buildings are worse than trees and banks, which
+    /// the train soon comes out from behind.
+    fn hidden(&self, eye: Vec3, target: Vec3) -> u32 {
+        let building = (self.skyline).is_some_and(|s| s.obstruction(eye, target).is_some());
+        let tree = self.obstacles.is_some_and(|o| o.hide(eye, target));
+        let bank = self.terrain.is_some_and(|t| {
+            (1..50).any(|i| {
+                let p = eye.lerp(target, i as f32 / 50.0);
+                t.height_at(p.x, p.z) > p.y
+            })
+        });
+        2 * u32::from(building) + u32::from(tree || bank)
+    }
+}
+
+/// Picks the trackside eye beside two tracks: the first of [`TRACKSIDE_PLACES`] that is free
+/// and has the clearest view of `target`. Above the roofs if there are buildings before all.
+pub fn choose_eye_beside_two(track: &Track, station: f32, target: Vec3, beside: &Beside) -> Vec3 {
+    let place = |lateral: f32| {
+        let eye = trackside_place(track, station, lateral);
+        beside.terrain.map_or(eye, |t| above_ground(eye, t))
+    };
+    let free = TRACKSIDE_PLACES
+        .into_iter()
+        .map(place)
+        .filter(|&eye| beside.is_free(track, eye));
+    // Without any free place, on the left: that is at least off both tracks.
+    let eye = free
+        .min_by_key(|&eye| beside.hidden(eye, target))
+        .unwrap_or_else(|| place(TRACKSIDE_PLACES[0]));
+    match beside.skyline.and_then(|s| s.obstruction(eye, target)) {
+        Some(top) => eye + Vec3::Y * (top - eye.y + 3.0).max(0.0),
+        None => eye,
     }
 }
 
@@ -450,6 +515,8 @@ pub fn update_camera(
     controls: Res<Controls>,
     terrain: Option<Res<Terrain>>,
     skyline: Option<Res<Skyline>>,
+    obstacles: Option<Res<Obstacles>>,
+    route: Option<Res<Route>>,
     mut rig: ResMut<CameraRig>,
     mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
 ) {
@@ -461,12 +528,21 @@ pub fn update_camera(
         let station = trackside_station(&track, rig.trackside_s, train.leading_s(rig.dir), rig.dir);
         if rig.trackside_s != Some(station) {
             rig.trackside_s = Some(station);
-            rig.trackside_eye = Some(choose_trackside_eye(
-                &track,
-                station,
-                a.pos + Vec3::Y * 2.0,
-                skyline.as_deref(),
-            ));
+            let target = a.pos + Vec3::Y * 2.0;
+            let skyline = skyline.as_deref();
+            let second = route.as_ref().and_then(|r| r.second_track.as_ref());
+            rig.trackside_eye = Some(match second {
+                None => choose_trackside_eye(&track, station, target, skyline),
+                Some(second) => {
+                    let beside = Beside {
+                        second,
+                        skyline,
+                        obstacles: obstacles.as_deref(),
+                        terrain: terrain.as_deref(),
+                    };
+                    choose_eye_beside_two(&track, station, target, &beside)
+                }
+            });
             rig.snap = true; // moving the station is a cut, not a glide
         }
     }
@@ -870,5 +946,60 @@ mod tests {
         assert!(steady <= 1.1 * speed / rate, "lag {steady}");
         assert!(steady >= 0.8 * speed / rate, "lag {steady}");
         assert!(worst_lag <= 1.1 * speed / rate);
+    }
+
+    #[test]
+    fn trackside_eye_is_clear_of_both_tracks_and_in_nothing() {
+        use crate::lineside::test_util::with_real;
+        use crate::scenery::place_lineside;
+        use crate::wires::supports;
+        with_real(|around, route| {
+            let avoid = place_lineside(around, route).avoid;
+            let poles: Vec<Vec3> = supports(around, &avoid)
+                .iter()
+                .flat_map(|s| s.poles.iter().map(|p| p.base))
+                .collect();
+            let obstacles = Obstacles::new(&avoid.things, &poles, &around.features.trees);
+            let (track, second) = (around.track, around.second.unwrap());
+            let beside = Beside {
+                second,
+                skyline: Some(around.skyline),
+                obstacles: Some(&obstacles),
+                terrain: Some(around.terrain),
+            };
+            let (mut left, mut raised, mut all) = (0, 0, 0);
+            let (mut hidden, mut hidden_before) = (0, 0);
+            let mut closest = f32::INFINITY;
+            for dir in [1.0, -1.0] {
+                let mut station = TRACKSIDE_END_MARGIN;
+                while station < track.length() - TRACKSIDE_END_MARGIN {
+                    let lead = track.wrap(station - dir * TRACKSIDE_RELOCATE_AHEAD);
+                    let target = track.position(lead) + Vec3::Y * (RAIL_TOP + 2.0);
+                    let eye = choose_eye_beside_two(track, station, target, &beside);
+                    for t in [track, second] {
+                        let away = t.position(t.nearest(eye).0).xz().distance(eye.xz());
+                        closest = closest.min(away);
+                        assert!(away >= TRACKSIDE_CLEARANCE, "{away} m at {station}");
+                    }
+                    let p = eye.xz();
+                    assert!(!obstacles.contains(eye), "inside something at {station}");
+                    assert!(around.skyline.top_at(p.x, p.y) < eye.y, "{station}");
+                    assert!(around.terrain.height_at(p.x, p.y) < eye.y - 1.4);
+                    all += 1;
+                    left += usize::from(track.nearest(eye).1 < 0.0);
+                    raised += usize::from(eye.y > track.position(station).y + 6.0);
+                    hidden += usize::from(beside.hidden(eye, target) > 0);
+                    let before = choose_trackside_eye(track, station, target, beside.skyline);
+                    let before = above_ground(before, around.terrain);
+                    hidden_before += usize::from(beside.hidden(before, target) > 0);
+                    station += 7.0;
+                }
+            }
+            println!(
+                "{left} of {all} on the left, {raised} high up, closest {closest} m, \
+                 {hidden} hidden, before {hidden_before}"
+            );
+            assert!(left * 10 > all * 7, "{left} of {all} on the left");
+        });
     }
 }
