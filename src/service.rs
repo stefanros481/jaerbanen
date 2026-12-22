@@ -17,7 +17,7 @@ use crate::train::{Step, Train, start_head, train_length};
 const CLOCK_ZERO: f32 = 12.0 * 3600.0;
 /// (arrive, depart) per stop in travel order, seconds after `CLOCK_ZERO`.
 const OUTBOUND_TIMES: [(f32, f32); 3] = [(0.0, 0.0), (125.0, 150.0), (315.0, 315.0)];
-const RETURN_TIMES: [(f32, f32); 3] = [(600.0, 600.0), (780.0, 805.0), (920.0, 920.0)];
+const RETURN_TIMES: [(f32, f32); 3] = [(600.0, 600.0), (780.0, 805.0), (930.0, 930.0)];
 /// A leg starts this long before its first departure (s).
 const LEAD_IN: f32 = 20.0;
 

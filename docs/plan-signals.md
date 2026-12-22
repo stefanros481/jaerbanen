@@ -158,5 +158,5 @@ Other trains, switches and routes, shunting signals, the real safety system's br
 - **Points for passing red come off once per signal and leg**, but the emergency brake is applied every time. This matters at 4215 m, which never clears.
 - **The panel goes by the main signal**, so it also shows what to expect at 620 m while the distant signal on the 1215 m mast is dark.
 - The curve check covers the line up to the end of the last platform. A 5 m kink near the buffer stop (4309 m, 90 km/h) lies beyond the end signal.
-- With all signals clear, the automated driver reaches Paradis 10 s early, Mariero 12 s early, Paradis on the return 12 s early and Stavanger on time (0-1 s late).
+- With all signals clear, the automated driver reaches Paradis 10 s early, Mariero 12 s early, Paradis on the return 12 s early and Stavanger 10 s early. For that, Stavanger was moved to 930 s; at the planned 920 s there was no slack.
 - `TRAIN_SIM_SITUATION` (`clear`, `approach`, `held`) and `TRAIN_SIM_SPEED` (km/h) were added for screenshots.
