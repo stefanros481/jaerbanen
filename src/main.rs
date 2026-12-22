@@ -7,6 +7,7 @@ mod physics;
 mod route;
 mod scenery;
 mod service;
+mod synth;
 mod terrain;
 #[allow(dead_code)]
 mod track;
@@ -18,6 +19,14 @@ use std::path::Path;
 use bevy::prelude::*;
 
 fn main() {
+    if let Some(dir) = std::env::var_os("TRAIN_SIM_SOUNDS") {
+        let dir = Path::new(&dir);
+        match synth::write_wavs(dir) {
+            Ok(()) => println!("wrote the sounds to {}", dir.display()),
+            Err(e) => eprintln!("could not write the sounds to {}: {e}", dir.display()),
+        }
+        return;
+    }
     App::new()
         .add_plugins(devshot::default_plugins(Window {
             title: "Train Sim".into(),
