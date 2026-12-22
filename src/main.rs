@@ -1,3 +1,4 @@
+mod buildings;
 mod camera;
 mod controls;
 mod devshot;
@@ -84,6 +85,14 @@ fn setup(
     let track = match loaded {
         Ok((track, route, terrain, features)) => {
             terrain::spawn_terrain(&mut commands, &mut meshes, &mut materials, &terrain);
+            buildings::spawn_buildings(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &features.buildings,
+                &terrain,
+            );
             scenery::spawn_scenery(
                 &mut commands,
                 &mut meshes,

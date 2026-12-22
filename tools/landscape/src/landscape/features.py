@@ -8,6 +8,8 @@ from shapely import STRtree
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.ops import linemerge, polygonize
 
+from . import roofs
+
 ROAD_WIDTHS = {
     "motorway": 14.0, "trunk": 12.0, "primary": 10.0, "secondary": 9.0, "tertiary": 8.0,
     "motorway_link": 7.0, "trunk_link": 7.0, "primary_link": 7.0, "secondary_link": 6.0,
@@ -22,6 +24,11 @@ GREEN_DENSITY = {
     "grass": (1 / 1500, (1, 2)),
 }
 MAX_TREES = 25_000
+# Buildings without windows, apart from garages, sheds and barns.
+WINDOWLESS = roofs.LOW_KINDS | {
+    "roof", "stairwell", "service", "transformer", "transformer_kiosk", "transformer_bay",
+    "transformer_tower", "silo", "storage_tank", "bunker", "greenhouse", "container",
+}
 
 
 def _xz(frame, to_utm, geometry):
@@ -108,14 +115,15 @@ def _height(tags) -> float:
     return 9.0
 
 
-def _building(poly: Polygon, base: float, height: float) -> dict:
-    _, idx = triangulate(poly)
+def _building(poly: Polygon, base: float, height: float, kind: str, slope: float | None) -> dict:
+    """`slope` is the rise per metre of a pitched roof, None for a flat one."""
+    roof = roofs.pitched(poly, height, slope) if slope else None
     return {
         "rings": [_round(np.asarray(r.coords)[:-1]) for r in [poly.exterior, *poly.interiors]],
-        "roof": idx.tolist(),
         "base": base,
         "height": height,
-    }
+    } | (roof or {"roof": triangulate(poly)[1].tolist()}) | (
+        {"windowless": True} if kind in WINDOWLESS else {})
 
 
 def platform_polygon(line_xz, s, p: dict) -> Polygon:
@@ -130,11 +138,11 @@ def platform_polygon(line_xz, s, p: dict) -> Polygon:
 
 def clear_platforms(building_list: list[dict], platforms: list[Polygon], min_area=20.0) -> list[dict]:
     """Keeps platforms free: buildings are drawn as solid blocks, so platform roofs
-    (and stairwells, which lie inside a station building) are left out, and station buildings are cut back to the platform's rear edge. Drops the `kind` key."""
+    (and stairwells, which lie inside a station building) are left out, and station buildings are cut back to the platform's rear edge. Drops the `kind` and `slope` keys."""
     out = []
     for b in building_list:
         b = dict(b)
-        kind = b.pop("kind")
+        kind, slope = b.pop("kind"), b.pop("slope", None)
         poly = Polygon(b["rings"][0], b["rings"][1:])
         blocking = [p for p in platforms if p.intersection(poly).area > 1.0]
         if not blocking:
@@ -144,9 +152,11 @@ def clear_platforms(building_list: list[dict], platforms: list[Polygon], min_are
             continue
         for p in blocking:
             poly = poly.difference(p.buffer(0.3))
+        # The platform edge has a corner every few metres, too short for walls with windows.
+        poly = poly.simplify(0.05)
         for part in poly.geoms if hasattr(poly, "geoms") else [poly]:
             if isinstance(part, Polygon) and part.area >= min_area:
-                out.append(_building(part, b["base"], b["height"]))
+                out.append(_building(part, b["base"], b["height"], kind, slope))
     return out
 
 
@@ -163,7 +173,10 @@ def buildings(osm, frame, to_utm, grid, near: Polygon) -> list[dict]:
             continue
         ring = np.asarray(poly.exterior.coords)[:-1]
         base = float(np.nanmin(grid.sample(ring[:, 0], ring[:, 1])))
-        out.append(_building(poly, round(base, 2), round(_height(tags), 1)) | {"kind": tags["building"]})
+        height = round(_height(tags), 1)
+        kind, slope = tags["building"], roofs.slope_for(tags, poly, height)
+        out.append(_building(poly, round(base, 2), height, kind, slope)
+                   | {"kind": kind, "slope": slope})
     return out
 
 

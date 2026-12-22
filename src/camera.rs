@@ -821,6 +821,7 @@ mod tests {
             roof: vec![],
             base: 0.0,
             height: 12.0,
+            ..default()
         };
         let right = trackside_eye(&track, 500.0, 1.0);
         let left = trackside_eye(&track, 500.0, -1.0);

@@ -18,5 +18,5 @@ above sea level):
   `src/track.rs`), stations and platforms by chainage, tunnel/bridge ranges.
 - `terrain.bin` / `terrain.json`: 4 m heightmap (`u16` centimetres plus offset), trackbed
   carved in; bridges left uncarved, tunnels opened up as cuttings.
-- `features.json`: lakes, buildings, roads and trees.
+- `features.json`: lakes, buildings (pitched roofs from `roofs.py`), roads and trees.
 - `ATTRIBUTION.md`: data credits (ODbL, CC BY 4.0).
