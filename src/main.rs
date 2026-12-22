@@ -54,7 +54,13 @@ fn main() {
                 controls::read_keyboard,
                 train::drive_train,
                 service::update_service.run_if(resource_exists::<service::Service>),
-                oncoming::run_oncoming.run_if(resource_exists::<oncoming::Timetable>),
+                (
+                    oncoming::run_oncoming,
+                    oncoming::place_oncoming,
+                    oncoming::light_ends,
+                )
+                    .chain()
+                    .run_if(resource_exists::<oncoming::Timetable>),
                 train::animate_doors.run_if(resource_exists::<service::Service>),
                 train::place_vehicles,
                 camera::read_camera_input,
@@ -109,7 +115,17 @@ fn setup(
             // Without the timetable's stations the line can still be driven freely.
             if let Some(service) = service::Service::new(&route, service::Leg::Outbound) {
                 if let Some(timetable) = oncoming::Timetable::new(&route, &track) {
-                    commands.insert_resource(timetable.at(&service));
+                    let oncoming = timetable.at(&service);
+                    if let Some(second) = oncoming::track(&route) {
+                        oncoming::spawn_oncoming(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            second,
+                            &oncoming,
+                        );
+                    }
+                    commands.insert_resource(oncoming);
                     commands.insert_resource(timetable);
                 }
                 commands.insert_resource(service);

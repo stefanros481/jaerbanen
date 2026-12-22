@@ -1,13 +1,19 @@
 //! The other train: it shuttles on the second track, opposite to the player's. See
 //! `docs/plan-oncoming-train.md`.
 
+use std::f32::consts::PI;
+
+use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
-use crate::mesh_data::hash01;
+use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Platform, Route, STATION_MATCH};
 use crate::service::{Leg, Service};
 use crate::track::Track;
-use crate::train::train_length;
+use crate::train::{
+    CARRIAGE_LENGTH, LOCO_LENGTH, Livery, SpawnedVehicle, Vehicle, spawn_vehicles, train_length,
+    vehicle_pose,
+};
 
 /// Rate of speeding up and slowing down (m/s^2).
 const ACCELERATION: f32 = 0.6;
@@ -314,7 +320,29 @@ impl Timetable {
 
 /// Keeps the other train in one place, for screenshots.
 #[derive(Resource, Clone, Copy, Debug)]
-pub struct Pinned(pub Oncoming);
+pub struct Pinned {
+    pub oncoming: Oncoming,
+    /// It goes the way it does on this leg of the player.
+    pub leg: Leg,
+}
+
+impl Pinned {
+    /// Standing with its leading end beside the place `s` on our line.
+    pub fn new(second: &Track, ours: &Track, s: f32, leg: Leg) -> Self {
+        let lead = second.nearest(ours.position(s)).0;
+        let front_s = match leg {
+            Leg::Outbound => lead,
+            Leg::Return => lead - train_length(),
+        };
+        Self {
+            oncoming: Oncoming {
+                front_s,
+                speed: 0.0,
+            },
+            leg,
+        }
+    }
+}
 
 /// Moves the other train to where it is at this time of the service.
 pub fn run_oncoming(
@@ -323,8 +351,167 @@ pub fn run_oncoming(
     pinned: Option<Res<Pinned>>,
     mut oncoming: ResMut<Oncoming>,
 ) {
-    let now = pinned.map_or_else(|| timetable.at(&service), |p| p.0);
+    let now = pinned.map_or_else(|| timetable.at(&service), |p| p.oncoming);
     oncoming.set_if_neq(now);
+}
+
+/// Red and light grey.
+const LIVERY: Livery = Livery {
+    loco_paint: Color::srgb(0.62, 0.06, 0.07),
+    loco_accent: Color::srgb(0.78, 0.79, 0.80),
+    car_paint: Color::srgb(0.62, 0.06, 0.07),
+    car_accent: Color::srgb(0.78, 0.79, 0.80),
+    doors: Color::srgb(0.74, 0.75, 0.77),
+};
+
+/// A vehicle of the other train.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct OncomingVehicle(pub Vehicle);
+
+/// Lights at one end of the other train, lit while the player is on `leg`.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndLight {
+    pub leg: Leg,
+}
+
+/// Radius of the lights (m), larger than real ones to be seen from afar.
+const HEADLIGHT_RADIUS: f32 = 0.21;
+const REAR_LIGHT_RADIUS: f32 = 0.17;
+
+/// Lights at the end of a vehicle, facing -Z, around (right, up, forwards) in metres.
+fn lights_data(places: &[Vec3], radius: f32) -> MeshData {
+    let mut m = MeshData::default();
+    for p in places {
+        m.push_cylinder(Vec3::new(p.x, p.y, -p.z), Vec3::Z, radius, 0.06, 20);
+    }
+    m
+}
+
+/// The headlights: two below and one above.
+fn headlights_data(half_length: f32, top: Vec3) -> MeshData {
+    let low = |side: f32| Vec3::new(0.8 * side, 1.47, half_length + 0.05);
+    lights_data(&[low(-1.0), low(1.0), top], HEADLIGHT_RADIUS)
+}
+
+fn rear_lights_data(half_length: f32) -> MeshData {
+    let low = |side: f32| Vec3::new(1.23 * side, 1.47, half_length + 0.05);
+    lights_data(&[low(-1.0), low(1.0)], REAR_LIGHT_RADIUS)
+}
+
+/// The upper headlight: at the roof edge of the locomotive, on [`lamp_box_data`], and on the
+/// flat end of a carriage.
+const LOCO_TOP_LIGHT: Vec3 = Vec3::new(0.0, 3.62, LOCO_LENGTH / 2.0 - 1.3);
+const CARRIAGE_TOP_LIGHT: Vec3 = Vec3::new(0.0, 3.35, CARRIAGE_LENGTH / 2.0 + 0.02);
+
+/// Box that carries the upper headlight on the sloping nose of the locomotive.
+fn lamp_box_data() -> MeshData {
+    let (p, half) = (LOCO_TOP_LIGHT, HEADLIGHT_RADIUS + 0.05);
+    let mut m = MeshData::default();
+    m.push_aabb(
+        Vec3::new(-half, p.y - half, -p.z + 0.03),
+        Vec3::new(half, p.y + half, -p.z + 0.6),
+    );
+    m
+}
+
+/// World pose of a vehicle of the other train. The locomotive leads towards decreasing `s`.
+fn pose(track: &Track, front_s: f32, vehicle: &Vehicle) -> Transform {
+    let centre = front_s + vehicle.centre_offset;
+    let (pos, rot) = vehicle_pose(track, centre, vehicle.bogie_half);
+    Transform::from_translation(pos).with_rotation(rot * Quat::from_rotation_y(PI))
+}
+
+/// Spawns the other train on its track.
+pub fn spawn_oncoming(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &Track,
+    oncoming: &Oncoming,
+) {
+    let vehicles = spawn_vehicles(commands, meshes, materials, &LIVERY);
+    // Unlit and without haze, like the signal lamps.
+    let mut glow = |r: f32, g: f32, b: f32| {
+        materials.add(StandardMaterial {
+            base_color: Color::linear_rgb(r, g, b),
+            unlit: true,
+            fog_enabled: false,
+            ..default()
+        })
+    };
+    let (white, red) = (glow(3.0, 2.8, 2.3), glow(1.1, 0.0, 0.0));
+    let dark = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.04, 0.05, 0.07),
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    let last = vehicles.len() - 1;
+    for (i, SpawnedVehicle { id, vehicle, .. }) in vehicles.into_iter().enumerate() {
+        commands.entity(id).insert((
+            OncomingVehicle(vehicle),
+            pose(track, oncoming.front_s, &vehicle),
+        ));
+        let half = vehicle.length / 2.0;
+        // The locomotive leads while the player is on the way out, the last carriage on the
+        // way back.
+        let (top, leads, out) = if i == 0 {
+            (LOCO_TOP_LIGHT, Leg::Outbound, 0.0)
+        } else if i == last {
+            (CARRIAGE_TOP_LIGHT, Leg::Return, PI)
+        } else {
+            continue;
+        };
+        if i == 0 {
+            commands.entity(id).with_child((
+                Mesh3d(meshes.add(lamp_box_data().into_mesh())),
+                MeshMaterial3d(dark.clone()),
+            ));
+        }
+        for (data, material, leg) in [
+            (headlights_data(half, top), &white, leads),
+            (rear_lights_data(half), &red, leads.other()),
+        ] {
+            commands.entity(id).with_child((
+                EndLight { leg },
+                Mesh3d(meshes.add(data.into_mesh())),
+                MeshMaterial3d(material.clone()),
+                NotShadowCaster,
+                Transform::from_rotation(Quat::from_rotation_y(out)),
+                Visibility::Hidden,
+            ));
+        }
+    }
+}
+
+/// Puts the vehicles of the other train on its track.
+pub fn place_oncoming(
+    route: Res<Route>,
+    oncoming: Res<Oncoming>,
+    mut vehicles: Query<(&OncomingVehicle, &mut Transform)>,
+) {
+    let Some(track) = track(&route).filter(|_| oncoming.is_changed()) else {
+        return;
+    };
+    for (vehicle, mut transform) in &mut vehicles {
+        *transform = pose(track, oncoming.front_s, &vehicle.0);
+    }
+}
+
+/// Lights the headlights in front and the red lights behind. They stay that way at a stand:
+/// they change ends with the leg, when the train is far away.
+pub fn light_ends(
+    service: Res<Service>,
+    pinned: Option<Res<Pinned>>,
+    mut lights: Query<(&EndLight, &mut Visibility)>,
+) {
+    let leg = pinned.map_or(service.leg, |p| p.leg);
+    for (light, mut visibility) in &mut lights {
+        visibility.set_if_neq(if light.leg == leg {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +521,11 @@ mod tests {
     use super::*;
     use crate::route::{ASSET_DIR, load_route};
     use crate::service::Phase;
+    use crate::train::{
+        DoorLeaf, Train, animate_doors, carriage_data, consist_vehicles, locomotive_data,
+        place_vehicles, spawn_train,
+    };
+    use bevy::ecs::system::RunSystemOnce;
 
     const LEGS: [Leg; 2] = [Leg::Outbound, Leg::Return];
 
@@ -483,5 +675,389 @@ mod tests {
         let (track, mut route, _) = real();
         route.stations.clear();
         assert!(Timetable::new(&route, &track).is_none());
+    }
+
+    /// Half the width of a vehicle with its doors, a little over the real one (m).
+    const HALF_WIDTH: f32 = 1.53;
+
+    /// Corners of a vehicle seen from above, in order around it.
+    fn outline(pose: &Transform, length: f32) -> [Vec2; 4] {
+        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, z)| {
+            let local = Vec3::new(x * HALF_WIDTH, 0.0, z * length / 2.0);
+            pose.transform_point(local).xz()
+        })
+    }
+
+    fn to_edges(p: Vec2, outline: &[Vec2; 4]) -> f32 {
+        (0..4)
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % 4]);
+                let u = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+                p.distance(a + (b - a) * u)
+            })
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// Distance between two outlines that do not overlap: at a corner of one of them.
+    fn gap(a: &[Vec2; 4], b: &[Vec2; 4]) -> f32 {
+        let one = |a: &[Vec2; 4], b| {
+            a.iter()
+                .map(|&p| to_edges(p, b))
+                .fold(f32::INFINITY, f32::min)
+        };
+        one(a, b).min(one(b, a))
+    }
+
+    /// How far to the right of the middle of a vehicle `p` is, if it is beside it.
+    fn beside(pose: &Transform, length: f32, p: Vec3) -> Option<f32> {
+        let local = pose.rotation.inverse() * (p - pose.translation);
+        (local.z.abs() <= length / 2.0 + 0.5).then_some(local.x)
+    }
+
+    /// The locomotive and a carriage, as if each were alone with its middle at `s`.
+    fn kinds() -> [Vehicle; 2] {
+        let all = consist_vehicles();
+        [all[0], all[1]].map(|v| Vehicle {
+            centre_offset: 0.0,
+            ..v
+        })
+    }
+
+    #[test]
+    fn the_trains_pass_with_room_between_them_everywhere() {
+        let (track, route, _) = real();
+        let second = route.second_track.as_ref().unwrap();
+        let mut smallest = (f32::INFINITY, 0.0);
+        let mut s = 0.0;
+        while s < track.length() {
+            for own in kinds() {
+                let (pos, rot) = vehicle_pose(&track, s, own.bogie_half);
+                let pose_own = Transform::from_translation(pos).with_rotation(rot);
+                let ours = outline(&pose_own, own.length);
+                let near = second.nearest(pos).0;
+                for other in kinds() {
+                    for k in -12..=12 {
+                        let at = near + 2.0 * k as f32;
+                        let theirs = outline(&pose(second, at, &other), other.length);
+                        // Ours stays on the left, so they cannot overlap unnoticed.
+                        for p in theirs {
+                            let local = rot.inverse() * (Vec3::new(p.x, pos.y, p.y) - pos);
+                            assert!(local.x > HALF_WIDTH || local.z.abs() > own.length / 2.0);
+                        }
+                        let between = gap(&ours, &theirs);
+                        if between < smallest.0 {
+                            smallest = (between, s);
+                        }
+                    }
+                }
+            }
+            s += 2.0;
+        }
+        println!("smallest gap between the trains: {smallest:?}");
+        assert!(smallest.0 > 0.95, "{smallest:?}");
+    }
+
+    #[test]
+    fn it_passes_everything_beside_the_track() {
+        use crate::lineside::test_util::with_real;
+        use crate::scenery::{place_lineside, platform_between_data, platform_data};
+        use crate::signal_masts::masts_data;
+        use crate::track_mesh::RAIL_TOP;
+        use crate::wires::{CONTACT_HEIGHT, supports, wires_data};
+        with_real(|around, route| {
+            let second = around.second.unwrap();
+            // Smallest distance of any of the points from the sides of a passing vehicle.
+            let room = |points: &[Vec3], half_width: f32| {
+                let mut least = (f32::INFINITY, 0.0);
+                for &p in points {
+                    let (at, out) = second.nearest(p);
+                    if out.abs() > 8.0 {
+                        continue;
+                    }
+                    for vehicle in kinds() {
+                        for k in -14..=14 {
+                            let pose = pose(second, at + k as f32, &vehicle);
+                            if let Some(x) = beside(&pose, vehicle.length, p) {
+                                let room = x.abs() - half_width;
+                                least = if room < least.0 { (room, at) } else { least };
+                            }
+                        }
+                    }
+                }
+                least
+            };
+            // What hangs over the train is left out.
+            let low = |m: &MeshData| -> Vec<Vec3> {
+                let points = m.positions.iter().map(|p| Vec3::from_array(*p));
+                points
+                    .filter(|p| {
+                        let rails = second.position(second.nearest(*p).0).y + RAIL_TOP;
+                        p.y < rails + CONTACT_HEIGHT - 0.1
+                    })
+                    .collect()
+            };
+            let placed = place_lineside(around, route);
+            let line = supports(around, &placed.avoid);
+            let poles: Vec<Vec3> = (wires_data(around, &line).poles.iter())
+                .flat_map(low)
+                .collect();
+            let masts = low(&masts_data(around, &placed.masts).frame);
+            let mut posts = low(&placed.posts.frame);
+            posts.extend(low(&placed.boards.frame));
+            let mut walls = Vec::new();
+            for ring in around.features.buildings.iter().map(|b| &b.rings[0]) {
+                for (i, a) in ring.iter().enumerate() {
+                    let (a, b) = (Vec2::from(*a), Vec2::from(ring[(i + 1) % ring.len()]));
+                    let n = a.distance(b).ceil() as usize;
+                    walls.extend((0..n).map(|k| {
+                        let p = a.lerp(b, k as f32 / n as f32);
+                        Vec3::new(p.x, 0.0, p.y)
+                    }));
+                }
+            }
+            let mut crowns = f32::INFINITY;
+            for t in &around.features.trees {
+                // Widest part of the models, for their height of 10 m.
+                let spread = [0.26, 0.32, 0.36][t[4] as usize];
+                let p = Vec3::new(t[0], 0.0, t[1]);
+                let centre = second.position(second.nearest(p).0);
+                crowns = crowns.min(centre.xz().distance(p.xz()) - spread * t[3] - HALF_WIDTH);
+            }
+            println!("room to trees, without overhang: {crowns}");
+            assert!(crowns > 0.4, "{crowns}");
+            for (name, points, least) in [
+                ("poles", poles, 1.0),
+                ("masts", masts, 1.0),
+                ("posts and boards", posts, 1.0),
+                ("buildings", walls, 0.4),
+            ] {
+                let found = room(&points, HALF_WIDTH);
+                println!("room to {name}: {found:?}");
+                assert!(found.0 > least, "{name}: {found:?}");
+            }
+            // The body hangs over the platforms; only what is below their tops can touch
+            // them, and only the body what stands on them.
+            let own = route.platforms.iter().map(|p| match p.side > 0.0 {
+                true => platform_between_data(p, around.track, second),
+                false => platform_data(p, around.track),
+            });
+            let others = route.other_platforms.iter();
+            let platforms: Vec<Vec3> = own
+                .chain(others.map(|p| platform_data(p, second)))
+                .flat_map(|m| m.positions)
+                .map(Vec3::from_array)
+                .collect();
+            let above = |p: &Vec3| p.y - second.position(second.nearest(*p).0).y - RAIL_TOP;
+            let (standing, tops): (Vec<Vec3>, Vec<Vec3>) =
+                platforms.iter().partition(|p| above(p) > 0.7);
+            let low_width = [locomotive_data(), carriage_data()]
+                .iter()
+                .flat_map(|d| d.all().map(|m| m.positions.clone()))
+                .flatten()
+                .filter(|p| p[1] < 0.7)
+                .map(|p| p[0].abs())
+                .fold(0.0, f32::max);
+            for (name, points, width) in [
+                ("what stands on platforms", standing, HALF_WIDTH),
+                ("platforms, for the wheels", tops, low_width),
+            ] {
+                let found = room(&points, width);
+                println!("room to {name}: {found:?}");
+                assert!(found.0 > 0.4, "{name}: {found:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn its_pantograph_is_on_the_wire() {
+        use crate::lineside::test_util::with_real;
+        use crate::scenery::place_lineside;
+        use crate::wires::{spans, supports};
+        with_real(|around, route| {
+            let second = around.second.unwrap();
+            let line = supports(around, &place_lineside(around, route).avoid);
+            let wires: Vec<(Vec3, Vec3)> = line.windows(2).flat_map(spans).collect();
+            let top = locomotive_data().bounds().1.y;
+            let (mut widest, mut height) = (0.0_f32, 0.0_f32);
+            let mut s = 20.0;
+            while s < second.length() - 40.0 {
+                let pose = pose(second, s, &kinds()[0]);
+                let head = pose.transform_point(Vec3::new(0.0, top, 2.8));
+                let closest = wires
+                    .iter()
+                    .map(|&(a, b)| {
+                        let u = (head - a).xz().dot((b - a).xz()) / (b - a).xz().length_squared();
+                        pose.rotation.inverse() * (a.lerp(b, u.clamp(0.0, 1.0)) - head)
+                    })
+                    .min_by(|a, b| a.length().total_cmp(&b.length()))
+                    .unwrap();
+                widest = widest.max(closest.x.abs());
+                height = height.max(closest.y.abs());
+                s += 3.0;
+            }
+            println!("wire at most {widest} m from the middle, {height} m off in height");
+            // The flat part of its head reaches 0.57 m to each side.
+            assert!(widest < 0.5 && height < 0.16, "{widest} {height}");
+        });
+    }
+
+    #[test]
+    fn lights_sit_on_the_ends_of_the_train() {
+        use crate::mesh_data::test_util::assert_valid;
+        let ends = [
+            (LOCO_LENGTH / 2.0, LOCO_TOP_LIGHT, locomotive_data()),
+            (CARRIAGE_LENGTH / 2.0, CARRIAGE_TOP_LIGHT, carriage_data()),
+        ];
+        for (half, top, body) in ends {
+            for m in [headlights_data(half, top), rear_lights_data(half)] {
+                assert_valid(&m, "lights");
+                let (lo, hi) = m.bounds();
+                // In front of the end, but not beyond the buffers, and within the sides.
+                assert!(lo.z < -half && lo.z > body.bounds().0.z, "{lo}");
+                assert!(hi.x < 1.45 && lo.y > 1.2 && hi.y < 4.0, "{lo} {hi}");
+            }
+        }
+        assert_valid(&lamp_box_data(), "lamp box");
+        assert!(lamp_box_data().bounds().1.y < 4.0);
+    }
+
+    /// Everything of both trains in a world without a window.
+    fn world() -> World {
+        let (track, route, timetable) = real();
+        let mut service = Service::new(&route, Leg::Outbound).unwrap();
+        service.phase = Phase::Running;
+        let mut world = World::new();
+        let (mut meshes, mut materials) = (Assets::default(), Assets::default());
+        let train = Train {
+            head_s: 1390.25,
+            speed: 0.0,
+        };
+        let second = route.second_track.as_ref().unwrap();
+        let oncoming = timetable.at(&service);
+        let mut commands = world.commands();
+        spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
+        spawn_oncoming(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            second,
+            &oncoming,
+        );
+        world.flush();
+        world.insert_resource(train);
+        world.insert_resource(oncoming);
+        world.insert_resource(timetable);
+        world.insert_resource(service);
+        world.insert_resource(track);
+        world.insert_resource(route);
+        world
+    }
+
+    fn run_systems(world: &mut World) {
+        world.run_system_once(run_oncoming).unwrap();
+        world.run_system_once(animate_doors).unwrap();
+        world.run_system_once(place_vehicles).unwrap();
+        world.run_system_once(place_oncoming).unwrap();
+        world.run_system_once(light_ends).unwrap();
+    }
+
+    #[test]
+    fn each_train_keeps_to_its_own_track_and_doors() {
+        let mut world = world();
+        {
+            let mut service = world.resource_mut::<Service>();
+            (service.doors, service.door_side, service.clock) = (1.0, 1.0, 250.0);
+        }
+        run_systems(&mut world);
+        let (track, route) = (world.resource::<Track>().clone(), real().1);
+        let second = route.second_track.unwrap();
+        let on = |t: &Track, p: Vec3| t.position(t.nearest(p).0).xz().distance(p.xz()) < 0.4;
+        let places = |world: &mut World| {
+            let mut own = world.query::<(&Vehicle, &Transform)>();
+            let own: Vec<Vec3> = own.iter(world).map(|(_, t)| t.translation).collect();
+            let mut other = world.query::<(&OncomingVehicle, &Transform)>();
+            let other: Vec<Transform> = other.iter(world).map(|(_, t)| *t).collect();
+            (own, other)
+        };
+        let (own, other) = places(&mut world);
+        assert_eq!((own.len(), other.len()), (5, 5));
+        assert!(own.iter().all(|&p| on(&track, p)));
+        let front_s = world.resource::<Oncoming>().front_s;
+        for (t, v) in other.iter().zip(consist_vehicles()) {
+            assert!(on(&second, t.translation));
+            let at = second.nearest(t.translation).0;
+            assert!((at - front_s - v.centre_offset).abs() < 0.2, "{at}");
+            // Every vehicle faces Stavanger, whichever way the train goes.
+            assert!(t.forward().dot(second.tangent(at)) < -0.99);
+        }
+        // It moves on while ours stands.
+        world.resource_mut::<Service>().clock += 1.0;
+        run_systems(&mut world);
+        let (own_later, other_later) = places(&mut world);
+        assert_eq!(own, own_later);
+        let moved = other[0].translation.distance(other_later[0].translation);
+        let speed = world.resource::<Oncoming>().speed.abs();
+        assert!(
+            moved > 5.0 && (moved - speed).abs() < 0.5,
+            "{moved} m at {speed} m/s"
+        );
+
+        // Half of our doors are open, none of the other train's.
+        let mut leaves = world.query::<(&DoorLeaf, &ChildOf)>();
+        let parents: Vec<Entity> = leaves.iter(&world).map(|(_, c)| c.parent()).collect();
+        assert_eq!(parents.len(), 16);
+        assert!(parents.iter().all(|&p| world.get::<Vehicle>(p).is_some()));
+    }
+
+    #[test]
+    fn white_lights_lead_and_red_ones_follow() {
+        let mut world = world();
+        for leg in LEGS {
+            {
+                let mut service = world.resource_mut::<Service>();
+                service.leg = leg;
+                service.clock = service.stops[0].depart + 120.0 + 60.0;
+            }
+            run_systems(&mut world);
+            let speed = world.resource::<Oncoming>().speed;
+            assert!(speed.abs() > 10.0);
+            let second = world.resource::<Route>().second_track.clone().unwrap();
+            let (front_s, tail_s) = {
+                let o = world.resource::<Oncoming>();
+                (o.front_s, o.tail_s())
+            };
+            let mut lights = world.query::<(
+                &EndLight,
+                &Visibility,
+                &Transform,
+                &ChildOf,
+                &MeshMaterial3d<StandardMaterial>,
+            )>();
+            let mut lit = Vec::new();
+            for (light, visibility, local, parent, material) in lights.iter(&world) {
+                if *visibility == Visibility::Hidden {
+                    continue;
+                }
+                let pose = world.get::<Transform>(parent.parent()).unwrap();
+                let vehicle = world.get::<OncomingVehicle>(parent.parent()).unwrap().0;
+                let end = Vec3::NEG_Z * vehicle.length / 2.0;
+                let at = second.nearest((*pose * *local).transform_point(end)).0;
+                let leading = if speed < 0.0 { front_s } else { tail_s };
+                let rear = if speed < 0.0 { tail_s } else { front_s };
+                // The locomotive carries the headlights on the way to Stavanger.
+                let white = light.leg
+                    == if vehicle.length == LOCO_LENGTH {
+                        Leg::Outbound
+                    } else {
+                        Leg::Return
+                    };
+                let want = if white { leading } else { rear };
+                assert!((at - want).abs() < 0.3, "{at} for {want}, {leg:?}");
+                lit.push((white, material.0.clone()));
+            }
+            lit.sort_by_key(|l| l.0);
+            assert_eq!(lit.len(), 2);
+            assert!(!lit[0].0 && lit[1].0 && lit[0].1 != lit[1].1);
+        }
     }
 }

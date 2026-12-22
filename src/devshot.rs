@@ -9,6 +9,9 @@
 //! or `held`. `TRAIN_SIM_SPEED` gives the train a speed to start with, in km/h.
 //! `TRAIN_SIM_LEG=return` looks the way the return leg goes, from the last carriage; the head
 //! position is still that of the locomotive.
+//! `TRAIN_SIM_ONCOMING_S` puts the other train where its leading end is beside this distance
+//! along our line, going the way it does on that leg, and keeps it there. Otherwise it is
+//! where the clock of the service puts it.
 //! `TRAIN_SIM_ASPECT` (`stop`, `reduced`, `go` or `dark`) makes all signals show this, with
 //! the matching distant aspect; flashing lamps stay lit.
 
@@ -24,9 +27,12 @@ use bevy::winit::WinitPlugin;
 
 use crate::camera::{CameraRig, CameraView};
 use crate::controls::{self, Controls};
+use crate::oncoming::{self, Pinned};
+use crate::route::Route;
 use crate::service::{Leg, Phase, Service, StopResult, score};
 use crate::signal_masts::ForcedAspect;
 use crate::signals::{DistantAspect, MainAspect, Signals, Situation, varying};
+use crate::track::Track;
 use crate::train::Train;
 
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
@@ -44,6 +50,7 @@ struct ShotRequest {
     situation: Option<Situation>,
     speed: Option<f32>,
     leg: Leg,
+    oncoming_s: Option<f32>,
     target: RenderTarget,
     frame: u32,
 }
@@ -126,6 +133,7 @@ pub fn plugin(app: &mut App) {
             Some("return") => Leg::Return,
             _ => Leg::Outbound,
         },
+        oncoming_s: env("TRAIN_SIM_ONCOMING_S").and_then(|v| v.parse().ok()),
         target: RenderTarget::default(),
         frame: 0,
     })
@@ -174,6 +182,7 @@ fn take_shot(
     mut exit: MessageWriter<AppExit>,
     camera: Single<(Entity, &Transform), With<Camera3d>>,
     mut images: ResMut<Assets<Image>>,
+    (track, route): (Res<Track>, Option<Res<Route>>),
 ) {
     let (camera_id, camera) = *camera;
     req.frame += 1;
@@ -203,6 +212,10 @@ fn take_shot(
         if req.leg == Leg::Return {
             // Forward, neutral, reverse: the camera looks the way the reverser points.
             controls.reverser_index = 2;
+        }
+        let second = route.as_ref().and_then(|r| oncoming::track(r));
+        if let (Some(s), Some(second)) = (req.oncoming_s, second) {
+            commands.insert_resource(Pinned::new(second, &track, s, req.leg));
         }
         if let Some(view) = req.view {
             while rig.view != view {
