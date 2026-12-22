@@ -63,3 +63,16 @@ Each one leaves the game playable, with all tests and clippy passing.
 
 ## Not included
 Levers dragged with the mouse; wipers and rain; cab lights and night; a mirror or camera picture of the doors; a visible driver; seeing into the carriages; and a cab for the other train.
+
+## Built: what differs from the plan
+- **Two commits instead of three:** the driving trailer, then the cab with its working desk.
+- **The speed is also shown in figures** on the speedometer, with tenths at walking pace, because the needle is too coarse for releasing the brake at the right moment.
+- **Dials and levers show different things.** The levers stand where the keys put them; the dials show what acts on the train. While the doors are open the brake dial shows 100 with the lever released, and braking takes the traction dial to 0.
+- **The lamps have signs instead of words:** two door leaves (doors open), an exclamation mark (emergency brake) and a speed board pointing down (speeding).
+- **The key hint is shorter in the cab** and leaves out scrolling, which does nothing there.
+- **The driver looks down 5 degrees** instead of 2, so that the dials are in full view.
+- **The locomotive changes a little too:** a wider windscreen and a second window on each side of the cab, matching the inside.
+- **The missing shadow of the hidden vehicle** was not noticeable in the pictures, so nothing was done about it.
+- **Checked in the running game** with a scripted drive in the cab view (moved to 80 m before each stop): both legs finish, and the eye stays within 0.6 mm of its place, also when restarting and changing ends.
+- **Frame time** in the cab view without a frame limit (development build, four alternating periods of 4 s each): 10.9 ms with the cab and 11.5 ms without it, so it costs nothing measurable.
+- **For screenshots:** `TRAIN_SIM_LOOK`, `TRAIN_SIM_THROTTLE`, `TRAIN_SIM_BRAKE` and `TRAIN_SIM_EMERGENCY`.
