@@ -15,6 +15,7 @@ mod physics;
 mod route;
 mod scenery;
 mod service;
+mod shadows;
 mod signal_masts;
 mod signals;
 mod sound;
@@ -51,7 +52,12 @@ fn main() {
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
         .init_resource::<service::LastDeparture>()
-        .add_plugins((devshot::plugin, sound::plugin, ground_textures::plugin))
+        .add_plugins((
+            devshot::plugin,
+            sound::plugin,
+            ground_textures::plugin,
+            shadows::plugin,
+        ))
         .add_systems(
             Startup,
             (
