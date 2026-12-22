@@ -5,8 +5,8 @@ use crate::track::Track;
 
 /// Forward top speed: 120 km/h.
 pub const V_MAX: f32 = 120.0 / 3.6;
-/// Reverse top speed: 40 km/h.
-pub const V_MAX_REVERSE: f32 = 40.0 / 3.6;
+/// Top speed with the carriages leading: 80 km/h, as with a driving trailer.
+pub const V_MAX_REVERSE: f32 = 80.0 / 3.6;
 /// Traction acceleration at full throttle from standstill (m/s^2).
 pub const TRACTION_ACCEL: f32 = 0.9;
 const DRAG_BASE: f32 = 0.02;

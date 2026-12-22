@@ -6,6 +6,8 @@ mod mesh_data;
 mod physics;
 mod route;
 mod scenery;
+#[allow(dead_code)] // wired up in the next step
+mod service;
 mod terrain;
 #[allow(dead_code)]
 mod track;
