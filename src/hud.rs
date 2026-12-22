@@ -35,17 +35,79 @@ const AT_STATION: f32 = 60.0;
 /// status, two station and one warning line.
 const RESULTS_TOP: f32 = 352.0;
 
+/// In the cab view the desk fills the bottom of the picture, so the key hint and the prompt are
+/// at the top, right of the driving panel (UI pixels).
+const CAB_HINT_TOP: f32 = 30.0;
+const CAB_PROMPT_TOP: f32 = 92.0;
+/// Right of the driving panel at its widest, with a coming limit.
+const CAB_PROMPT_LEFT: f32 = 476.0;
+/// Scrolling does nothing there.
+const CAB_KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera\nMouse drag look   H horn   M sound   Esc quit";
+
 const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   H horn   M sound   Esc quit";
 
+/// Texts at the bottom that make room for the desk in the cab view.
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+pub enum Movable {
+    KeyHint,
+    Prompt,
+}
+
+fn place(node: &mut Node, text: Movable, in_cab: bool) {
+    let px = Val::Px;
+    match (text, in_cab) {
+        (Movable::KeyHint, false) => {
+            (node.left, node.right) = (px(16.0), Val::Auto);
+            (node.top, node.bottom) = (Val::Auto, px(16.0));
+        }
+        (Movable::KeyHint, true) => {
+            (node.left, node.right) = (Val::Auto, px(12.0));
+            (node.top, node.bottom) = (px(CAB_HINT_TOP), Val::Auto);
+        }
+        (Movable::Prompt, false) => {
+            (node.top, node.bottom) = (Val::Auto, px(64.0));
+            node.justify_content = JustifyContent::Center;
+            node.padding = UiRect::ZERO;
+        }
+        (Movable::Prompt, true) => {
+            (node.top, node.bottom) = (px(CAB_PROMPT_TOP), Val::Auto);
+            node.justify_content = JustifyContent::FlexEnd;
+            node.padding = UiRect::new(px(CAB_PROMPT_LEFT), px(12.0), px(0.0), px(0.0));
+        }
+    }
+}
+
+/// Moves the texts when the view changes to or from the cab.
+pub fn arrange_hud(
+    rig: Res<CameraRig>,
+    mut was_in_cab: Local<bool>,
+    mut texts: Query<(&Movable, &mut Node, &Children)>,
+    mut words: Query<&mut Text>,
+) {
+    let in_cab = rig.view == CameraView::Cab;
+    if in_cab != *was_in_cab {
+        *was_in_cab = in_cab;
+        for (text, mut node, children) in &mut texts {
+            place(&mut node, *text, in_cab);
+            if *text == Movable::KeyHint
+                && let Ok(mut hint) = words.get_mut(children[0])
+            {
+                hint.0 = if in_cab { CAB_KEY_HINT } else { KEY_HINT }.to_string();
+            }
+        }
+    }
+}
+
 pub fn spawn_hud(mut commands: Commands) {
+    let mut hint = Node {
+        position_type: PositionType::Absolute,
+        padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+        ..default()
+    };
+    place(&mut hint, Movable::KeyHint, false);
     commands.spawn((
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(16.0),
-            bottom: Val::Px(16.0),
-            padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
-            ..default()
-        },
+        Movable::KeyHint,
+        hint,
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
         children![(
             Text::new(KEY_HINT),
@@ -127,8 +189,17 @@ pub fn slope_text(gradient: f32) -> String {
     }
 }
 
-/// `gradient` is seen in the direction of travel.
+/// `gradient` is seen in the direction of travel. The desk in the cab shows the speed and the
+/// controls itself.
 pub fn status_text(speed: f32, gradient: f32, controls: &Controls, view: CameraView) -> String {
+    let rest = format!(
+        "Slope    {}\nCamera   {}",
+        slope_text(gradient),
+        view.label()
+    );
+    if view == CameraView::Cab {
+        return rest;
+    }
     let brake = if controls.emergency {
         "EMERGENCY".to_string()
     } else {
@@ -146,13 +217,11 @@ pub fn status_text(speed: f32, gradient: f32, controls: &Controls, view: CameraV
         format!("{kmh:>4.0}")
     };
     format!(
-        "{kmh} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}\nSlope    {}\nCamera   {}",
+        "{kmh} km/h\nThrottle [{}] {:>3.0}%\nBrake    {}\nReverser {}\n{rest}",
         bar(controls.throttle, 10),
         controls.throttle * 100.0,
         brake,
         reverser_label(controls.reverser()),
-        slope_text(gradient),
-        view.label(),
     )
 }
 
@@ -409,36 +478,34 @@ pub enum ServiceText {
 /// Prompt line and results panel; both are hidden while empty.
 pub fn spawn_service_hud(mut commands: Commands) {
     let mut panel = |marker: ServiceText, node: Node, size: f32| {
-        commands
-            .spawn(Node {
-                position_type: PositionType::Absolute,
-                width: Val::Percent(100.0),
-                justify_content: JustifyContent::Center,
-                ..node
-            })
-            .with_children(|row| {
-                row.spawn((
-                    marker,
-                    Node {
-                        padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
-                    Visibility::Hidden,
-                    Text::new(""),
-                    TextFont::from_font_size(size),
-                    TextColor(Color::WHITE),
-                ));
-            });
+        let movable = matches!(marker, ServiceText::Prompt);
+        let mut row = commands.spawn(Node {
+            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            ..node
+        });
+        if movable {
+            row.insert(Movable::Prompt);
+        }
+        row.with_children(|row| {
+            row.spawn((
+                marker,
+                Node {
+                    padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
+                Visibility::Hidden,
+                Text::new(""),
+                TextFont::from_font_size(size),
+                TextColor(Color::WHITE),
+            ));
+        });
     };
-    panel(
-        ServiceText::Prompt,
-        Node {
-            bottom: Val::Px(64.0),
-            ..default()
-        },
-        24.0,
-    );
+    let mut prompt = Node::default();
+    place(&mut prompt, Movable::Prompt, false);
+    panel(ServiceText::Prompt, prompt, 24.0);
     panel(
         ServiceText::Results,
         Node {
@@ -622,8 +689,39 @@ mod tests {
     }
 
     #[test]
+    fn the_cab_leaves_to_the_desk_what_it_shows() {
+        let text = status_text(20.0, 0.0, &Controls::default(), CameraView::Cab);
+        assert_eq!(text, "Slope    LEVEL\nCamera   CAB");
+    }
+
+    #[test]
+    fn texts_go_up_in_the_cab_and_back_down_after_it() {
+        use bevy::prelude::*;
+        let mut app = App::new();
+        app.init_resource::<CameraRig>()
+            .add_systems(Startup, (spawn_hud, spawn_service_hud))
+            .add_systems(Update, arrange_hud);
+        let nodes = |app: &mut App| {
+            app.update();
+            let world = app.world_mut();
+            let mut texts = world.query::<(&Movable, &Node)>();
+            let mut found: Vec<(Movable, Node)> =
+                texts.iter(world).map(|(m, n)| (*m, n.clone())).collect();
+            found.sort_by_key(|(m, _)| *m == Movable::Prompt);
+            found
+        };
+        let before = nodes(&mut app);
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|(_, n)| n.top == Val::Auto));
+        app.world_mut().resource_mut::<CameraRig>().cycle_view();
+        assert!(nodes(&mut app).iter().all(|(_, n)| n.bottom == Val::Auto));
+        app.world_mut().resource_mut::<CameraRig>().cycle_view();
+        assert_eq!(nodes(&mut app), before);
+    }
+
+    #[test]
     fn key_hint_is_ascii_and_mentions_the_camera_key() {
-        assert!(KEY_HINT.is_ascii());
+        assert!(KEY_HINT.is_ascii() && CAB_KEY_HINT.is_ascii());
         assert!(KEY_HINT.contains("C camera"));
     }
 

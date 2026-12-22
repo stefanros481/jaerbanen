@@ -6,6 +6,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 
+use crate::cab;
 use crate::controls::Controls;
 use crate::physics::{Reverser, V_MAX};
 use crate::route::Route;
@@ -24,11 +25,7 @@ const CHASE_TARGET: Vec3 = Vec3::new(0.0, 2.5, -30.0);
 const CHASE_ZOOM_RANGE: (f32, f32) = (0.5, 2.5);
 const CHASE_PITCH_RANGE: (f32, f32) = (-5.0 * PI / 180.0, 70.0 * PI / 180.0);
 // Cab view.
-const CAB_EYE_HEIGHT: f32 = 3.0;
-/// The eye sits just ahead of the leading end so no body geometry (e.g. the windscreen
-/// boxes, whose inner faces would be visible from inside) is between it and the track.
-const CAB_EYE_AHEAD: f32 = 0.3;
-const CAB_DOWN_TILT: f32 = 2.0 * PI / 180.0;
+const CAB_DOWN_TILT: f32 = 5.0 * PI / 180.0;
 const CAB_YAW_LIMIT: f32 = FRAC_PI_2;
 const CAB_PITCH_LIMIT: f32 = 35.0 * PI / 180.0;
 const CAB_FOV: f32 = 70.0 * PI / 180.0;
@@ -106,6 +103,8 @@ pub struct CameraRig {
     /// Transient mouse look (chase, cab); springs back when the mouse is released.
     look_yaw: f32,
     look_pitch: f32,
+    /// The mouse look as the head follows it in the cab.
+    head_look: Vec2,
     chase_zoom: f32,
     orbit_yaw: f32,
     orbit_pitch: f32,
@@ -128,6 +127,7 @@ impl Default for CameraRig {
             fov: FOV_REST,
             look_yaw: 0.0,
             look_pitch: 0.0,
+            head_look: Vec2::ZERO,
             chase_zoom: 1.0,
             orbit_yaw: 135.0 * PI / 180.0,
             orbit_pitch: 20.0 * PI / 180.0,
@@ -145,6 +145,7 @@ impl CameraRig {
         self.view = self.view.next();
         self.look_yaw = 0.0;
         self.look_pitch = 0.0;
+        self.head_look = Vec2::ZERO;
         self.trackside_s = None;
         self.trackside_eye = None;
         self.snap = true;
@@ -287,12 +288,12 @@ pub fn chase_pose(a: &Anchor, speed: f32, zoom: f32, yaw: f32, pitch: f32) -> (V
     (a.to_world(target + offset), a.to_world(target))
 }
 
-/// Cab view: driver's eye at the leading end, looking along the track.
+/// Cab view: driver's eye in the cab at the leading end, looking along the track.
 /// `yaw` positive looks right, `pitch` positive looks up.
 pub fn cab_pose(a: &Anchor, yaw: f32, pitch: f32) -> (Vec3, Vec3) {
     let yaw = yaw.clamp(-CAB_YAW_LIMIT, CAB_YAW_LIMIT);
     let pitch = pitch.clamp(-CAB_PITCH_LIMIT, CAB_PITCH_LIMIT);
-    let eye = Vec3::new(0.0, CAB_EYE_HEIGHT, -(a.half_length + CAB_EYE_AHEAD));
+    let eye = cab::EYE - Vec3::Z * a.half_length;
     let look =
         Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(pitch - CAB_DOWN_TILT) * Vec3::NEG_Z;
     (a.to_world(eye), a.to_world(eye + look * 50.0))
@@ -445,13 +446,13 @@ fn desired(rig: &CameraRig, a: &Anchor, track: &Track, speed: f32) -> Desired {
             }
         }
         CameraView::Cab => {
-            let (eye, target) = cab_pose(a, rig.look_yaw, rig.look_pitch);
+            let (eye, target) = cab_pose(a, rig.head_look.x, rig.head_look.y);
             Desired {
                 eye,
                 target,
                 fov: CAB_FOV,
-                eye_rate: CAB_RATE,
-                target_rate: CAB_RATE,
+                eye_rate: 0.0, // not used: the eye does not lag in the cab
+                target_rate: 0.0,
             }
         }
         CameraView::Orbit => {
@@ -477,6 +478,35 @@ fn desired(rig: &CameraRig, a: &Anchor, track: &Track, speed: f32) -> Desired {
 }
 
 impl CameraRig {
+    /// Direction of travel that the view follows: +1 along the track, -1 against it.
+    pub fn dir(&self) -> f32 {
+        self.dir
+    }
+
+    /// Turns the view of the driver, for screenshots (radians, right and up).
+    pub fn look(&mut self, yaw: f32, pitch: f32) {
+        (self.look_yaw, self.look_pitch) = (yaw, pitch);
+    }
+
+    /// Follows the train for one frame. In the cab only the head moves smoothly: the eye is
+    /// fixed to the train, as any lag behind it would show against the desk. That also makes
+    /// changing ends a cut.
+    fn follow(&mut self, a: &Anchor, track: &Track, speed: f32, dt: f32) {
+        let look = Vec2::new(self.look_yaw, self.look_pitch);
+        self.head_look = self.head_look.lerp(look, damp_factor(CAB_RATE, dt));
+        let want = desired(self, a, track, speed);
+        if self.snap || self.view == CameraView::Cab {
+            self.eye = want.eye;
+            self.target = want.target;
+            self.fov = want.fov;
+            self.snap = false;
+        } else {
+            self.eye = (self.eye).lerp(want.eye, damp_factor(want.eye_rate, dt));
+            self.target = (self.target).lerp(want.target, damp_factor(want.target_rate, dt));
+            self.fov += (want.fov - self.fov) * damp_factor(FOV_RATE, dt);
+        }
+    }
+
     /// Jumps to the train on the next update, for when it has been moved elsewhere.
     pub fn cut(&mut self) {
         self.snap = true;
@@ -547,18 +577,7 @@ pub fn update_camera(
         }
     }
 
-    let want = desired(&rig, &a, &track, train.speed);
-    if rig.snap {
-        rig.eye = want.eye;
-        rig.target = want.target;
-        rig.fov = want.fov;
-        rig.snap = false;
-    } else {
-        let (eye, target, fov) = (rig.eye, rig.target, rig.fov);
-        rig.eye = eye.lerp(want.eye, damp_factor(want.eye_rate, dt));
-        rig.target = target.lerp(want.target, damp_factor(want.target_rate, dt));
-        rig.fov = fov + (want.fov - fov) * damp_factor(FOV_RATE, dt);
-    }
+    rig.follow(&a, &track, train.speed, dt);
 
     // The cab rides inside the train (which may be in a tunnel); outside views stay above ground.
     if let Some(terrain) = terrain.filter(|_| rig.view != CameraView::Cab) {
@@ -780,19 +799,44 @@ mod tests {
     }
 
     #[test]
-    fn cab_eye_is_just_ahead_of_the_leading_end_and_looks_forward() {
+    fn cab_eye_is_behind_the_windscreen_and_looks_forward() {
         let a = test_anchor();
         let (eye, target) = cab_pose(&a, 0.0, 0.0);
-        let local = eye - a.pos;
-        assert!((local.y - CAB_EYE_HEIGHT).abs() < 1e-4);
-        assert!(
-            local.z < -a.half_length && local.z > -a.half_length - 1.0,
-            "z {}",
-            local.z
-        );
+        let local = eye - a.pos + Vec3::Z * a.half_length;
+        assert!(local.distance(cab::EYE) < 1e-4, "{local}");
         let dir = (target - eye).normalize();
         assert!(dir.dot(Vec3::NEG_Z) > 0.99);
         assert!(dir.y < 0.0, "tilted slightly down");
+    }
+
+    #[test]
+    fn the_eye_never_moves_in_the_cab() {
+        let track = Track::open_line(&[
+            Vec3::ZERO,
+            Vec3::new(100.0, 5.0, -600.0),
+            Vec3::new(-100.0, 0.0, -1400.0),
+        ]);
+        for fps in [30.0, 144.0] {
+            let mut rig = at_rest(CameraView::Cab);
+            let mut train = Train {
+                head_s: 300.0,
+                speed: V_MAX,
+            };
+            let mut n = 0;
+            while train.head_s < 1000.0 {
+                // Every seventh frame takes twice as long.
+                let dt = if n % 7 == 0 { 2.0 } else { 1.0 } / fps;
+                n += 1;
+                train.head_s += train.speed * dt;
+                rig.look(0.3 * (n as f32 / 20.0).sin(), 0.0);
+                // The train changes direction on the way: the eye is at the other end at once.
+                let dir = if train.head_s > 700.0 { -1.0 } else { 1.0 };
+                let a = anchor(&track, &train, dir);
+                rig.follow(&a, &track, train.speed, dt);
+                let seat = a.to_world(cab::EYE - Vec3::Z * a.half_length);
+                assert!(rig.eye.distance(seat) < 1e-3, "at {}", train.head_s);
+            }
+        }
     }
 
     #[test]

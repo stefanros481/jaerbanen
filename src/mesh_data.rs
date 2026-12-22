@@ -91,6 +91,13 @@ impl MeshData {
             .extend_from_slice(&[i[0], i[1], i[2], i[0], i[2], i[3]]);
     }
 
+    /// Like `append`, for parts that get their colour from a later `fill_color`.
+    pub fn append_uncoloured(&mut self, other: MeshData) {
+        let colors = std::mem::take(&mut self.colors);
+        self.append(other);
+        self.colors = colors;
+    }
+
     pub fn append(&mut self, other: MeshData) {
         let base = self.positions.len() as u32;
         if base > 0 && !other.positions.is_empty() {

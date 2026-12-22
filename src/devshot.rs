@@ -9,6 +9,9 @@
 //! `TRAIN_SIM_OFFSET` stops the train this far past the mark (m).
 //! `TRAIN_SIM_SITUATION` puts a signal against the train: `clear` (the default), `approach`
 //! or `held`. `TRAIN_SIM_SPEED` gives the train a speed to start with, in km/h.
+//! `TRAIN_SIM_LOOK=30,-10` turns the driver's head (degrees right, up) in the cab view;
+//! `TRAIN_SIM_THROTTLE` and `TRAIN_SIM_BRAKE` hold the levers (0 to 1), and
+//! `TRAIN_SIM_EMERGENCY=1` the emergency brake.
 //! `TRAIN_SIM_LEG=return` looks the way the return leg goes, from the last carriage; the head
 //! position is still that of the locomotive.
 //! `TRAIN_SIM_ONCOMING_S` puts the other train where its leading end is beside this distance
@@ -55,6 +58,10 @@ struct ShotRequest {
     leg: Leg,
     oncoming_s: Option<f32>,
     offset: f32,
+    look: Option<(f32, f32)>,
+    throttle: Option<f32>,
+    brake: Option<f32>,
+    emergency: bool,
     target: RenderTarget,
     frame: u32,
 }
@@ -142,6 +149,13 @@ pub fn plugin(app: &mut App) {
         },
         oncoming_s: env("TRAIN_SIM_ONCOMING_S").and_then(|v| v.parse().ok()),
         offset: (env("TRAIN_SIM_OFFSET").and_then(|v| v.parse().ok())).unwrap_or(0.0),
+        look: env("TRAIN_SIM_LOOK").and_then(|v| {
+            let (yaw, pitch) = v.split_once(',')?;
+            Some((yaw.trim().parse().ok()?, pitch.trim().parse().ok()?))
+        }),
+        throttle: env("TRAIN_SIM_THROTTLE").and_then(|v| v.parse().ok()),
+        brake: env("TRAIN_SIM_BRAKE").and_then(|v| v.parse().ok()),
+        emergency: env("TRAIN_SIM_EMERGENCY").is_some(),
         target: RenderTarget::default(),
         frame: 0,
     })
@@ -232,6 +246,13 @@ fn take_shot(
             }
         }
     }
+    // Held like keys and mouse, as they would spring back.
+    if let Some((yaw, pitch)) = req.look {
+        rig.look(yaw.to_radians(), pitch.to_radians());
+    }
+    controls.throttle = req.throttle.unwrap_or(controls.throttle);
+    controls.brake = req.brake.unwrap_or(controls.brake);
+    controls.emergency |= req.emergency;
     if req.frame == SETTLE_FRAMES {
         info!(
             "devshot: head_s {:.1}, camera at {:.1} looking {:.2}",

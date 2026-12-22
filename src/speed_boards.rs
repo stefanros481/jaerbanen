@@ -28,7 +28,7 @@ const EDGE: f32 = 0.15;
 /// Thickness of each layer: back, edge, face and digits (m).
 const LAYER: f32 = 0.03;
 
-const DIGIT_HEIGHT: f32 = 0.95;
+pub const DIGIT_HEIGHT: f32 = 0.95;
 const DIGIT_WIDTH: f32 = 0.5;
 const STROKE: f32 = 0.16;
 /// Space between two digits (m).
@@ -149,7 +149,7 @@ fn strokes(digit: u32) -> &'static [&'static [(f32, f32)]] {
 }
 
 /// Adds `number` with its middle at `centre` (right, up) and its front at `front`.
-fn push_number(m: &mut MeshData, view: &View, number: u32, centre: Vec2, front: f32) {
+pub fn push_number(m: &mut MeshData, view: &View, number: u32, centre: Vec2, front: f32) {
     let digits: Vec<u32> = number
         .to_string()
         .chars()

@@ -1,4 +1,5 @@
 mod buildings;
+mod cab;
 mod camera;
 mod controls;
 mod devshot;
@@ -47,7 +48,15 @@ fn main() {
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
         .add_plugins((devshot::plugin, sound::plugin))
-        .add_systems(Startup, (setup, hud::spawn_hud, hud::spawn_service_hud))
+        .add_systems(
+            Startup,
+            (
+                setup,
+                cab::spawn_cab,
+                hud::spawn_hud,
+                hud::spawn_service_hud,
+            ),
+        )
         .add_systems(
             Update,
             (
@@ -68,6 +77,8 @@ fn main() {
                 train::place_vehicles,
                 camera::read_camera_input,
                 camera::update_camera,
+                (cab::place_cab, cab::move_parts),
+                hud::arrange_hud,
                 hud::update_hud,
                 hud::update_service_hud,
             )
