@@ -8,10 +8,9 @@
 
 use bevy::prelude::*;
 
+use crate::lineside::Surroundings;
 use crate::mesh_data::MeshData;
-use crate::route::{Features, Platform, Road};
-use crate::scenery::{Skyline, srgb};
-use crate::terrain::Terrain;
+use crate::scenery::srgb;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
 
@@ -38,10 +37,6 @@ const ARM_WIDTH: f32 = 0.5;
 /// Dark edge around the white face, which keeps it visible against pale buildings (m).
 const ARM_EDGE: f32 = 0.07;
 
-/// Ground that a post can stand on, relative to the track bed (m).
-const GROUND_RANGE: std::ops::RangeInclusive<f32> = -2.5..=1.2;
-/// Radius of a tree's crown relative to its height.
-const TREE_SPREAD: f32 = 0.36;
 /// Distances from which a driver should see the post (m).
 const SIGHT_DISTANCES: [f32; 3] = [50.0, 100.0, 150.0];
 
@@ -113,81 +108,19 @@ fn arm_step(slope: f32) -> i32 {
     if slope < 0.0 { -steps } else { steps }
 }
 
-/// What a post must stand clear of and be seen past.
-pub struct Surroundings<'a> {
-    pub track: &'a Track,
-    pub platforms: &'a [Platform],
-    pub features: &'a Features,
-    pub terrain: &'a Terrain,
-    pub skyline: &'a Skyline,
-}
-
 /// Where the arms meet the post.
 fn pivot(track: &Track, s: f32, side: f32) -> Vec3 {
     track.position(s) + track.right(s) * (LATERAL * side) + Vec3::Y * (RAIL_TOP + PIVOT_HEIGHT)
 }
 
-fn on_road(road: &Road, p: Vec2) -> bool {
-    road.points.windows(2).any(|w| {
-        let (a, b) = (Vec2::from_array(w[0]), Vec2::from_array(w[1]));
-        let ab = b - a;
-        let u = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-        p.distance(a + ab * u) < road.width / 2.0 + 0.5
-    })
-}
-
-/// Whether a tree (as in [`Features::trees`]) hides `b` from `a`.
-fn tree_hides(t: &[f32; 5], a: Vec3, b: Vec3) -> bool {
-    let [x, z, y, h, _] = *t;
-    let (from, to) = (a.xz(), b.xz());
-    let d = to - from;
-    let u = ((Vec2::new(x, z) - from).dot(d) / d.length_squared()).clamp(0.0, 1.0);
-    let p = a.lerp(b, u);
-    // The trunk under the crown is too thin to matter.
-    p.xz().distance(Vec2::new(x, z)) < TREE_SPREAD * h && (0.15 * h..h).contains(&(p.y - y))
-}
-
 impl Surroundings<'_> {
-    /// Whether a post can stand at `s` on `side`.
-    fn is_free(&self, s: f32, side: f32) -> bool {
-        let p = pivot(self.track, s, side);
-        let (at, bed) = (p.xz(), self.track.position(s).y);
-        let (right, along) = (self.track.right(s), self.track.tangent(s));
-        let platform = |pl: &Platform| pl.side == side && (pl.s0 - 3.0..pl.s1 + 3.0).contains(&s);
-        let building = [-2.0, 0.0, 2.0].iter().any(|&l| {
-            [-2.0, 0.0, 2.0].iter().any(|&t| {
-                let q = p + right * l + along * t;
-                self.skyline.top_at(q.x, q.z) > f32::MIN
-            })
-        });
-        let tree = |t: &[f32; 5]| at.distance(Vec2::new(t[0], t[1])) < TREE_SPREAD * t[3] + 0.5;
-        GROUND_RANGE.contains(&(self.terrain.height_at(p.x, p.z) - bed))
-            && !building
-            && !self.platforms.iter().any(platform)
-            && !self.features.trees.iter().any(tree)
-            && !self.features.roads.iter().any(|r| on_road(r, at))
-    }
-
     /// Number of [`SIGHT_DISTANCES`], in both directions, from which the post is hidden.
     fn hidden_views(&self, s: f32, side: f32) -> usize {
-        let target = pivot(self.track, s, side);
-        let reach = SIGHT_DISTANCES[2] + 20.0;
-        let near = |t: &&[f32; 5]| target.xz().distance(Vec2::new(t[0], t[1])) < reach;
-        let trees: Vec<_> = self.features.trees.iter().filter(near).collect();
-        SIGHT_DISTANCES
+        let eyes: Vec<f32> = SIGHT_DISTANCES
             .iter()
             .flat_map(|d| [s - d, s + d])
-            .filter(|&from| (0.0..self.track.length()).contains(&from))
-            .filter(|&from| {
-                let eye = self.track.position(from) + Vec3::Y * (RAIL_TOP + 3.0);
-                let ground = (1..30).map(|i| eye.lerp(target, i as f32 / 30.0));
-                self.skyline.obstruction(eye, target).is_some()
-                    || trees.iter().any(|t| tree_hides(t, eye, target))
-                    || ground
-                        .clone()
-                        .any(|p| self.terrain.height_at(p.x, p.z) > p.y)
-            })
-            .count()
+            .collect();
+        self.hidden_from(&eyes, pivot(self.track, s, side))
     }
 
     /// The side of the track where a post at `s` can stand and is seen best, if any;
@@ -195,7 +128,7 @@ impl Surroundings<'_> {
     fn best_side(&self, s: f32) -> Option<f32> {
         [1.0, -1.0]
             .into_iter()
-            .filter(|&side| self.is_free(s, side))
+            .filter(|&side| self.is_free(s, side, pivot(self.track, s, side)))
             .min_by_key(|&side| self.hidden_views(s, side))
     }
 
@@ -206,6 +139,12 @@ impl Surroundings<'_> {
             .filter_map(|post| Some((post, self.best_side(post.s)?)))
             .collect()
     }
+}
+
+/// Where the given posts stand, at the height of their arms.
+pub fn post_points(track: &Track, posts: &[(GradientPost, f32)]) -> Vec<Vec3> {
+    let at = |(post, side): &(GradientPost, f32)| pivot(track, post.s, *side);
+    posts.iter().map(at).collect()
 }
 
 /// The posts as one mesh per material.
@@ -239,10 +178,10 @@ fn push_post(m: &mut PostsData, post: &GradientPost, side: f32, track: &Track, g
     m.frame.push_beam(foot, top + Vec3::Y * 0.3, 0.16, 0.16);
 }
 
-/// All posts of the line.
-pub fn posts_data(around: &Surroundings) -> PostsData {
+/// The given posts, as placed by [`Surroundings::placed_posts`].
+pub fn posts_data(around: &Surroundings, posts: &[(GradientPost, f32)]) -> PostsData {
     let mut m = PostsData::default();
-    for (post, side) in around.placed_posts() {
+    for &(post, side) in posts {
         let p = pivot(around.track, post.s, side);
         let ground = around.terrain.height_at(p.x, p.z);
         push_post(&mut m, &post, side, around.track, ground);
@@ -254,23 +193,11 @@ pub fn posts_data(around: &Surroundings) -> PostsData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lineside::test_util::with_real;
     use crate::mesh_data::test_util::assert_valid;
-    use crate::route::{ASSET_DIR, Route, load_features, load_route};
-    use std::path::Path;
-
-    /// Runs `check` with the committed route and everything around it.
-    fn with_real(check: impl Fn(&Surroundings)) {
-        let dir = Path::new(ASSET_DIR);
-        let (track, Route { platforms, .. }) = load_route(dir).expect("route");
-        let features = load_features(dir).expect("features");
-        check(&Surroundings {
-            track: &track,
-            platforms: &platforms,
-            terrain: &Terrain::load(dir).expect("terrain"),
-            skyline: &Skyline::from_buildings(&features.buildings, 2.0),
-            features: &features,
-        });
-    }
+    use crate::route::{Features, Platform};
+    use crate::scenery::Skyline;
+    use crate::terrain::Terrain;
 
     /// Straight line heading -Z over the given (distance, height) corners.
     fn line(corners: &[(f32, f32)]) -> Track {
@@ -318,7 +245,7 @@ mod tests {
 
     #[test]
     fn real_line_has_a_sensible_number_of_posts() {
-        with_real(|around| {
+        with_real(|around, _| {
             let posts = gradient_posts(around.track);
             assert!((8..=15).contains(&posts.len()), "{}", posts.len());
             for w in posts.windows(2) {
@@ -338,7 +265,7 @@ mod tests {
 
     #[test]
     fn real_posts_stand_free_and_in_view() {
-        with_real(|around| {
+        with_real(|around, _| {
             let placed = around.placed_posts();
             assert_eq!(placed.len(), gradient_posts(around.track).len());
             for (post, side) in placed {
@@ -359,6 +286,34 @@ mod tests {
                     let out = (Vec3::from_array(*v) - centre).dot(right) * side;
                     assert!(out > 2.5, "{out} m from the centreline at {s}");
                 }
+            }
+        });
+    }
+
+    /// Signals and speed boards are placed around the posts, not the other way round.
+    #[test]
+    fn real_posts_stay_where_they_are() {
+        let expected = [
+            (270.4, 1.0),
+            (580.9, 1.0),
+            (781.3, 1.0),
+            (961.6, 1.0),
+            (1111.8, 1.0),
+            (1332.2, -1.0),
+            (1532.5, -1.0),
+            (1712.8, 1.0),
+            (1923.1, 1.0),
+            (2393.9, 1.0),
+            (2544.1, 1.0),
+            (2954.8, 1.0),
+            (3205.2, -1.0),
+        ];
+        with_real(|around, _| {
+            let placed = around.placed_posts();
+            assert_eq!(placed.len(), expected.len());
+            for ((post, side), (s, expected_side)) in placed.into_iter().zip(expected) {
+                assert!((post.s - s).abs() < 0.1, "{post:?} at {s}");
+                assert_eq!(side, expected_side, "at {s}");
             }
         });
     }
@@ -422,8 +377,8 @@ mod tests {
 
     #[test]
     fn real_posts_mesh_is_valid() {
-        with_real(|around| {
-            let m = posts_data(around);
+        with_real(|around, _| {
+            let m = posts_data(around, &around.placed_posts());
             assert_valid(&m.frame, "post frames");
             assert_valid(&m.faces, "post faces");
             assert_eq!(m.frame.colors.len(), m.frame.positions.len());

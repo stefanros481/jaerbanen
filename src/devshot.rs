@@ -5,6 +5,8 @@
 //!
 //! `TRAIN_SIM_STATE` picks the moment of the service: `running` (the default when a position
 //! is given), `doors` (boarding at Paradis) or `summary` (sample results at Mariero).
+//! `TRAIN_SIM_LEG=return` looks the way the return leg goes, from the last carriage; the head
+//! position is still that of the locomotive.
 
 use std::time::Duration;
 
@@ -17,8 +19,8 @@ use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 
 use crate::camera::{CameraRig, CameraView};
-use crate::controls;
-use crate::service::{Phase, Service, StopResult, score};
+use crate::controls::{self, Controls};
+use crate::service::{Leg, Phase, Service, StopResult, score};
 use crate::train::Train;
 
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
@@ -33,6 +35,7 @@ struct ShotRequest {
     head_s: Option<f32>,
     view: Option<CameraView>,
     state: Option<String>,
+    leg: Leg,
     target: RenderTarget,
     frame: u32,
 }
@@ -84,6 +87,10 @@ pub fn plugin(app: &mut App) {
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),
         view: env("TRAIN_SIM_VIEW").and_then(|v| parse_view(&v)),
         state: env("TRAIN_SIM_STATE"),
+        leg: match env("TRAIN_SIM_LEG").as_deref() {
+            Some("return") => Leg::Return,
+            _ => Leg::Outbound,
+        },
         target: RenderTarget::default(),
         frame: 0,
     })
@@ -126,6 +133,7 @@ fn take_shot(
     mut req: ResMut<ShotRequest>,
     mut train: ResMut<Train>,
     mut rig: ResMut<CameraRig>,
+    mut controls: ResMut<Controls>,
     service: Option<ResMut<Service>>,
     mut exit: MessageWriter<AppExit>,
     camera: Single<(Entity, &Transform), With<Camera3d>>,
@@ -149,6 +157,10 @@ fn take_shot(
         let state = req.state.as_deref().or(req.head_s.map(|_| "running"));
         if let (Some(state), Some(mut service)) = (state, service) {
             set_scene(state, &mut service, &mut train);
+        }
+        if req.leg == Leg::Return {
+            // Forward, neutral, reverse: the camera looks the way the reverser points.
+            controls.reverser_index = 2;
         }
         if let Some(view) = req.view {
             while rig.view != view {

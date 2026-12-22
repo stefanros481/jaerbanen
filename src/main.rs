@@ -3,6 +3,7 @@ mod controls;
 mod devshot;
 mod gradient_posts;
 mod hud;
+mod lineside;
 mod mesh_data;
 mod physics;
 mod route;
@@ -10,6 +11,7 @@ mod scenery;
 mod service;
 mod signals;
 mod sound;
+mod speed_boards;
 mod synth;
 mod terrain;
 #[allow(dead_code)]
