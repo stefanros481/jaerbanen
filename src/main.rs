@@ -6,6 +6,8 @@ mod gradient_posts;
 mod hud;
 mod lineside;
 mod mesh_data;
+#[allow(dead_code)] // until the train and its sound are in place
+mod oncoming;
 mod physics;
 mod route;
 mod scenery;
