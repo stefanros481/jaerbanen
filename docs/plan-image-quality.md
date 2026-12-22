@@ -34,3 +34,19 @@ Each is one commit, made by its own agent in its own worktree. Shared files get 
 
 ## Not included
 Trees, building materials and window reflections (second round), SSAO, TAA, higher resolution.
+
+## Built: results
+All three steps are in. Old and new builds were timed in turn on an M4; runs vary by 1-2 ms, and both were slower than the baseline above, so only the pairs compare.
+
+| View | Size | Before | After |
+|---|---|---|---|
+| Chase 1300 m | 2560 x 1440 | 12.0 ms | 14.7 ms |
+| Chase 3000 m | 2560 x 1440 | 12.2 ms | 12.5 ms |
+| Cab 1300 m | 2560 x 1440 | 12.4 ms | 14.3 ms |
+| Cab 3000 m | 2560 x 1440 | 10.6 ms | 12.0 ms |
+| Chase 1300 m, two runs | 2880 x 1864 | 14.3-16.2 ms | 17.8-18.3 ms |
+| Cab 3000 m | 2880 x 1864 | 11.0 ms | 13.7 ms |
+
+- **The target is missed:** 12 ms at 2560 x 1440 in three of four places, and 60 fps at full screen in the slowest one (about 55 fps).
+- **Shadows are not the cause:** a reach of 150 or 300 m and maps of 2048 saved nothing measurable at chase 1300 m, so they keep 500 m and 4096. The sky's light and the terrain texture have not been timed separately.
+- **Not checked:** shimmer and shadows while the train moves.
