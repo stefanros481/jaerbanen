@@ -160,17 +160,24 @@ impl Mast {
     }
 }
 
+/// The driver's eye at every 10 m from 50 to 300 m before a mast.
+fn eyes(around: &Surroundings, spot: &Spot) -> impl Iterator<Item = Vec3> {
+    (5..=30).map(|k| around.eye(spot.s - spot.dir * 10.0 * k as f32))
+}
+
+/// Where the lamps of a mast are.
+fn lamp_places(around: &Surroundings, (mast, spot): &(Mast, Spot)) -> impl Iterator<Item = Vec3> {
+    let view = spot.view(around.track);
+    mast.lamps()
+        .into_iter()
+        .map(move |(_, height)| lens_transform(&view, height).translation)
+}
+
 /// Number of distances, every 10 m from 50 to 300 m, from which the driver sees a lamp of the
 /// mast behind `mesh`.
-fn covered(around: &Surroundings, (mast, spot): &(Mast, Spot), mesh: &MeshData) -> usize {
-    let view = spot.view(around.track);
-    let lamps: Vec<Vec3> = mast
-        .lamps()
-        .iter()
-        .map(|(_, height)| lens_transform(&view, *height).translation)
-        .collect();
-    (5..=30)
-        .map(|k| around.eye(spot.s - spot.dir * 10.0 * k as f32))
+fn covered(around: &Surroundings, mast: &(Mast, Spot), mesh: &MeshData) -> usize {
+    let lamps: Vec<Vec3> = lamp_places(around, mast).collect();
+    eyes(around, &mast.1)
         .filter(|&eye| lamps.iter().any(|&lamp| mesh.crosses(eye, lamp)))
         .count()
 }
@@ -205,6 +212,23 @@ pub fn placed_masts(around: &Surroundings, taken: &[Vec3], fixed: &MeshData) -> 
     }
     placed.sort_by_key(|(i, ..)| *i);
     placed.into_iter().map(|(_, mast, _)| mast).collect()
+}
+
+/// Lines from the driver's eye to the heads of the given masts, from the distances of
+/// [`covered`].
+pub fn sight_lines(around: &Surroundings, masts: &[(Mast, Spot)]) -> Vec<(Vec3, Vec3)> {
+    let mut lines = Vec::new();
+    for mast in masts {
+        for eye in eyes(around, &mast.1) {
+            lines.push((
+                eye,
+                mast.1
+                    .view(around.track)
+                    .at(0.0, mast.0.sight_height(), 0.0),
+            ));
+        }
+    }
+    lines
 }
 
 /// The masts as one mesh per material.
@@ -394,13 +418,14 @@ pub fn light_lamps(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gradient_posts::{post_points, posts_data};
+    use crate::gradient_posts::post_points;
     use crate::lineside::SPACING;
     use crate::lineside::test_util::{assert_well_placed, with_real};
     use crate::mesh_data::test_util::assert_valid;
     use crate::route::Route;
+    use crate::scenery::place_lineside;
     use crate::service::Leg;
-    use crate::speed_boards::{board_points, boards_data, placed_boards};
+    use crate::speed_boards::{board_points, placed_boards};
     use std::time::Duration;
 
     #[test]
@@ -441,10 +466,10 @@ mod tests {
         let mut taken = post_points(around.track, &posts);
         let boards = placed_boards(around, &route.speed_limits, &taken);
         taken.extend(board_points(around.track, &boards));
-        let mut fixed = posts_data(around, &posts).frame;
-        fixed.append(boards_data(around, &boards).frame);
-        let masts = placed_masts(around, &taken, &fixed);
-        (taken, fixed, masts)
+        let placed = place_lineside(around, route);
+        let mut fixed = placed.posts.frame;
+        fixed.append(placed.boards.frame);
+        (taken, fixed, placed.masts)
     }
 
     #[test]

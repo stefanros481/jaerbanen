@@ -105,15 +105,7 @@ impl Surroundings<'_> {
     /// Whether a post can stand at `p`, which is beside the track at `s` on `side`.
     pub fn is_free(&self, s: f32, side: f32, p: Vec3) -> bool {
         let (at, bed) = (p.xz(), self.track.position(s).y);
-        let (right, along) = (self.track.right(s), self.track.tangent(s));
         let platform = |pl: &Platform| pl.side == side && (pl.s0 - 3.0..pl.s1 + 3.0).contains(&s);
-        let building = [-2.0, 0.0, 2.0].iter().any(|&l| {
-            [-2.0, 0.0, 2.0].iter().any(|&t| {
-                let q = p + right * l + along * t;
-                self.skyline.top_at(q.x, q.z) > f32::MIN
-            })
-        });
-        let tree = |t: &[f32; 5]| at.distance(Vec2::new(t[0], t[1])) < TREE_SPREAD * t[3] + 0.5;
         let on_second = self.second.is_some_and(|second| {
             let (s2, out) = second.nearest(p);
             let platform = |pl: &Platform| {
@@ -126,10 +118,22 @@ impl Surroundings<'_> {
         });
         GROUND_RANGE.contains(&(self.terrain.height_at(p.x, p.z) - bed))
             && !on_second
-            && !building
+            && !self.is_built_or_grown(p, 2.0)
             && !self.platforms.iter().any(platform)
-            && !self.features.trees.iter().any(tree)
-            && !self.features.roads.iter().any(|r| on_road(r, at))
+    }
+
+    /// Whether there is a building within `gap` metres of `p`, or a tree or a road at it.
+    pub fn is_built_or_grown(&self, p: Vec3, gap: f32) -> bool {
+        let at = p.xz();
+        let building = [-gap, 0.0, gap].iter().any(|dx| {
+            [-gap, 0.0, gap]
+                .iter()
+                .any(|dz| self.skyline.top_at(p.x + dx, p.z + dz) > f32::MIN)
+        });
+        let tree = |t: &[f32; 5]| at.distance(Vec2::new(t[0], t[1])) < TREE_SPREAD * t[3] + 0.5;
+        building
+            || self.features.trees.iter().any(tree)
+            || self.features.roads.iter().any(|r| on_road(r, at))
     }
 
     /// Driver's eye when the front of the train is at `s`.

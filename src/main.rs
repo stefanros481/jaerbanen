@@ -19,6 +19,7 @@ mod terrain;
 mod track;
 mod track_mesh;
 mod train;
+mod wires;
 
 use std::path::Path;
 

@@ -5,17 +5,18 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 
-use crate::gradient_posts::{post_points, posts_data};
-use crate::lineside::Surroundings;
+use crate::gradient_posts::{PostsData, post_points, posts_data};
+use crate::lineside::{Spot, Surroundings};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Service};
-use crate::signal_masts::{masts_data, placed_masts, spawn_lamps};
-use crate::speed_boards::{board_points, boards_data, placed_boards};
+use crate::signal_masts::{Mast, masts_data, placed_masts, sight_lines, spawn_lamps};
+use crate::speed_boards::{BoardsData, board_points, boards_data, placed_boards};
 use crate::terrain::Terrain;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
 use crate::train::train_length;
+use crate::wires::{Avoid, spawn_wires};
 
 /// Side of the square cells that buildings and roads are merged into (m).
 const CHUNK: f32 = 256.0;
@@ -474,6 +475,56 @@ pub fn road_chunks(roads: &[Road], terrain: &Terrain) -> Vec<MeshData> {
     )
 }
 
+/// Where the marks stand for the leading end of the train, with their platforms. Every leg
+/// starts at the first stop, so that one needs no mark.
+fn stop_marks(route: &Route) -> Vec<(Platform, f32)> {
+    let mut marks = Vec::new();
+    for leg in [Leg::Outbound, Leg::Return] {
+        let stops = Service::new(route, leg).map_or(Vec::new(), |s| s.stops);
+        for stop in stops.into_iter().skip(1) {
+            let lead_s = match leg {
+                Leg::Outbound => stop.head_s,
+                Leg::Return => stop.head_s - train_length(),
+            };
+            marks.push((stop.platform, lead_s));
+        }
+    }
+    marks
+}
+
+/// Everything that is placed beside the track.
+pub struct Lineside {
+    pub posts: PostsData,
+    pub boards: BoardsData,
+    pub masts: Vec<(Mast, Spot)>,
+    /// What the poles of the overhead line have to keep away from.
+    pub avoid: Avoid,
+}
+
+pub fn place_lineside(around: &Surroundings, route: &Route) -> Lineside {
+    let track = around.track;
+    let placed = around.placed_posts();
+    let posts = posts_data(around, &placed);
+    let mut things = post_points(track, &placed);
+    let placed = placed_boards(around, &route.speed_limits, &things);
+    let boards = boards_data(around, &placed);
+    things.extend(board_points(track, &placed));
+
+    let mut fixed = posts.frame.clone();
+    fixed.append(boards.frame.clone());
+    let masts = placed_masts(around, &things, &fixed);
+    things.extend(masts.iter().map(|(_, spot)| spot.view(track).origin));
+    let mark = |(p, s): (Platform, f32)| beside(track, p.side, s, p.inner + 1.0, 0.0);
+    things.extend(stop_marks(route).into_iter().map(mark));
+    let sights = sight_lines(around, &masts);
+    Lineside {
+        posts,
+        boards,
+        masts,
+        avoid: Avoid { things, sights },
+    }
+}
+
 pub fn spawn_scenery(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -543,16 +594,8 @@ pub fn spawn_scenery(
             spawn(platform_data(p, second), &painted);
         }
     }
-    // Every leg starts at the first stop, so that one needs no mark.
-    for leg in [Leg::Outbound, Leg::Return] {
-        let stops = Service::new(route, leg).map_or(Vec::new(), |s| s.stops);
-        for stop in stops.iter().skip(1) {
-            let lead_s = match leg {
-                Leg::Outbound => stop.head_s,
-                Leg::Return => stop.head_s - train_length(),
-            };
-            spawn(stop_mark_data(&stop.platform, track, lead_s), &painted);
-        }
+    for (platform, lead_s) in stop_marks(route) {
+        spawn(stop_mark_data(&platform, track, lead_s), &painted);
     }
     let skyline = Skyline::from_buildings(&features.buildings, 2.0);
     let around = Surroundings {
@@ -564,26 +607,19 @@ pub fn spawn_scenery(
         terrain,
         skyline: &skyline,
     };
-    let placed = around.placed_posts();
-    let posts = posts_data(&around, &placed);
-    let mut fixed = posts.frame.clone();
-    spawn(posts.frame, &painted);
-    spawn(posts.faces, &reflective);
-    let mut taken = post_points(track, &placed);
-    let boards = placed_boards(&around, &route.speed_limits, &taken);
-    taken.extend(board_points(track, &boards));
+    let placed = place_lineside(&around, route);
+    spawn(placed.posts.frame, &painted);
+    spawn(placed.posts.faces, &reflective);
     // Without speed limits there are no boards, and an empty mesh cannot be drawn.
-    if !boards.is_empty() {
-        let boards = boards_data(&around, &boards);
-        fixed.append(boards.frame.clone());
-        spawn(boards.frame, &painted);
-        spawn(boards.faces, &reflective);
+    if !placed.boards.frame.positions.is_empty() {
+        spawn(placed.boards.frame, &painted);
+        spawn(placed.boards.faces, &reflective);
     }
-    let masts = placed_masts(&around, &taken, &fixed);
-    let masts_mesh = masts_data(&around, &masts);
+    let masts_mesh = masts_data(&around, &placed.masts);
     spawn(masts_mesh.frame, &painted);
     spawn(masts_mesh.edges, &reflective);
-    spawn_lamps(commands, meshes, materials, &around, &masts);
+    spawn_lamps(commands, meshes, materials, &around, &placed.masts);
+    spawn_wires(commands, meshes, &painted, &around, &placed.avoid);
     commands.insert_resource(skyline);
 
     let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)

@@ -12,6 +12,7 @@ use crate::physics::{DriveInput, MAX_DT, slope_accel, step_speed};
 use crate::service::Service;
 use crate::track::Track;
 use crate::track_mesh::{GAUGE, RAIL_TOP};
+use crate::wires::CONTACT_HEIGHT;
 
 const WHEEL_RADIUS: f32 = 0.46;
 const WHEEL_WIDTH: f32 = 0.13;
@@ -104,7 +105,7 @@ fn push_end_gear(data: &mut VehicleData, half_length: f32, dir: f32) {
     );
 }
 
-/// Modern electric locomotive, 20 m, 3.0 m wide, 4.2 m above the rail head.
+/// Modern electric locomotive, 20 m, 3.0 m wide, 4.0 m above the rail head without its pantograph.
 pub fn locomotive_data() -> VehicleData {
     let mut d = VehicleData::default();
     let (half_l, half_w) = (LOCO_LENGTH / 2.0, 1.5);
@@ -167,7 +168,7 @@ pub fn locomotive_data() -> VehicleData {
         );
     }
 
-    // Roof: vents and a folded pantograph.
+    // Roof: vents and a raised pantograph.
     for z in [-5.0_f32, -2.5, 0.0, 4.5] {
         d.dark.push_aabb(
             Vec3::new(-0.7, roof, z - 0.5),
@@ -176,18 +177,42 @@ pub fn locomotive_data() -> VehicleData {
     }
     d.steel
         .push_aabb(Vec3::new(-0.5, roof, 1.6), Vec3::new(0.5, roof + 0.1, 3.4));
-    for side in [-0.35_f32, 0.35] {
+    // One lower arm to the knee, and two thin ones from there to the head on the wire.
+    let head = CONTACT_HEIGHT - 0.015;
+    let knee = Vec3::new(0.0, 4.75, 1.5);
+    d.steel
+        .push_beam(Vec3::new(0.0, roof + 0.1, 3.2), knee, 0.12, 0.1);
+    d.steel
+        .push_beam(knee - Vec3::X * 0.15, knee + Vec3::X * 0.15, 0.08, 0.08);
+    for side in [-1.0_f32, 1.0] {
         d.steel.push_beam(
-            Vec3::new(side, roof + 0.1, 1.9),
-            Vec3::new(side, roof + 0.45, 3.1),
-            0.08,
-            0.06,
+            knee + Vec3::X * (0.12 * side),
+            Vec3::new(0.4 * side, head - 0.08, 2.8),
+            0.05,
+            0.05,
+        );
+        // Horns, bent down so that the wire cannot get under the head.
+        for z in [2.65, 2.95] {
+            d.steel.push_beam(
+                Vec3::new(0.55 * side, head - 0.03, z),
+                Vec3::new(0.85 * side, head - 0.25, z),
+                0.05,
+                0.05,
+            );
+        }
+    }
+    for z in [2.65_f32, 2.95] {
+        d.steel.push_aabb(
+            Vec3::new(-0.57, head - 0.06, z - 0.04),
+            Vec3::new(0.57, head, z + 0.04),
         );
     }
-    d.steel.push_aabb(
-        Vec3::new(-0.9, roof + 0.45, 2.75),
-        Vec3::new(0.9, 4.2, 3.05),
-    );
+    for x in [-0.4_f32, 0.4] {
+        d.steel.push_aabb(
+            Vec3::new(x - 0.03, head - 0.1, 2.61),
+            Vec3::new(x + 0.03, head - 0.05, 2.99),
+        );
+    }
 
     // Underfloor equipment, headlights, end gear and bogies.
     d.dark
@@ -795,7 +820,10 @@ mod tests {
             "length incl. buffers"
         );
         assert!(hi.x - lo.x <= 3.05, "width {}", hi.x - lo.x);
-        assert!((hi.y - 4.2).abs() < 0.05, "height {}", hi.y);
+        // The pantograph touches the contact wire from below.
+        assert!((CONTACT_HEIGHT - hi.y) < 0.03 && hi.y < CONTACT_HEIGHT);
+        let roof = locomotive_data().dark.bounds().1.y;
+        assert!((3.9..4.2).contains(&roof), "height without it {roof}");
         assert!(lo.y > -0.05 && lo.y < 0.0 + 1e-3, "lowest point {}", lo.y);
     }
 
