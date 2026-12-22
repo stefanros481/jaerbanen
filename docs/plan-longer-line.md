@@ -135,3 +135,17 @@ The first commit comes first because the longer line is unpleasant to work on wi
 
 ## Not included
 Skeiane and further south; real tunnels; road bridges over the railway; more than one other train; switches and sidings; loading the landscape bit by bit while driving; and saved scores.
+
+## Built: what differs from the plan
+- **Signals moved for a clear view from the cab or for room beside the track.** Main signals: 9020 to 9280, 11300 to 11350 and 14760 to 14810 m on the way out; 14505 to 14455, 11000 to 10790 and 8790 to 8730 m on the way back. Distant signals: 640 to 690, 6500 to 6400 and 6300 to 6440 m.
+- **Poles stand on the ground, on bridges, or on the left of the tracks.** With that the wires run the whole way, so nothing was built for stretches without wires.
+- **Sandnes has a small house over stairs** at the end of the platform. The platform stands above the streets and no ramp fits, so arriving passengers go down there.
+- **Platforms slope by up to 8 per mille,** measured over 20 m. Sandnes is level. The steepest place on the line is 16 per mille.
+- **No room for two of 32 gradient posts,** at 3162 and 7194 m.
+- **The tracks come as close as 3.7 m** near 11.9 km. The trains pass there with 0.54 m between them.
+- **At most 70,000 trees,** thinned evenly instead of by distance from the line. That is about as dense as before.
+- **The other train's first meeting** is at 2.3 km on the whole line and on Stavanger - Mariero, and at 10 km on Mariero - Sandnes, always at speed.
+- **Going back to a station puts the train where it left,** doors closed and the clock running. Before the first departure, Backspace restarts the leg.
+- **Another run can be chosen at the start of an outbound leg,** so also with Shift+Backspace during or after one.
+- **Measured** as in the plan: start 3.3 s. A frame takes 10-11 ms at 2,300 m, 8-10 ms at 9,000 m and 6 ms at 14,500 m. The target of 10 ms is just missed at 2,300 m.
+- **For screenshots:** `TRAIN_SIM_STATE=start` shows the choice of run, and `TRAIN_SIM_BENCH=1` measures start and frame time.

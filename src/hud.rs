@@ -383,7 +383,7 @@ pub fn prompt_text(
             let last = service.stops.len() - 1;
             let time = service.stops[last].arrive - service.stops[0].depart;
             info(format!(
-                "< {} - {}, {:.0} min >   Press Enter to start",
+                "< {} - {}, {:.0} min >   Left, Right: choose   Enter: start",
                 name(0),
                 name(last),
                 time / 60.0
@@ -875,9 +875,9 @@ mod tests {
             .iter(&world)
             .map(|(_, t)| t.0.clone())
             .collect();
-        assert!(
-            shown.contains(&"< STAVANGER - MARIERO, 5 min >   Press Enter to start".to_string())
-        );
+        assert!(shown.contains(
+            &"< STAVANGER - MARIERO, 5 min >   Left, Right: choose   Enter: start".to_string()
+        ));
     }
 
     #[test]
