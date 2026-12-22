@@ -78,3 +78,14 @@ The parts build on each other, so they should be done in order.
 
 ## Not included
 Passengers for the other train, which keeps its doors closed; people on the platforms only it uses; seats and people seen through the windows; voices and announcements; and points for passengers.
+
+## Built: what differs from the plan
+- **One commit instead of three:** movement, figures and the waiting doors share the same code.
+- **Way out at Paradis:** the platform of the other track lies directly behind ours, so a ramp there would have led through it. The map has a building against the far end of the platform, so people leave through a door in it. The other platforms have ramps, 1.2 m down over 10 m, to mapped footpaths.
+- **People follow the footpaths** for up to 150 m instead of stopping at the foot of the ramp, and are removed as soon as nobody is looking.
+- **People already waiting at the end of a leg** are those who board for the next one. If you continue before everyone is off, the rest get off first.
+- **The panel** counts everyone the doors wait for: `16 getting on or off`.
+- **Slowest boarding** over 24 random crowds per case: 8.9 s within 2 m of the mark, 13.6 s at 20 m and 17.7 s at 40 m.
+- **People may overlap briefly** when those getting off cross those running to a door. They keep clear of posts, poles, people standing still and the edge.
+- **Frame time** at Mariero without a frame limit, with 80 figures and without any (development build, four alternating periods of 3 s each): 6.2 ms and 6.0 ms on average.
+- **For screenshots:** `TRAIN_SIM_BOARDING` (seconds of boarding that have passed) and `TRAIN_SIM_OFFSET` (metres past the mark).
