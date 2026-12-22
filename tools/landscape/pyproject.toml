@@ -1,0 +1,29 @@
+[project]
+name = "landscape"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Stefan Rosander", email = "58367160+stefanros481@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "mapbox-earcut>=2.1.0",
+    "numpy>=2.5.5",
+    "pyproj>=3.8.0",
+    "rasterio>=1.5.2",
+    "shapely>=2.2.0",
+]
+
+[project.scripts]
+landscape = "landscape:main"
+
+[build-system]
+requires = ["uv_build>=0.11.26,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

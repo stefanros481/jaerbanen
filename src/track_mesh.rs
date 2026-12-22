@@ -6,7 +6,7 @@ use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-use crate::mesh_data::MeshData;
+use crate::mesh_data::{MeshData, hash01};
 use crate::track::Track;
 
 pub const GAUGE: f32 = 1.435;
@@ -70,7 +70,72 @@ pub fn ballast_data(track: &Track) -> MeshData {
         Vec2::new(1.2, BALLAST_TOP),
         Vec2::new(-1.2, BALLAST_TOP),
     ];
-    extrude(&profile, track, RING_STEP)
+    let mut mesh = extrude(&profile, track, RING_STEP);
+    if !track.is_closed() {
+        // Close the bed off at both ends of an open line.
+        for (s, sign) in [(0.0, -1.0), (track.length(), 1.0)] {
+            let (p, r) = (track.position(s), track.right(s));
+            let c = profile.map(|v| p + r * v.x + Vec3::Y * v.y);
+            mesh.push_quad(c, track.tangent(s) * sign);
+        }
+    }
+    mesh
+}
+
+/// Distance from the end of an open line to the face of its buffer stop.
+pub const BUFFER_FACE: f32 = 0.6;
+
+/// Buffer stop just beyond one end of an open line, as (steel, red, white) meshes.
+/// `at_start` selects the stop at `s = 0`, otherwise the one at `s = length`.
+pub fn buffer_stop_data(track: &Track, at_start: bool) -> (MeshData, MeshData, MeshData) {
+    let s = if at_start { 0.0 } else { track.length() };
+    let out = if at_start {
+        -track.tangent(s)
+    } else {
+        track.tangent(s)
+    };
+    let out = Vec3::new(out.x, 0.0, out.z).normalize();
+    let right = out.cross(Vec3::Y).normalize();
+    let base = track.position(s) + out * BUFFER_FACE;
+    let at = |x: f32, y: f32, d: f32| base + right * x + Vec3::Y * y + out * d;
+    let axes = [right, Vec3::Y, out];
+
+    let (mut steel, mut red, mut white) = Default::default();
+    let beam_y = RAIL_TOP + 1.0;
+    // Red beam with white stripes on the face, and two buffers pointing at the line.
+    MeshData::push_oriented_box(
+        &mut red,
+        at(0.0, beam_y, 0.35),
+        axes,
+        Vec3::new(1.4, 0.2, 0.15),
+    );
+    for x in [-0.95_f32, -0.32, 0.32, 0.95] {
+        MeshData::push_oriented_box(
+            &mut white,
+            at(x, beam_y, 0.19),
+            axes,
+            Vec3::new(0.14, 0.2, 0.01),
+        );
+    }
+    for x in [-0.875_f32, 0.875] {
+        MeshData::push_cylinder(&mut steel, at(x, beam_y, 0.0), out, 0.2, 0.4, 16);
+        // Post down to the rail and a raking strut back to the ground.
+        MeshData::push_beam(
+            &mut steel,
+            at(x, RAIL_TOP - 0.17, 0.4),
+            at(x, beam_y - 0.2, 0.4),
+            0.18,
+            0.18,
+        );
+        MeshData::push_beam(
+            &mut steel,
+            at(x, RAIL_TOP - 0.17, 2.8),
+            at(x, beam_y - 0.1, 0.55),
+            0.16,
+            0.16,
+        );
+    }
+    (steel, red, white)
 }
 
 /// Simplified I-beam rail profile, symmetric about x = 0, base at y = 0.
@@ -129,13 +194,7 @@ pub fn sleepers_data(track: &Track) -> (MeshData, usize) {
 fn ballast_texture() -> Image {
     const SIZE: u32 = 256;
     const CELL: u32 = 8;
-    let hash = |x: u32, y: u32, seed: u32| -> f32 {
-        let mut h = x.wrapping_mul(374_761_393)
-            ^ y.wrapping_mul(668_265_263)
-            ^ seed.wrapping_mul(2_246_822_519);
-        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-        ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0
-    };
+    let hash = hash01;
     let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -205,13 +264,73 @@ pub fn spawn_track(
     rails.append(right);
     commands.spawn((
         Mesh3d(meshes.add(rails.into_mesh())),
-        MeshMaterial3d(rail_mat),
+        MeshMaterial3d(rail_mat.clone()),
     ));
+
+    if !track.is_closed() {
+        let red = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.75, 0.08, 0.06),
+            perceptual_roughness: 0.6,
+            ..default()
+        });
+        let white = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.92, 0.92, 0.90),
+            perceptual_roughness: 0.6,
+            ..default()
+        });
+        for at_start in [true, false] {
+            let (steel_m, red_m, white_m) = buffer_stop_data(track, at_start);
+            for (m, mat) in [(steel_m, &rail_mat), (red_m, &red), (white_m, &white)] {
+                commands.spawn((
+                    Mesh3d(meshes.add(m.into_mesh())),
+                    MeshMaterial3d(mat.clone()),
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh_data::test_util::assert_valid;
+
+    fn open_track() -> Track {
+        Track::open_line(&[
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, -200.0),
+            Vec3::new(80.0, 2.0, -400.0),
+            Vec3::new(200.0, 2.0, -500.0),
+        ])
+    }
+
+    #[test]
+    fn open_line_meshes_are_valid() {
+        let track = open_track();
+        assert_valid(&ballast_data(&track), "open ballast");
+        let (l, r) = rails_data(&track);
+        assert_valid(&l, "open left rail");
+        assert_valid(&r, "open right rail");
+        for at_start in [true, false] {
+            let (a, b, c) = buffer_stop_data(&track, at_start);
+            for (m, what) in [(a, "steel"), (b, "red"), (c, "white")] {
+                assert_valid(&m, what);
+            }
+        }
+    }
+
+    #[test]
+    fn buffer_stops_sit_just_beyond_the_ends() {
+        let track = open_track();
+        for (at_start, s) in [(true, 0.0), (false, track.length())] {
+            let (_, red, _) = buffer_stop_data(&track, at_start);
+            let (lo, hi) = red.bounds();
+            let centre = (lo + hi) / 2.0;
+            let end = track.position(s);
+            let beyond = (centre - end).dot(track.tangent(s)) * if at_start { -1.0 } else { 1.0 };
+            assert!(beyond > 0.5 && beyond < 1.5, "beyond {beyond}");
+        }
+    }
 
     fn ring_centroid(m: &MeshData, ring: usize, verts_per_ring: usize) -> Vec3 {
         let slice = &m.positions[ring * verts_per_ring..(ring + 1) * verts_per_ring];

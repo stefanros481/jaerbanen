@@ -1,12 +1,18 @@
 mod camera;
 mod controls;
+mod devshot;
 mod hud;
 mod mesh_data;
 mod physics;
+mod route;
+mod scenery;
+mod terrain;
 #[allow(dead_code)]
 mod track;
 mod track_mesh;
 mod train;
+
+use std::path::Path;
 
 use bevy::prelude::*;
 
@@ -21,6 +27,7 @@ fn main() {
         }))
         .init_resource::<controls::Controls>()
         .init_resource::<camera::CameraRig>()
+        .add_plugins(devshot::plugin)
         .add_systems(Startup, (setup, hud::spawn_hud))
         .add_systems(
             Update,
@@ -43,7 +50,42 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let track = track::Track::demo_loop();
+    let dir = Path::new(route::ASSET_DIR);
+    let loaded = route::load_route(dir).and_then(|(track, route)| {
+        Ok((
+            track,
+            route,
+            terrain::Terrain::load(dir)?,
+            route::load_features(dir)?,
+        ))
+    });
+    let track = match loaded {
+        Ok((track, route, terrain, features)) => {
+            terrain::spawn_terrain(&mut commands, &mut meshes, &mut materials, &terrain);
+            scenery::spawn_scenery(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &features,
+                &route,
+                &track,
+                &terrain,
+            );
+            commands.insert_resource(scenery::Skyline::from_buildings(&features.buildings, 2.0));
+            commands.insert_resource(route);
+            commands.insert_resource(terrain);
+            track
+        }
+        Err(e) => {
+            warn!("could not load the Stavanger - Mariero route ({e}); using the demo loop");
+            commands.spawn((
+                Mesh3d(meshes.add(Plane3d::default().mesh().size(3200.0, 3200.0))),
+                MeshMaterial3d(materials.add(Color::srgb(0.25, 0.4, 0.2))),
+                Transform::from_xyz(0.0, -0.06, 0.0),
+            ));
+            track::Track::demo_loop()
+        }
+    };
     track_mesh::spawn_track(
         &mut commands,
         &mut meshes,
@@ -51,35 +93,39 @@ fn setup(
         &mut images,
         &track,
     );
-    let train = train::Train {
-        head_s: 130.0,
-        speed: 0.0,
-    };
+    // Start with the tail 10 m from the buffer stop at Stavanger S, facing Mariero.
+    let head_s = train::head_limits(&track).map_or(130.0, |(lo, _)| lo + 10.0);
+    let train = train::Train { head_s, speed: 0.0 };
     train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 
-    // Ground (just below the ballast base to avoid z-fighting)
-    commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(3200.0, 3200.0))),
-        MeshMaterial3d(materials.add(Color::srgb(0.25, 0.4, 0.2))),
-        Transform::from_xyz(0.0, -0.06, 0.0),
-    ));
-    // Sun
+    // Low westerly afternoon sun.
     commands.spawn((
         DirectionalLight {
             shadow_maps_enabled: true,
+            illuminance: 9000.0,
             ..default()
         },
-        Transform::from_xyz(30.0, 50.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(-60.0, 35.0, 25.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    // Camera (positioned every frame by `camera::update_camera`). Far plane covers the whole ground.
+    // Camera (positioned every frame by `camera::update_camera`). Haze hides the terrain edge.
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
             fov: 60.0_f32.to_radians(),
-            far: 4000.0,
+            far: 8000.0,
             ..default()
         }),
+        DistanceFog {
+            color: Color::srgb(0.70, 0.76, 0.82),
+            directional_light_color: Color::srgba(1.0, 0.92, 0.75, 0.4),
+            directional_light_exponent: 20.0,
+            falloff: FogFalloff::Linear {
+                start: 1500.0,
+                end: 4500.0,
+            },
+        },
     ));
+    commands.insert_resource(ClearColor(Color::srgb(0.70, 0.76, 0.82)));
     commands.insert_resource(track);
     commands.insert_resource(train);
 }

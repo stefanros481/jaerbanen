@@ -1,4 +1,4 @@
-//! Minimal text HUD: speed, throttle, brake, reverser and the curve speed warning.
+//! Minimal text HUD: speed, throttle, brake, reverser, next station and warnings.
 //! Only ASCII is used because Bevy's bundled font covers little else.
 
 use bevy::prelude::*;
@@ -8,8 +8,11 @@ use crate::controls::Controls;
 use crate::physics::{
     CurveWarning, Reverser, curve_speed_limit, curve_warning, upcoming_min_radius,
 };
+use crate::route::Route;
 use crate::track::Track;
-use crate::train::Train;
+use crate::train::{Train, at_buffer_stop};
+
+type StatusFilter = (With<StatusText>, Without<WarningText>, Without<StationText>);
 
 const AMBER: Color = Color::srgb(1.0, 0.75, 0.1);
 const RED: Color = Color::srgb(1.0, 0.25, 0.25);
@@ -19,6 +22,14 @@ pub struct StatusText;
 
 #[derive(Component)]
 pub struct WarningText;
+
+#[derive(Component)]
+pub struct StationText;
+
+const ATTRIBUTION: &str =
+    "Map data (c) OpenStreetMap contributors (ODbL), terrain (c) Kartverket (CC BY 4.0)";
+/// Within this distance of a station the HUD says "At" instead of "Next".
+const AT_STATION: f32 = 60.0;
 
 const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   Esc quit";
 
@@ -36,6 +47,19 @@ pub fn spawn_hud(mut commands: Commands) {
             Text::new(KEY_HINT),
             TextFont::from_font_size(15.0),
             TextColor(Color::srgb(0.85, 0.85, 0.85)),
+        )],
+    ));
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(12.0),
+            bottom: Val::Px(8.0),
+            ..default()
+        },
+        children![(
+            Text::new(ATTRIBUTION),
+            TextFont::from_font_size(12.0),
+            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.75)),
         )],
     ));
     commands
@@ -57,6 +81,12 @@ pub fn spawn_hud(mut commands: Commands) {
                 TextFont::from_font_size(22.0),
                 TextColor(Color::WHITE),
                 StatusText,
+            ));
+            hud.spawn((
+                Text::new(""),
+                TextFont::from_font_size(22.0),
+                TextColor(Color::srgb(0.6, 0.85, 1.0)),
+                StationText,
             ));
             hud.spawn((
                 Text::new(""),
@@ -112,12 +142,44 @@ pub fn warning_text(warning: CurveWarning, limit_ms: f32) -> (String, Color) {
     }
 }
 
+/// Spells Norwegian letters the bundled font lacks in ASCII (e.g. "Jattavagen").
+fn ascii_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            'å' | 'Å' => if c == 'å' { "aa" } else { "Aa" }.to_string(),
+            'ø' => "o".into(),
+            'Ø' => "O".into(),
+            'æ' => "ae".into(),
+            'Æ' => "Ae".into(),
+            c if c.is_ascii() => c.to_string(),
+            _ => "?".into(),
+        })
+        .collect()
+}
+
+/// "Next     Mariero 1.2 km", "At       Paradis", or empty past the last station.
+pub fn station_text(next: Option<(&str, f32)>) -> String {
+    let next = next.map(|(name, d)| (ascii_name(name), d));
+    let next = next.as_ref().map(|(n, d)| (n.as_str(), *d));
+    match next {
+        None => String::new(),
+        Some((name, d)) if d.abs() <= AT_STATION => format!("At       {name}"),
+        Some((name, d)) if d >= 1000.0 => format!("Next     {name} {:.1} km", d / 1000.0),
+        Some((name, d)) => format!("Next     {name} {:.0} m", (d / 10.0).round() * 10.0),
+    }
+}
+
+pub const BUFFER_STOP_TEXT: &str = "BUFFER STOP - use the reverser";
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_hud(
     train: Res<Train>,
     track: Res<Track>,
     controls: Res<Controls>,
     rig: Res<CameraRig>,
-    mut status: Single<&mut Text, (With<StatusText>, Without<WarningText>)>,
+    route: Option<Res<Route>>,
+    mut status: Single<&mut Text, StatusFilter>,
+    mut station: Single<&mut Text, (With<StationText>, Without<WarningText>)>,
     mut warning: Single<(&mut Text, &mut TextColor), With<WarningText>>,
 ) {
     status.0 = status_text(train.speed, &controls, rig.view);
@@ -129,11 +191,22 @@ pub fn update_hud(
     } else {
         1.0
     };
-    let radius = upcoming_min_radius(&track, train.leading_s(dir), dir);
-    let (text, color) = warning_text(
-        curve_warning(train.speed, radius),
-        curve_speed_limit(radius),
+    station.0 = station_text(
+        route
+            .as_ref()
+            .and_then(|r| r.next_station(train.leading_s(dir), dir))
+            .map(|(st, d)| (st.name.as_str(), d)),
     );
+
+    let radius = upcoming_min_radius(&track, train.leading_s(dir), dir);
+    let (text, color) = if at_buffer_stop(&track, train.head_s) {
+        (BUFFER_STOP_TEXT.to_string(), RED)
+    } else {
+        warning_text(
+            curve_warning(train.speed, radius),
+            curve_speed_limit(radius),
+        )
+    };
     let (warning_text_component, warning_color) = &mut *warning;
     warning_text_component.0 = text;
     warning_color.0 = color;
@@ -207,6 +280,26 @@ mod tests {
         ] {
             assert!(warning_text(w, 24.5).0.is_ascii());
         }
+    }
+
+    #[test]
+    fn station_text_formats_distance() {
+        assert_eq!(station_text(None), "");
+        assert_eq!(
+            station_text(Some(("Mariero", 1234.0))),
+            "Next     Mariero 1.2 km"
+        );
+        assert_eq!(
+            station_text(Some(("Paradis", 347.0))),
+            "Next     Paradis 350 m"
+        );
+        assert_eq!(station_text(Some(("Paradis", 30.0))), "At       Paradis");
+        assert_eq!(station_text(Some(("Paradis", -40.0))), "At       Paradis");
+        assert!(ATTRIBUTION.is_ascii() && BUFFER_STOP_TEXT.is_ascii());
+        assert_eq!(
+            station_text(Some(("Jåttåvågen", 30.0))),
+            "At       Jaattaavaagen"
+        );
     }
 
     #[test]

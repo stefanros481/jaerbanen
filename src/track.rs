@@ -1,5 +1,6 @@
-//! Closed track centreline: a uniform Catmull-Rom spline pre-sampled into an
-//! arc-length table so position/tangent can be queried by distance `s` (metres).
+//! Track centreline: a uniform Catmull-Rom spline, either a closed loop or an open line,
+//! pre-sampled into an arc-length table so position/tangent can be queried by distance `s`
+//! (metres). On an open line `s` runs from 0 (first control point) to `length()`.
 
 use bevy::math::Vec3;
 use bevy::prelude::Resource;
@@ -11,6 +12,7 @@ pub struct Track {
     /// (cumulative arc length, position) pairs; first entry is (0, p0), last is (length, p0).
     table: Vec<(f32, Vec3)>,
     length: f32,
+    closed: bool,
 }
 
 impl Track {
@@ -18,17 +20,45 @@ impl Track {
     pub fn closed_loop(control_points: &[Vec3]) -> Self {
         let n = control_points.len();
         assert!(n >= 4, "a closed track needs at least 4 control points");
+        let at = |i: usize| control_points[i % n];
+        Self::from_segments(n, |i| (at(i + n - 1), at(i), at(i + 1), at(i + 2)), true)
+    }
 
-        let mut table = Vec::with_capacity(n * SAMPLES_PER_SEGMENT + 1);
+    /// Builds an open line through `control_points` (at least 2), from the first point to
+    /// the last. The end points are mirrored to give the end segments a phantom neighbour.
+    pub fn open_line(control_points: &[Vec3]) -> Self {
+        let n = control_points.len();
+        assert!(n >= 2, "an open track needs at least 2 control points");
+        let at = |i: isize| -> Vec3 {
+            if i < 0 {
+                2.0 * control_points[0] - control_points[1]
+            } else if i as usize >= n {
+                2.0 * control_points[n - 1] - control_points[n - 2]
+            } else {
+                control_points[i as usize]
+            }
+        };
+        Self::from_segments(
+            n - 1,
+            |i| {
+                let i = i as isize;
+                (at(i - 1), at(i), at(i + 1), at(i + 2))
+            },
+            false,
+        )
+    }
+
+    fn from_segments(
+        segments: usize,
+        points: impl Fn(usize) -> (Vec3, Vec3, Vec3, Vec3),
+        closed: bool,
+    ) -> Self {
+        let mut table = Vec::with_capacity(segments * SAMPLES_PER_SEGMENT + 1);
         let mut s = 0.0;
-        let mut prev = control_points[0];
+        let mut prev = points(0).1;
         table.push((0.0, prev));
-
-        for i in 0..n {
-            let p0 = control_points[(i + n - 1) % n];
-            let p1 = control_points[i];
-            let p2 = control_points[(i + 1) % n];
-            let p3 = control_points[(i + 2) % n];
+        for i in 0..segments {
+            let (p0, p1, p2, p3) = points(i);
             for k in 1..=SAMPLES_PER_SEGMENT {
                 let t = k as f32 / SAMPLES_PER_SEGMENT as f32;
                 let p = catmull_rom(p0, p1, p2, p3, t);
@@ -37,22 +67,45 @@ impl Track {
                 prev = p;
             }
         }
-
-        Self { table, length: s }
+        Self {
+            table,
+            length: s,
+            closed,
+        }
     }
 
-    /// Total loop length in metres.
+    /// True for a loop, false for an open line with two ends.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Total length in metres.
     pub fn length(&self) -> f32 {
         self.length
     }
 
-    /// Wraps any distance (including negative) into `[0, length)`.
+    /// Wraps any distance (including negative) into `[0, length)` on a loop; clamps it to
+    /// `[0, length]` on an open line.
     pub fn wrap(&self, s: f32) -> f32 {
-        s.rem_euclid(self.length)
+        if self.closed {
+            s.rem_euclid(self.length)
+        } else {
+            s.clamp(0.0, self.length)
+        }
     }
 
-    /// Position on the centreline at distance `s` along the loop.
+    /// Position on the centreline at distance `s`. Beyond the ends of an open line it
+    /// continues straight along the end tangent.
     pub fn position(&self, s: f32) -> Vec3 {
+        if !self.closed {
+            if s < 0.0 {
+                return self.table[0].1 + self.tangent(0.0) * s;
+            }
+            if s > self.length {
+                return self.table[self.table.len() - 1].1
+                    + self.tangent(self.length) * (s - self.length);
+            }
+        }
         let (a, b, f) = self.segment(s);
         a.lerp(b, f)
     }
@@ -63,9 +116,13 @@ impl Track {
         (b - a).normalize_or_zero()
     }
 
-    /// Shortest signed distance along the loop from `from_s` to `to_s`, in `(-L/2, L/2]`.
-    /// Positive means `to_s` is ahead of `from_s` in the direction of increasing `s`.
+    /// Signed distance along the track from `from_s` to `to_s`; positive means `to_s` is
+    /// ahead in the direction of increasing `s`. On a loop it is the shortest way round,
+    /// in `(-L/2, L/2]`.
     pub fn signed_distance(&self, from_s: f32, to_s: f32) -> f32 {
+        if !self.closed {
+            return to_s - from_s;
+        }
         let half = self.length / 2.0;
         let d = (to_s - from_s + half).rem_euclid(self.length) - half;
         if d <= -half { d + self.length } else { d }
@@ -111,7 +168,8 @@ impl Track {
         Self::closed_loop(&pts)
     }
 
-    /// Finds the table segment containing `s`; returns its endpoints and the lerp factor.
+    /// Finds the table segment containing `s` (wrapped or clamped); returns its endpoints
+    /// and the lerp factor.
     fn segment(&self, s: f32) -> (Vec3, Vec3, f32) {
         let s = self.wrap(s);
         let idx = self
@@ -252,6 +310,58 @@ mod tests {
         // A 4-point Catmull-Rom is never perfectly straight; the radius must
         // at least be large mid-side.
         assert!(track.curve_radius(500.0) > 500.0);
+    }
+
+    fn open_l(len: f32) -> Track {
+        Track::open_line(&[
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, -len / 3.0),
+            Vec3::new(0.0, 0.0, -2.0 * len / 3.0),
+            Vec3::new(0.0, 0.0, -len),
+        ])
+    }
+
+    #[test]
+    fn open_line_runs_from_first_to_last_point() {
+        let pts = [
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, -100.0),
+            Vec3::new(50.0, 2.0, -200.0),
+            Vec3::new(150.0, 2.0, -260.0),
+        ];
+        let track = Track::open_line(&pts);
+        assert!(!track.is_closed());
+        assert!(track.position(0.0).distance(pts[0]) < 1e-4);
+        assert!(track.position(track.length()).distance(pts[3]) < 1e-3);
+        // Passes through every control point and is at least as long as the chords.
+        let chords: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        assert!(track.length() >= chords - 1e-3 && track.length() < chords * 1.05);
+    }
+
+    #[test]
+    fn open_line_clamps_and_extrapolates_at_the_ends() {
+        let track = open_l(300.0);
+        let l = track.length();
+        assert!((l - 300.0).abs() < 1e-2, "length {l}");
+        assert_eq!(track.wrap(-20.0), 0.0);
+        assert_eq!(track.wrap(l + 20.0), l);
+        assert_eq!(track.wrap(120.0), 120.0);
+        // Straight on past the ends.
+        assert!(track.position(-10.0).distance(Vec3::new(0.0, 0.0, 10.0)) < 1e-3);
+        assert!(
+            track
+                .position(l + 10.0)
+                .distance(Vec3::new(0.0, 0.0, -310.0))
+                < 1e-2
+        );
+        assert!(track.tangent(-5.0).dot(Vec3::NEG_Z) > 0.999);
+    }
+
+    #[test]
+    fn open_line_signed_distance_does_not_wrap() {
+        let track = open_l(300.0);
+        assert_eq!(track.signed_distance(10.0, 290.0), 280.0);
+        assert_eq!(track.signed_distance(290.0, 10.0), -280.0);
     }
 
     #[test]

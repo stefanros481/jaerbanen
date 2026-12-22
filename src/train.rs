@@ -396,6 +396,36 @@ pub fn spawn_train(
     }
 }
 
+/// Closest the front of the locomotive and the tail may get to the ends of an open line.
+const BUFFER_MARGIN: f32 = 0.5;
+
+/// Range the head of the train may occupy on an open line (whole train between the ends).
+pub fn head_limits(track: &Track) -> Option<(f32, f32)> {
+    (!track.is_closed()).then(|| {
+        (
+            train_length() + BUFFER_MARGIN,
+            track.length() - BUFFER_MARGIN,
+        )
+    })
+}
+
+/// True when the train stands against one of the buffer stops of an open line.
+pub fn at_buffer_stop(track: &Track, head_s: f32) -> bool {
+    head_limits(track).is_some_and(|(lo, hi)| head_s <= lo + 0.01 || head_s >= hi - 0.01)
+}
+
+/// Moves the head by `speed * dt`: wraps on a loop; on an open line it stops dead at the
+/// buffer stops. Returns the new (head_s, speed).
+pub fn advance(track: &Track, head_s: f32, speed: f32, dt: f32) -> (f32, f32) {
+    let s = head_s + speed * dt;
+    match head_limits(track) {
+        None => (track.wrap(s), speed),
+        Some((lo, _)) if s <= lo => (lo, speed.max(0.0)),
+        Some((_, hi)) if s >= hi => (hi, speed.min(0.0)),
+        Some(_) => (s, speed),
+    }
+}
+
 /// Steps the dynamics and moves the head of the train along the track.
 pub fn drive_train(
     time: Res<Time>,
@@ -404,8 +434,8 @@ pub fn drive_train(
     mut train: ResMut<Train>,
 ) {
     let dt = time.delta_secs().min(MAX_DT);
-    train.speed = step_speed(train.speed, &controls.drive_input(), dt);
-    train.head_s = track.wrap(train.head_s + train.speed * dt);
+    let speed = step_speed(train.speed, &controls.drive_input(), dt);
+    (train.head_s, train.speed) = advance(&track, train.head_s, speed, dt);
 }
 
 pub fn place_vehicles(
@@ -427,6 +457,35 @@ pub fn place_vehicles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_line_train_stops_at_both_buffer_stops() {
+        let track = Track::open_line(&[Vec3::ZERO, Vec3::new(0.0, 0.0, -1000.0)]);
+        let (lo, hi) = head_limits(&track).unwrap();
+        assert!((lo - (train_length() + BUFFER_MARGIN)).abs() < 1e-4);
+        // Driving forward into the far end.
+        let (mut s, mut v) = (hi - 5.0, 10.0);
+        for _ in 0..60 {
+            (s, v) = advance(&track, s, v, 0.05);
+        }
+        assert_eq!((s, v), (hi, 0.0));
+        assert!(at_buffer_stop(&track, s));
+        // Reversing away is allowed, and reversing into the start stops too.
+        let (s2, v2) = advance(&track, hi, -5.0, 0.1);
+        assert!(s2 < hi && v2 == -5.0 && !at_buffer_stop(&track, s2));
+        let (s3, v3) = advance(&track, lo + 1.0, -20.0, 0.1);
+        assert_eq!((s3, v3), (lo, 0.0));
+        assert!(at_buffer_stop(&track, s3));
+    }
+
+    #[test]
+    fn loop_train_wraps_and_never_hits_a_buffer() {
+        let track = Track::demo_loop();
+        let l = track.length();
+        let (s, v) = advance(&track, l - 1.0, 20.0, 0.1);
+        assert!((s - 1.0).abs() < 1e-2 && v == 20.0);
+        assert!(!at_buffer_stop(&track, 0.0) && head_limits(&track).is_none());
+    }
     use crate::mesh_data::test_util::assert_valid;
 
     #[test]

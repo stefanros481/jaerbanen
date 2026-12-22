@@ -10,7 +10,18 @@ pub struct MeshData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    /// Optional per-vertex linear RGBA colours; either empty or one per position.
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+}
+
+/// Deterministic hash of two integers and a seed to `[0, 1]`.
+pub fn hash01(x: u32, y: u32, seed: u32) -> f32 {
+    let mut h = x.wrapping_mul(374_761_393)
+        ^ y.wrapping_mul(668_265_263)
+        ^ seed.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0
 }
 
 impl MeshData {
@@ -22,7 +33,7 @@ impl MeshData {
     }
 
     /// Adds a triangle of existing vertices, flipping the winding if needed so it faces `outward`.
-    fn tri(&mut self, i0: u32, i1: u32, i2: u32, outward: Vec3) {
+    pub fn tri(&mut self, i0: u32, i1: u32, i2: u32, outward: Vec3) {
         let p = |i: u32| Vec3::from_array(self.positions[i as usize]);
         let geometric = (p(i1) - p(i0)).cross(p(i2) - p(i0));
         if geometric.dot(outward) >= 0.0 {
@@ -50,9 +61,17 @@ impl MeshData {
 
     pub fn append(&mut self, other: MeshData) {
         let base = self.positions.len() as u32;
+        if base > 0 && !other.positions.is_empty() {
+            assert_eq!(
+                self.colors.is_empty(),
+                other.colors.is_empty(),
+                "append: both meshes need vertex colours or neither"
+            );
+        }
         self.positions.extend(other.positions);
         self.normals.extend(other.normals);
         self.uvs.extend(other.uvs);
+        self.colors.extend(other.colors);
         self.indices
             .extend(other.indices.into_iter().map(|i| i + base));
     }
@@ -73,14 +92,22 @@ impl MeshData {
     }
 
     pub fn into_mesh(self) -> Mesh {
-        Mesh::new(
+        let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
         )
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
-        .with_inserted_indices(Indices::U32(self.indices))
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        if !self.colors.is_empty() {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        }
+        mesh.with_inserted_indices(Indices::U32(self.indices))
+    }
+
+    /// Paints every vertex added so far that has no colour yet with `c` (linear RGBA).
+    pub fn fill_color(&mut self, c: [f32; 4]) {
+        self.colors.resize(self.positions.len(), c);
     }
 
     /// Box with orthonormal `axes` and per-axis half extents.

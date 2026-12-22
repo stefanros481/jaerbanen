@@ -8,6 +8,8 @@ use bevy::prelude::*;
 
 use crate::controls::Controls;
 use crate::physics::{Reverser, V_MAX};
+use crate::scenery::Skyline;
+use crate::terrain::Terrain;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
 use crate::train::{Train, consist_vehicles, vehicle_pose};
@@ -103,6 +105,8 @@ pub struct CameraRig {
     orbit_pitch: f32,
     orbit_radius: f32,
     trackside_s: Option<f32>,
+    /// Eye position chosen for the current trackside station (side with a clear view).
+    trackside_eye: Option<Vec3>,
     trackside_fov: f32,
     /// Jump straight to the desired pose on the next update (after a view change).
     snap: bool,
@@ -123,6 +127,7 @@ impl Default for CameraRig {
             orbit_pitch: 20.0 * PI / 180.0,
             orbit_radius: 25.0,
             trackside_s: None,
+            trackside_eye: None,
             trackside_fov: TRACKSIDE_FOV_DEFAULT,
             snap: true,
         }
@@ -135,6 +140,7 @@ impl CameraRig {
         self.look_yaw = 0.0;
         self.look_pitch = 0.0;
         self.trackside_s = None;
+        self.trackside_eye = None;
         self.snap = true;
     }
 
@@ -297,18 +303,59 @@ pub fn orbit_pose(a: &Anchor, yaw: f32, pitch: f32, radius: f32) -> (Vec3, Vec3)
 
 /// Chooses the trackside station (distance along the track). Starts ahead of the train and
 /// relocates ahead again once the leading end has passed it by more than 100 m.
+/// On an open line the station stays at least this far from either end (m).
+const TRACKSIDE_END_MARGIN: f32 = 30.0;
+
 pub fn trackside_station(track: &Track, current: Option<f32>, lead_s: f32, dir: f32) -> f32 {
-    match current {
+    let s = match current {
         Some(s) if track.signed_distance(s, lead_s) * dir <= TRACKSIDE_PASSED => s,
         Some(_) => track.wrap(lead_s + dir * TRACKSIDE_RELOCATE_AHEAD),
         None => track.wrap(lead_s + dir * TRACKSIDE_AHEAD),
+    };
+    if track.is_closed() {
+        s
+    } else {
+        s.clamp(TRACKSIDE_END_MARGIN, track.length() - TRACKSIDE_END_MARGIN)
     }
 }
 
-pub fn trackside_eye(track: &Track, station: f32) -> Vec3 {
+/// Lowest the camera may go above the ground in the outside views (m).
+pub const GROUND_CLEARANCE: f32 = 1.5;
+
+/// Lifts an outside-view eye so it stays `GROUND_CLEARANCE` above the terrain.
+pub fn above_ground(eye: Vec3, terrain: &Terrain) -> Vec3 {
+    let floor = terrain.height_at(eye.x, eye.z) + GROUND_CLEARANCE;
+    Vec3::new(eye.x, eye.y.max(floor), eye.z)
+}
+
+/// Trackside eye `TRACKSIDE_OFFSET` metres to the right (`side` +1) or left (-1).
+pub fn trackside_eye(track: &Track, station: f32, side: f32) -> Vec3 {
     track.position(station)
-        + track.right(station) * TRACKSIDE_OFFSET
+        + track.right(station) * (TRACKSIDE_OFFSET * side)
         + Vec3::Y * (RAIL_TOP + TRACKSIDE_HEIGHT)
+}
+
+/// Picks the trackside eye with a clear view of `target`: the right side, else the left,
+/// else the right side lifted above the roofs in the way.
+pub fn choose_trackside_eye(
+    track: &Track,
+    station: f32,
+    target: Vec3,
+    skyline: Option<&Skyline>,
+) -> Vec3 {
+    let right = trackside_eye(track, station, 1.0);
+    let Some(sky) = skyline else {
+        return right;
+    };
+    let left = trackside_eye(track, station, -1.0);
+    match (
+        sky.obstruction(right, target),
+        sky.obstruction(left, target),
+    ) {
+        (None, _) => right,
+        (_, None) => left,
+        (Some(top), _) => right + Vec3::Y * (top - right.y + 3.0).max(0.0),
+    }
 }
 
 /// Where the camera wants to be this frame, and how quickly it follows.
@@ -353,7 +400,9 @@ fn desired(rig: &CameraRig, a: &Anchor, track: &Track, speed: f32) -> Desired {
             }
         }
         CameraView::Trackside => Desired {
-            eye: trackside_eye(track, rig.trackside_s.unwrap_or(0.0)),
+            eye: rig
+                .trackside_eye
+                .unwrap_or_else(|| trackside_eye(track, rig.trackside_s.unwrap_or(0.0), 1.0)),
             target: a.pos + Vec3::Y * 2.0,
             fov: rig.trackside_fov,
             eye_rate: 1000.0,
@@ -385,11 +434,14 @@ pub fn read_camera_input(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_camera(
     time: Res<Time>,
     track: Res<Track>,
     train: Res<Train>,
     controls: Res<Controls>,
+    terrain: Option<Res<Terrain>>,
+    skyline: Option<Res<Skyline>>,
     mut rig: ResMut<CameraRig>,
     mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
 ) {
@@ -401,6 +453,12 @@ pub fn update_camera(
         let station = trackside_station(&track, rig.trackside_s, train.leading_s(rig.dir), rig.dir);
         if rig.trackside_s != Some(station) {
             rig.trackside_s = Some(station);
+            rig.trackside_eye = Some(choose_trackside_eye(
+                &track,
+                station,
+                a.pos + Vec3::Y * 2.0,
+                skyline.as_deref(),
+            ));
             rig.snap = true; // moving the station is a cut, not a glide
         }
     }
@@ -416,6 +474,11 @@ pub fn update_camera(
         rig.eye = eye.lerp(want.eye, damp_factor(want.eye_rate, dt));
         rig.target = target.lerp(want.target, damp_factor(want.target_rate, dt));
         rig.fov = fov + (want.fov - fov) * damp_factor(FOV_RATE, dt);
+    }
+
+    // The cab rides inside the train (which may be in a tunnel); outside views stay above ground.
+    if let Some(terrain) = terrain.filter(|_| rig.view != CameraView::Cab) {
+        rig.eye = above_ground(rig.eye, &terrain);
     }
 
     let (transform, projection) = &mut *camera;
@@ -740,10 +803,40 @@ mod tests {
     }
 
     #[test]
+    fn trackside_eye_avoids_buildings() {
+        use crate::route::Building;
+        // Straight line heading -Z: right is +X.
+        let track = Track::open_line(&[Vec3::ZERO, Vec3::new(0.0, 0.0, -1000.0)]);
+        let target = track.position(440.0) + Vec3::Y * 2.0;
+        let block = |x0: f32, x1: f32| Building {
+            rings: vec![vec![[x0, -520.0], [x1, -520.0], [x1, -490.0], [x0, -490.0]]],
+            roof: vec![],
+            base: 0.0,
+            height: 12.0,
+        };
+        let right = trackside_eye(&track, 500.0, 1.0);
+        let left = trackside_eye(&track, 500.0, -1.0);
+        assert_eq!(choose_trackside_eye(&track, 500.0, target, None), right);
+        // Clear on both sides: right.
+        let open = Skyline::from_buildings(&[block(40.0, 60.0)], 2.0);
+        assert_eq!(
+            choose_trackside_eye(&track, 500.0, target, Some(&open)),
+            right
+        );
+        // Building on the right: left.
+        let r = Skyline::from_buildings(&[block(4.0, 14.0)], 2.0);
+        assert_eq!(choose_trackside_eye(&track, 500.0, target, Some(&r)), left);
+        // Both sides blocked: right side raised above the roof.
+        let both = Skyline::from_buildings(&[block(4.0, 14.0), block(-14.0, -4.0)], 2.0);
+        let eye = choose_trackside_eye(&track, 500.0, target, Some(&both));
+        assert!(eye.x > 0.0 && eye.y > 12.0, "{eye}");
+    }
+
+    #[test]
     fn trackside_eye_is_ten_metres_right_and_above_the_rail() {
         let track = Track::demo_loop();
         for station in [0.0, 400.0, 1500.0] {
-            let eye = trackside_eye(&track, station);
+            let eye = trackside_eye(&track, station, 1.0);
             let on_track = track.position(station);
             let horizontal = Vec2::new(eye.x - on_track.x, eye.z - on_track.z);
             assert!((horizontal.length() - TRACKSIDE_OFFSET).abs() < 1e-3);

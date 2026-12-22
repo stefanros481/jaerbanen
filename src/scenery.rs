@@ -1,0 +1,665 @@
+//! Map scenery around the line: sea and lakes, buildings, roads, platforms and trees.
+//! Geometry is built as [`MeshData`] (testable without a GPU) and merged per chunk.
+
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+
+use crate::mesh_data::{MeshData, hash01};
+use crate::route::{Building, Features, Lake, Platform, Road, Route};
+use crate::terrain::Terrain;
+use crate::track::Track;
+use crate::track_mesh::RAIL_TOP;
+
+/// Side of the square cells that buildings and roads are merged into (m).
+const CHUNK: f32 = 256.0;
+/// How far walls reach below the lowest ground point of a footprint (m).
+const WALL_FOOTING: f32 = 1.0;
+const ROAD_STEP: f32 = 5.0;
+const ROAD_LIFT: f32 = 0.08;
+const LAKE_LIFT: f32 = 0.05;
+/// Platform top above the rail head (m).
+const PLATFORM_HEIGHT: f32 = 0.55;
+const PLATFORM_STEP: f32 = 2.0;
+/// Trees are modelled 10 m tall and scaled to their height.
+const TREE_MODEL_HEIGHT: f32 = 10.0;
+pub const TREE_KINDS: usize = 3;
+
+fn chunk_key(x: f32, z: f32) -> (i32, i32) {
+    ((x / CHUNK).floor() as i32, (z / CHUNK).floor() as i32)
+}
+
+fn srgb(r: f32, g: f32, b: f32) -> [f32; 4] {
+    Color::srgb(r, g, b).to_linear().to_f32_array()
+}
+
+/// Lake surface at its water level.
+pub fn lake_data(lake: &Lake) -> MeshData {
+    let mut m = MeshData::default();
+    for v in &lake.vertices {
+        m.push_vertex(
+            Vec3::new(v[0], lake.y + LAKE_LIFT, v[1]),
+            Vec3::Y,
+            Vec2::new(v[0], v[1]) / 16.0,
+        );
+    }
+    for t in lake.indices.as_chunks::<3>().0 {
+        m.tri(t[0], t[1], t[2], Vec3::Y);
+    }
+    m
+}
+
+/// Signed area of an (x, z) ring; positive when counter-clockwise in (x, z).
+fn ring_area(ring: &[[f32; 2]]) -> f32 {
+    let n = ring.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f32>()
+        / 2.0
+}
+
+const WALL_COLOURS: [(f32, f32, f32); 6] = [
+    (0.92, 0.91, 0.87),
+    (0.86, 0.83, 0.74),
+    (0.70, 0.70, 0.68),
+    (0.55, 0.28, 0.20),
+    (0.78, 0.74, 0.62),
+    (0.42, 0.44, 0.46),
+];
+const ROOF_COLOURS: [(f32, f32, f32); 3] =
+    [(0.22, 0.22, 0.23), (0.35, 0.18, 0.13), (0.45, 0.45, 0.44)];
+
+/// Extruded building: walls around every ring plus a flat roof, vertex coloured by `seed`.
+pub fn building_data(b: &Building, seed: u32) -> MeshData {
+    let mut m = MeshData::default();
+    let bottom = b.base - WALL_FOOTING;
+    let top = b.base + b.height;
+    let pick = |n: usize, k: u32| ((hash01(seed, k, 3) * n as f32) as usize).min(n - 1);
+    let (wr, wg, wb) = WALL_COLOURS[pick(WALL_COLOURS.len(), 1)];
+    let (rr, rg, rb) = ROOF_COLOURS[pick(ROOF_COLOURS.len(), 2)];
+
+    for (k, ring) in b.rings.iter().enumerate() {
+        let ccw = ring_area(ring) > 0.0;
+        let is_hole = k > 0;
+        let n = ring.len();
+        for i in 0..n {
+            let (a, c) = (ring[i], ring[(i + 1) % n]);
+            let d = Vec2::new(c[0] - a[0], c[1] - a[1]);
+            if d.length_squared() < 1e-6 {
+                continue;
+            }
+            let d = d.normalize();
+            // Right of the edge direction in (x, z); outward for a CCW outer ring.
+            let right = Vec3::new(-d.y, 0.0, d.x) * -1.0;
+            let outward = if ccw != is_hole { right } else { -right };
+            m.push_quad(
+                [
+                    Vec3::new(a[0], bottom, a[1]),
+                    Vec3::new(c[0], bottom, c[1]),
+                    Vec3::new(c[0], top, c[1]),
+                    Vec3::new(a[0], top, a[1]),
+                ],
+                outward,
+            );
+        }
+    }
+    m.fill_color(srgb(wr, wg, wb));
+
+    let base = m.positions.len() as u32;
+    for p in b.rings.iter().flatten() {
+        m.push_vertex(Vec3::new(p[0], top, p[1]), Vec3::Y, Vec2::new(p[0], p[1]));
+    }
+    for t in b.roof.as_chunks::<3>().0 {
+        m.tri(base + t[0], base + t[1], base + t[2], Vec3::Y);
+    }
+    m.fill_color(srgb(rr, rg, rb));
+    m
+}
+
+/// Points along a polyline at most `step` apart, keeping the original vertices.
+fn densify(points: &[[f32; 2]], step: f32) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for w in points.windows(2) {
+        let (a, b) = (Vec2::from_array(w[0]), Vec2::from_array(w[1]));
+        let n = ((a.distance(b) / step).ceil() as usize).max(1);
+        for k in 0..n {
+            out.push(a.lerp(b, k as f32 / n as f32));
+        }
+    }
+    if let Some(last) = points.last() {
+        out.push(Vec2::from_array(*last));
+    }
+    out
+}
+
+/// Road ribbon draped on the terrain.
+pub fn road_data(road: &Road, terrain: &Terrain) -> MeshData {
+    let mut m = MeshData::default();
+    let pts = densify(&road.points, ROAD_STEP);
+    if pts.len() < 2 {
+        return m;
+    }
+    let half = road.width / 2.0;
+    let n = pts.len();
+    for i in 0..n {
+        let dir = (pts[(i + 1).min(n - 1)] - pts[i.saturating_sub(1)]).normalize_or_zero();
+        let side = Vec2::new(-dir.y, dir.x) * half;
+        for (k, p) in [pts[i] - side, pts[i] + side].into_iter().enumerate() {
+            let y = terrain.height_at(p.x, p.y) + ROAD_LIFT;
+            m.push_vertex(
+                Vec3::new(p.x, y, p.y),
+                Vec3::Y,
+                Vec2::new(k as f32, i as f32),
+            );
+        }
+    }
+    for i in 0..(n - 1) as u32 {
+        let (a, b, c, d) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
+        m.tri(a, c, b, Vec3::Y);
+        m.tri(b, c, d, Vec3::Y);
+    }
+    let shade = if road.width <= 2.5 { 0.45 } else { 0.16 };
+    m.fill_color(srgb(shade, shade, shade * 1.05));
+    m
+}
+
+/// Platform slab beside the track, with a shelter and a blank name board at mid-length.
+pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
+    let mut m = MeshData::default();
+    let (s0, s1) = (p.s0.max(0.0), p.s1.min(track.length()));
+    if s1 - s0 < 1.0 {
+        return m;
+    }
+    let n = ((s1 - s0) / PLATFORM_STEP).ceil() as usize;
+    let lift = RAIL_TOP + PLATFORM_HEIGHT;
+    let at = |s: f32, lateral: f32, up: f32| {
+        track.position(s) + track.right(s) * (lateral * p.side) + Vec3::Y * up
+    };
+    let towards_track = |s: f32| -track.right(s) * p.side;
+    for k in 0..n {
+        let (a, b) = (
+            s0 + (s1 - s0) * k as f32 / n as f32,
+            s0 + (s1 - s0) * (k + 1) as f32 / n as f32,
+        );
+        let top = [
+            at(a, p.inner, lift),
+            at(b, p.inner, lift),
+            at(b, p.outer, lift),
+            at(a, p.outer, lift),
+        ];
+        m.push_quad(top, Vec3::Y);
+        // Edge facing the track, and the back face down to the ground.
+        m.push_quad(
+            [at(a, p.inner, -0.3), at(b, p.inner, -0.3), top[1], top[0]],
+            towards_track((a + b) / 2.0),
+        );
+        m.push_quad(
+            [at(a, p.outer, -1.0), at(b, p.outer, -1.0), top[2], top[3]],
+            -towards_track((a + b) / 2.0),
+        );
+    }
+    for (s, sign) in [(s0, -1.0), (s1, 1.0)] {
+        m.push_quad(
+            [
+                at(s, p.inner, -0.3),
+                at(s, p.outer, -1.0),
+                at(s, p.outer, lift),
+                at(s, p.inner, lift),
+            ],
+            track.tangent(s) * sign,
+        );
+    }
+    m.fill_color(srgb(0.62, 0.61, 0.58));
+
+    // Shelter: four posts and a roof, set back from the edge.
+    let mid = (s0 + s1) / 2.0;
+    let width = (p.outer - p.inner).min(6.0);
+    let (l0, l1) = (p.inner + 1.5, p.inner + (width - 0.5).max(2.5));
+    let t = track.tangent(mid);
+    let axes = [
+        track.right(mid),
+        Vec3::Y,
+        Vec3::new(t.x, 0.0, t.z).normalize(),
+    ];
+    for ds in [-4.0, 4.0] {
+        for l in [l0, l1] {
+            let base = at(mid + ds, l, lift);
+            m.push_beam(base, base + Vec3::Y * 2.6, 0.12, 0.12);
+        }
+    }
+    let roof_centre = at(mid, (l0 + l1) / 2.0, lift + 2.7);
+    m.push_oriented_box(
+        roof_centre,
+        axes,
+        Vec3::new((l1 - l0) / 2.0 + 0.4, 0.1, 4.6),
+    );
+    // Name board on two posts beyond the shelter.
+    for ds in [7.0, 9.4] {
+        let base = at(mid + ds, l0, lift);
+        m.push_beam(base, base + Vec3::Y * 2.4, 0.08, 0.08);
+    }
+    m.push_oriented_box(
+        at(mid + 8.2, l0, lift + 2.2),
+        axes,
+        Vec3::new(0.05, 0.3, 1.5),
+    );
+    m.fill_color(srgb(0.20, 0.30, 0.45));
+    m
+}
+
+/// Cone around +Y from `base` with smooth-ish side normals.
+fn push_cone(m: &mut MeshData, base: Vec3, radius: f32, height: f32, segments: u32) {
+    let tip = base + Vec3::Y * height;
+    let slope = radius / height;
+    for i in 0..segments {
+        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
+        let (d0, d1) = (
+            Vec3::new(a0.cos(), 0.0, a0.sin()),
+            Vec3::new(a1.cos(), 0.0, a1.sin()),
+        );
+        let n0 = (d0 + Vec3::Y * slope).normalize();
+        let n1 = (d1 + Vec3::Y * slope).normalize();
+        let nm = (n0 + n1).normalize();
+        let i0 = m.push_vertex(base + d0 * radius, n0, Vec2::ZERO);
+        let i1 = m.push_vertex(base + d1 * radius, n1, Vec2::X);
+        let i2 = m.push_vertex(tip, nm, Vec2::Y);
+        m.tri(i0, i1, i2, nm);
+        // Underside.
+        let j0 = m.push_vertex(base + d0 * radius, Vec3::NEG_Y, Vec2::ZERO);
+        let j1 = m.push_vertex(base + d1 * radius, Vec3::NEG_Y, Vec2::X);
+        let j2 = m.push_vertex(base, Vec3::NEG_Y, Vec2::Y);
+        m.tri(j0, j1, j2, Vec3::NEG_Y);
+    }
+}
+
+/// Tree model `kind` (0 conifer, 1 broadleaf, 2 round), 10 m tall, base at the origin.
+pub fn tree_data(kind: usize) -> MeshData {
+    let mut m = MeshData::default();
+    let trunk_h = if kind == 0 { 2.0 } else { 3.5 };
+    m.push_cylinder(
+        Vec3::Y * ((trunk_h + 0.6) / 2.0 - 0.3),
+        Vec3::Y,
+        0.22,
+        trunk_h + 0.6,
+        8,
+    );
+    m.fill_color(srgb(0.30, 0.22, 0.15));
+    match kind {
+        0 => {
+            for (y, r, h) in [(1.5, 2.6, 4.5), (4.0, 2.0, 4.0), (6.3, 1.3, 3.7)] {
+                push_cone(&mut m, Vec3::Y * y, r, h, 10);
+            }
+            m.fill_color(srgb(0.07, 0.20, 0.08));
+        }
+        1 => {
+            // Two stacked spindles make a rough oval crown.
+            push_cone(&mut m, Vec3::Y * 5.5, 3.2, 4.5, 9);
+            push_cone(&mut m, Vec3::Y * 5.5, 3.2, -3.0, 9);
+            m.fill_color(srgb(0.16, 0.32, 0.09));
+        }
+        _ => {
+            push_cone(&mut m, Vec3::Y * 6.0, 3.6, 4.0, 9);
+            push_cone(&mut m, Vec3::Y * 6.0, 3.6, -3.2, 9);
+            m.fill_color(srgb(0.20, 0.36, 0.12));
+        }
+    }
+    m
+}
+
+/// Coarse raster of roof heights, for line-of-sight checks (the trackside camera).
+#[derive(Resource, Debug)]
+pub struct Skyline {
+    x0: f32,
+    z0: f32,
+    cell: f32,
+    cols: usize,
+    rows: usize,
+    top: Vec<f32>,
+}
+
+/// Even-odd point-in-polygon test on an (x, z) ring.
+fn inside(ring: &[[f32; 2]], x: f32, z: f32) -> bool {
+    let mut odd = false;
+    let n = ring.len();
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + n - 1) % n]);
+        if (a[1] > z) != (b[1] > z) && x < (b[0] - a[0]) * (z - a[1]) / (b[1] - a[1]) + a[0] {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+impl Skyline {
+    pub fn from_buildings(buildings: &[Building], cell: f32) -> Self {
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for p in buildings.iter().flat_map(|b| &b.rings[0]) {
+            lo = lo.min(Vec2::from_array(*p));
+            hi = hi.max(Vec2::from_array(*p));
+        }
+        if buildings.is_empty() {
+            (lo, hi) = (Vec2::ZERO, Vec2::splat(cell));
+        }
+        let cols = ((hi.x - lo.x) / cell).ceil() as usize + 1;
+        let rows = ((hi.y - lo.y) / cell).ceil() as usize + 1;
+        let mut top = vec![f32::MIN; cols * rows];
+        for b in buildings {
+            let ring = &b.rings[0];
+            let (mut blo, mut bhi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+            for p in ring {
+                blo = blo.min(Vec2::from_array(*p));
+                bhi = bhi.max(Vec2::from_array(*p));
+            }
+            let c0 = ((blo.x - lo.x) / cell).floor() as usize;
+            let c1 = ((bhi.x - lo.x) / cell).ceil() as usize;
+            let r0 = ((blo.y - lo.y) / cell).floor() as usize;
+            let r1 = ((bhi.y - lo.y) / cell).ceil() as usize;
+            let roof = b.base + b.height;
+            for r in r0..=r1.min(rows - 1) {
+                for c in c0..=c1.min(cols - 1) {
+                    let (x, z) = (lo.x + c as f32 * cell, lo.y + r as f32 * cell);
+                    if inside(ring, x, z) {
+                        let t = &mut top[r * cols + c];
+                        *t = t.max(roof);
+                    }
+                }
+            }
+        }
+        Self {
+            x0: lo.x,
+            z0: lo.y,
+            cell,
+            cols,
+            rows,
+            top,
+        }
+    }
+
+    /// Roof height at (x, z), or `f32::MIN` where there is no building.
+    pub fn top_at(&self, x: f32, z: f32) -> f32 {
+        let c = ((x - self.x0) / self.cell).round();
+        let r = ((z - self.z0) / self.cell).round();
+        if c < 0.0 || r < 0.0 || c as usize >= self.cols || r as usize >= self.rows {
+            return f32::MIN;
+        }
+        self.top[r as usize * self.cols + c as usize]
+    }
+
+    /// Highest roof along the straight line from `a` to `b` that rises above the line,
+    /// or `None` if the view is clear.
+    pub fn obstruction(&self, a: Vec3, b: Vec3) -> Option<f32> {
+        let steps = (a.distance(b) / (self.cell / 2.0)).ceil().max(1.0) as usize;
+        (0..=steps)
+            .map(|i| a.lerp(b, i as f32 / steps as f32))
+            .filter_map(|p| {
+                let top = self.top_at(p.x, p.z);
+                (top > p.y).then_some(top)
+            })
+            .reduce(f32::max)
+    }
+}
+
+/// Buildings and roads merged per chunk.
+fn merge_by_chunk<'a, T: 'a>(
+    items: impl Iterator<Item = (usize, &'a T)>,
+    key: impl Fn(&T) -> (i32, i32),
+    build: impl Fn(usize, &T) -> MeshData,
+) -> Vec<MeshData> {
+    let mut chunks: HashMap<(i32, i32), MeshData> = HashMap::new();
+    for (i, item) in items {
+        let data = build(i, item);
+        if !data.positions.is_empty() {
+            chunks.entry(key(item)).or_default().append(data);
+        }
+    }
+    chunks.into_values().collect()
+}
+
+pub fn building_chunks(buildings: &[Building]) -> Vec<MeshData> {
+    merge_by_chunk(
+        buildings.iter().enumerate(),
+        |b| {
+            let p = b.rings[0][0];
+            chunk_key(p[0], p[1])
+        },
+        |i, b| building_data(b, i as u32),
+    )
+}
+
+pub fn road_chunks(roads: &[Road], terrain: &Terrain) -> Vec<MeshData> {
+    merge_by_chunk(
+        roads.iter().enumerate(),
+        |r| chunk_key(r.points[0][0], r.points[0][1]),
+        |_, r| road_data(r, terrain),
+    )
+}
+
+pub fn spawn_scenery(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    features: &Features,
+    route: &Route,
+    track: &Track,
+    terrain: &Terrain,
+) {
+    let painted = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.85,
+        ..default()
+    });
+    let road_mat = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.9,
+        depth_bias: 50.0,
+        ..default()
+    });
+    let water_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.10, 0.22, 0.30),
+        perceptual_roughness: 0.08,
+        reflectance: 0.6,
+        depth_bias: 20.0,
+        ..default()
+    });
+    let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
+        commands.spawn((
+            Mesh3d(meshes.add(m.into_mesh())),
+            MeshMaterial3d(mat.clone()),
+        ));
+    };
+
+    // Sea: one plane at sea level over the whole terrain.
+    let (lo, hi) = terrain.extent();
+    let mut sea = MeshData::default();
+    sea.push_quad(
+        [
+            Vec3::new(lo.x, 0.0, lo.y),
+            Vec3::new(hi.x, 0.0, lo.y),
+            Vec3::new(hi.x, 0.0, hi.y),
+            Vec3::new(lo.x, 0.0, hi.y),
+        ],
+        Vec3::Y,
+    );
+    spawn(sea, &water_mat);
+    for lake in &features.water {
+        spawn(lake_data(lake), &water_mat);
+    }
+    for chunk in building_chunks(&features.buildings) {
+        spawn(chunk, &painted);
+    }
+    for chunk in road_chunks(&features.roads, terrain) {
+        spawn(chunk, &road_mat);
+    }
+    for p in &route.platforms {
+        spawn(platform_data(p, track), &painted);
+    }
+
+    let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)
+        .map(|k| meshes.add(tree_data(k).into_mesh()))
+        .collect();
+    for (i, t) in features.trees.iter().enumerate() {
+        let [x, z, y, h, kind] = *t;
+        let yaw = hash01(i as u32, 5, 9) * std::f32::consts::TAU;
+        commands.spawn((
+            Mesh3d(tree_meshes[(kind as usize).min(TREE_KINDS - 1)].clone()),
+            MeshMaterial3d(painted.clone()),
+            Transform::from_xyz(x, y - 0.2, z)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(Vec3::splat(h / TREE_MODEL_HEIGHT)),
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh_data::test_util::assert_valid;
+
+    fn square(cw: bool) -> Vec<[f32; 2]> {
+        let mut r = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        if cw {
+            r.reverse();
+        }
+        r
+    }
+
+    fn flat() -> Terrain {
+        Terrain::new(50, 50, 4.0, -100.0, -100.0, vec![2.0; 2500])
+    }
+
+    #[test]
+    fn building_walls_face_outwards_for_either_winding() {
+        for cw in [false, true] {
+            let b = Building {
+                rings: vec![square(cw)],
+                roof: vec![0, 1, 2, 0, 2, 3],
+                base: 3.0,
+                height: 9.0,
+            };
+            let m = building_data(&b, 1);
+            assert_valid(&m, "building");
+            assert_eq!(m.colors.len(), m.positions.len());
+            let centre = Vec3::new(5.0, 0.0, 5.0);
+            // Every wall normal points away from the centre.
+            for (p, n) in m.positions.iter().zip(&m.normals) {
+                let (p, n) = (Vec3::from_array(*p), Vec3::from_array(*n));
+                if n.y.abs() < 0.5 {
+                    let out = Vec3::new(p.x - centre.x, 0.0, p.z - centre.z);
+                    assert!(out.dot(n) > 0.0, "cw={cw} p={p} n={n}");
+                }
+            }
+            let (lo, hi) = m.bounds();
+            assert!((lo.y - (3.0 - WALL_FOOTING)).abs() < 1e-4 && (hi.y - 12.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn courtyard_walls_face_into_the_hole() {
+        let hole = vec![[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0]];
+        let b = Building {
+            rings: vec![square(false), hole],
+            roof: vec![],
+            base: 0.0,
+            height: 5.0,
+        };
+        let m = building_data(&b, 2);
+        let centre = Vec3::new(5.0, 0.0, 5.0);
+        for (p, n) in m.positions.iter().zip(&m.normals) {
+            let (p, n) = (Vec3::from_array(*p), Vec3::from_array(*n));
+            let to_centre = Vec3::new(centre.x - p.x, 0.0, centre.z - p.z);
+            let inner = (p.x - 5.0).abs() <= 1.01 && (p.z - 5.0).abs() <= 1.01;
+            if inner && n.y.abs() < 0.5 {
+                assert!(to_centre.dot(n) > 0.0, "p={p} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn skyline_sees_buildings_in_the_way() {
+        let b = Building {
+            rings: vec![square(false)],
+            roof: vec![],
+            base: 2.0,
+            height: 10.0,
+        };
+        let sky = Skyline::from_buildings(&[b], 1.0);
+        assert_eq!(sky.top_at(5.0, 5.0), 12.0);
+        assert_eq!(sky.top_at(-20.0, 5.0), f32::MIN);
+        // Through the building at eye height: blocked; well above the roof: clear.
+        let (a, b) = (Vec3::new(-10.0, 3.0, 5.0), Vec3::new(20.0, 3.0, 5.0));
+        assert_eq!(sky.obstruction(a, b), Some(12.0));
+        assert_eq!(
+            sky.obstruction(a + Vec3::Y * 10.0, b + Vec3::Y * 10.0),
+            None
+        );
+        // Past the side of it: clear.
+        let (a, b) = (Vec3::new(-10.0, 3.0, 20.0), Vec3::new(20.0, 3.0, 20.0));
+        assert_eq!(sky.obstruction(a, b), None);
+    }
+
+    #[test]
+    fn roads_are_draped_and_valid() {
+        let road = Road {
+            width: 6.0,
+            points: vec![[0.0, 0.0], [30.0, 0.0], [40.0, 20.0]],
+        };
+        let m = road_data(&road, &flat());
+        assert_valid(&m, "road");
+        assert!(
+            m.positions
+                .iter()
+                .all(|p| (p[1] - (2.0 + ROAD_LIFT)).abs() < 1e-4)
+        );
+        // Width preserved on the straight part.
+        let (a, b) = (
+            Vec3::from_array(m.positions[0]),
+            Vec3::from_array(m.positions[1]),
+        );
+        assert!((a.distance(b) - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lakes_face_up() {
+        let lake = Lake {
+            y: 12.0,
+            vertices: square(true),
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let m = lake_data(&lake);
+        assert_valid(&m, "lake");
+    }
+
+    #[test]
+    fn platform_and_trees_are_valid() {
+        let track = Track::open_line(&[
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, -200.0),
+            Vec3::new(20.0, 0.0, -400.0),
+        ]);
+        let p = Platform {
+            s0: 50.0,
+            s1: 250.0,
+            side: -1.0,
+            inner: 1.7,
+            outer: 8.0,
+        };
+        let m = platform_data(&p, &track);
+        assert_valid(&m, "platform");
+        // Top at platform height, on the left of the track.
+        let (lo, hi) = m.bounds();
+        assert!(hi.y > RAIL_TOP + PLATFORM_HEIGHT && lo.x < -1.6);
+        for k in 0..TREE_KINDS {
+            let t = tree_data(k);
+            assert_valid(&t, "tree");
+            let (lo, hi) = t.bounds();
+            assert!(
+                hi.y > 8.0 && hi.y <= TREE_MODEL_HEIGHT + 0.5 && lo.y > -0.5,
+                "kind {k}"
+            );
+        }
+    }
+}

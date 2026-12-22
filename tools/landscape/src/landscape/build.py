@@ -1,0 +1,202 @@
+"""Builds assets/stavanger_mariero/ from OpenStreetMap and Kartverket data."""
+
+import datetime as dt
+import json
+from pathlib import Path
+
+import numpy as np
+from shapely.geometry import LineString, Polygon, box
+
+from . import features, fetch, route
+from .geo import Frame, to_utm, to_wgs
+from .terrain import Grid, carve, fill_sea
+
+OUT = Path(__file__).resolve().parents[4] / "assets" / "stavanger_mariero"
+RAIL_BBOX = (58.920, 5.720, 58.972, 5.770)  # south, west, north, east
+CELL = 4.0
+MARGIN = 1500.0
+NEAR = 600.0  # buildings and roads within this distance of the line
+CTRL_STEP = 20.0
+BEYOND_MARIERO = 250.0
+MAX_GRADE = 0.025
+PROFILE_WINDOW = 200.0
+CARVE_INNER, CARVE_OUTER, BED_DROP = 5.0, 22.0, 0.03
+STRUCTURE_MARGIN = 20.0
+
+
+def _bbox(b):
+    return f"{b[0]},{b[1]},{b[2]},{b[3]}"
+
+
+def _merge(ranges):
+    out = []
+    for a, b in sorted(ranges):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def build() -> None:
+    rail = fetch.overpass(
+        "rail",
+        f'[out:json][timeout:120];(way["railway"~"^(rail|platform)$"]({_bbox(RAIL_BBOX)});'
+        f'node["railway"~"^(station|halt|buffer_stop)$"]({_bbox(RAIL_BBOX)}););out body geom;',
+    )
+    coords, adj = route.rail_graph(rail, to_utm)
+    nodes = [e for e in rail["elements"] if e["type"] == "node"]
+    stations = [(e["tags"]["name"], to_utm(e["lon"], e["lat"])) for e in nodes
+                if e["tags"].get("railway") in ("station", "halt") and "name" in e["tags"]]
+    stavanger = next(p for n, p in stations if n.startswith("Stavanger"))
+    buffers = [to_utm(e["lon"], e["lat"]) for e in nodes if e["tags"].get("railway") == "buffer_stop"]
+    buffer_pt = min(buffers, key=lambda p: (p[0] - stavanger[0]) ** 2 + (p[1] - stavanger[1]) ** 2)
+    start = route.nearest_node(coords, *buffer_pt)
+    # Any main-line node well south of Mariero will do (either of the two tracks).
+    mariero = next(p for n, p in stations if n == "Mariero")
+    goal = {k for k, (_, n) in coords.items() if n < mariero[1] - 2 * BEYOND_MARIERO}
+    path = route.shortest_path(adj, start, goal, coords)
+
+    frame = Frame(*coords[start])
+    raw = np.array([frame.to_local(*coords[n]) for n, _ in path])
+    fine = route.smooth(route.resample(raw, 2.0), 10)
+    ctrl = route.resample(fine, CTRL_STEP)
+    dense = route.catmull_rom_open(ctrl)
+    s2 = route.chainage(dense)
+
+    # Cut the line a little beyond Mariero.
+    s_mar, _, _ = route.project(dense, s2, frame.to_local(*mariero))
+    keep = s2[:: route.SAMPLES_PER_SEGMENT] <= s_mar + BEYOND_MARIERO
+    ctrl = ctrl[: int(keep.sum())]
+
+    # Terrain grid around the line.
+    lo = ctrl.min(0) - MARGIN
+    hi = ctrl.max(0) + MARGIN
+    cols = int(np.ceil((hi[0] - lo[0]) / CELL))
+    rows = int(np.ceil((hi[1] - lo[1]) / CELL))
+    e_min = frame.e0 + lo[0]
+    n_max = frame.n0 - lo[1]
+    n_min = n_max - rows * CELL
+    h = fill_sea(fetch.dtm(e_min, n_min, cols, rows, CELL))
+    grid = Grid(h, lo[0] + CELL / 2, lo[1] + CELL / 2, CELL)
+
+    # Structures (bridges, tunnels) as chainage ranges on the smoothed line.
+    dense = route.catmull_rom_open(ctrl)
+    s2 = route.chainage(dense)
+    ranges = []
+    for (a, _), (b, kind) in zip(path, path[1:]):
+        if kind:
+            sa, _, _ = route.project(dense, s2, frame.to_local(*coords[a]))
+            sb, _, _ = route.project(dense, s2, frame.to_local(*coords[b]))
+            ranges.append((kind, min(sa, sb), max(sa, sb)))
+    structures = []
+    for kind in ("tunnel", "bridge"):
+        for a, b in _merge([(a, b) for k, a, b in ranges if k == kind]):
+            if b - a > 1:
+                structures.append({"kind": kind, "s0": round(a, 1), "s1": round(b, 1)})
+
+    # Vertical profile at the control points.
+    cs = s2[:: route.SAMPLES_PER_SEGMENT]
+    mask = np.zeros(len(ctrl), bool)
+    for st in structures:
+        mask |= (cs >= st["s0"] - STRUCTURE_MARGIN) & (cs <= st["s1"] + STRUCTURE_MARGIN)
+    ground = grid.sample(ctrl[:, 0], ctrl[:, 1])
+    y = route.profile(cs, ground, mask, PROFILE_WINDOW, MAX_GRADE)
+    ctrl3 = np.stack([ctrl[:, 0], y, ctrl[:, 1]], axis=1)
+    dense3 = route.catmull_rom_open(ctrl3)
+    s3 = route.chainage(dense3)
+    dense_xz = dense3[:, [0, 2]]
+    scale = s3[-1] / s2[-1]
+    for st in structures:
+        st["s0"], st["s1"] = round(st["s0"] * scale, 1), round(st["s1"] * scale, 1)
+
+    # Bridges keep the ground below them. Tunnels are opened up as cuttings: the one at
+    # Stavanger S would otherwise hide the train at the start (user decision).
+    bridges = [(st["s0"], st["s1"]) for st in structures if st["kind"] == "bridge"]
+    grid = carve(grid, dense_xz, s3, dense3[:, 1], bridges, CARVE_INNER, CARVE_OUTER, BED_DROP)
+
+    station_list = []
+    for name, p in stations:
+        s, d, _ = route.project(dense_xz, s3, frame.to_local(*p))
+        if d < 60 and 0 <= s <= s3[-1]:
+            station_list.append({"name": name, "s": round(s, 1)})
+    station_list.sort(key=lambda st: st["s"])
+
+    platforms = []
+    for tags, poly in features.polygons(rail, frame, to_utm, lambda t: t.get("railway") == "platform"):
+        pts = np.asarray(poly.exterior.coords)
+        proj = [route.project(dense_xz, s3, p) for p in pts]
+        dists = np.array([d for _, d, _ in proj])
+        if dists.min() > 6.0:
+            continue  # serves another track
+        sides = [side for _, d, side in proj]
+        side = 1.0 if np.mean(sides) > 0 else -1.0
+        inner = max(1.65, float(dists.min()))
+        platforms.append({
+            "s0": round(min(s for s, _, _ in proj), 1),
+            "s1": round(max(s for s, _, _ in proj), 1),
+            "side": side,
+            "inner": round(inner, 2),
+            "outer": round(float(min(dists.max(), inner + 12.0)), 2),
+        })
+
+    platforms = route.dedupe_platforms(platforms)
+
+    # Map features.
+    clip = box(lo[0], lo[1], hi[0], hi[1])
+    line = LineString(dense_xz)
+    near = line.buffer(NEAR)
+    w, s_ = to_wgs(e_min, n_min)
+    e_, n_ = to_wgs(e_min + cols * CELL, n_max)
+    fb = _bbox((s_, w, n_, e_))
+    q = lambda body: f"[out:json][timeout:240];({body});out body geom;"
+    water_osm = fetch.overpass("water", q(f'way["natural"="water"]({fb});relation["natural"="water"]({fb});'))
+    building_osm = fetch.overpass("buildings", q(f'way["building"]({fb});relation["building"]({fb});'))
+    road_osm = fetch.overpass("roads", q(f'way["highway"]({fb});'))
+    green_osm = fetch.overpass("green", q(
+        f'way["natural"="wood"]({fb});relation["natural"="wood"]({fb});'
+        f'way["landuse"~"^(forest|grass|meadow|village_green)$"]({fb});'
+        f'relation["landuse"="forest"]({fb});way["leisure"="park"]({fb});relation["leisure"="park"]({fb});'
+    ))
+    lakes = features.water(water_osm, frame, to_utm, grid, clip)
+    houses = features.buildings(building_osm, frame, to_utm, grid, near)
+    streets = features.roads(road_osm, frame, to_utm, near)
+    blockers = [line.buffer(8.0)] + [Polygon(b["rings"][0]).buffer(1.0) for b in houses]
+    blockers += features.road_blockers(streets)
+    forest = features.trees(green_osm, frame, to_utm, grid, clip, blockers)
+
+    # Write.
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "track.json").write_text(json.dumps({
+        "points": np.round(ctrl3, 3).tolist(),
+        "length": round(float(s3[-1]), 2),
+        "stations": station_list,
+        "platforms": platforms,
+        "structures": structures,
+    }, separators=(",", ":")))
+    offset = float(np.floor(grid.h.min()))
+    cm = np.round((grid.h - offset) * 100).clip(0, 65535).astype("<u2")
+    (OUT / "terrain.bin").write_bytes(cm.tobytes())
+    (OUT / "terrain.json").write_text(json.dumps({
+        "cols": cols, "rows": rows, "cell": CELL,
+        "x0": round(float(grid.x0), 3), "z0": round(float(grid.z0), 3),
+        "offset": offset, "scale": 0.01,
+    }, indent=2))
+    (OUT / "features.json").write_text(json.dumps({
+        "water": lakes, "buildings": houses, "roads": streets, "trees": forest,
+    }, separators=(",", ":")))
+    (OUT / "ATTRIBUTION.md").write_text(
+        "# Data sources\n\n"
+        "- Railway, stations, platforms, water, buildings, roads and green areas: "
+        "© OpenStreetMap contributors, available under the Open Database License (ODbL), "
+        "https://www.openstreetmap.org/copyright\n"
+        "- Terrain: digital terrain model (DTM) © Kartverket, CC BY 4.0, https://hoydedata.no\n\n"
+        f"Fetched and processed on {dt.date.today().isoformat()} by `tools/landscape`.\n"
+    )
+
+    print(f"route {s3[-1]:.0f} m, {len(ctrl3)} control points, "
+          f"height {y.min():.1f}..{y.max():.1f} m")
+    print("stations:", ", ".join(f"{st['name']} @ {st['s']:.0f} m" for st in station_list))
+    print(f"platforms {len(platforms)}, structures {structures}")
+    print(f"terrain {cols}x{rows} cells, {h.min():.1f}..{h.max():.1f} m")
+    print(f"lakes {len(lakes)}, buildings {len(houses)}, roads {len(streets)}, trees {len(forest)}")

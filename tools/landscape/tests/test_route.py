@@ -1,0 +1,92 @@
+import numpy as np
+
+from landscape import route
+from landscape.geo import Frame, to_utm, to_wgs
+
+
+def test_projection_round_trip():
+    lon, lat = 5.7322, 58.9666
+    e, n = to_utm(lon, lat)
+    lon2, lat2 = to_wgs(e, n)
+    assert abs(lon2 - lon) < 1e-8 and abs(lat2 - lat) < 1e-8
+    frame = Frame(e, n)
+    x, z = frame.to_local(e + 10, n + 20)  # 10 m east, 20 m north
+    assert (float(x), float(z)) == (10.0, -20.0)
+    e2, n2 = frame.to_utm(x, z)
+    assert abs(e2 - e - 10) < 1e-6 and abs(n2 - n - 20) < 1e-6
+
+
+def test_cap_grade_limits_slope_both_ways():
+    s = np.arange(0, 1000, 20.0)
+    y = np.where(s < 500, 0.0, 30.0)  # a 30 m step
+    out = route.cap_grade(y, np.diff(s), 0.025)
+    assert np.all(np.abs(np.diff(out)) <= 0.025 * 20 + 1e-9)
+
+
+def test_profile_bridges_structures_and_smooths():
+    s = np.arange(0, 2000, 20.0)
+    ground = np.full_like(s, 10.0)
+    structure = (s > 800) & (s < 1000)
+    ground[structure] = -5.0  # a valley under a bridge must not pull the line down
+    y = route.profile(s, ground, structure, 200.0, 0.025)
+    assert np.allclose(y, 10.0)
+
+
+def test_smoothing_moves_points_little_and_keeps_ends():
+    # A polyline with a sharp 90 degree corner, sampled every 2 m.
+    a = np.stack([np.arange(0, 400, 2.0), np.zeros(200)], 1)
+    b = np.stack([np.full(200, 400.0), np.arange(0, 400, 2.0)], 1)
+    raw = np.concatenate([a, b])
+    out = route.smooth(raw, 10)
+    assert np.allclose(out[0], raw[0]) and np.allclose(out[-1], raw[-1])
+    # On real track (radius >= ~200 m) shifts are far smaller; even this corner stays near.
+    assert np.max(np.linalg.norm(out - raw, axis=1)) < 8.0
+    curve = np.stack([300 * np.cos(np.linspace(0, 1.5, 300)), 300 * np.sin(np.linspace(0, 1.5, 300))], 1)
+    assert np.max(np.linalg.norm(route.smooth(curve, 10) - curve, axis=1)) < 3.0
+
+
+def test_catmull_rom_passes_through_control_points():
+    ctrl = np.array([[0.0, 0.0], [20.0, 1.0], [40.0, 4.0], [60.0, 9.0]])
+    dense = route.catmull_rom_open(ctrl)
+    assert len(dense) == 3 * route.SAMPLES_PER_SEGMENT + 1
+    assert np.allclose(dense[:: route.SAMPLES_PER_SEGMENT], ctrl)
+
+
+def test_project_gives_chainage_distance_and_side():
+    dense = np.array([[0.0, 0.0], [0.0, -100.0]])  # heading north (-z)
+    s = route.chainage(dense)
+    ch, d, side = route.project(dense, s, (3.0, -40.0))  # east of the line = right
+    assert abs(ch - 40) < 1e-9 and abs(d - 3) < 1e-9 and side == 1.0
+    assert route.project(dense, s, (-3.0, -40.0))[2] == -1.0
+
+
+def test_dedupe_platforms_keeps_nearest_edge():
+    p = lambda s0, s1, side, inner: {"s0": s0, "s1": s1, "side": side, "inner": inner, "outer": inner + 8}
+    out = route.dedupe_platforms([p(0, 200, -1, 3.8), p(0, 210, -1, 1.9), p(0, 200, 1, 1.7), p(500, 600, -1, 4.0)])
+    assert sorted((q["side"], q["inner"]) for q in out) == [(-1, 1.9), (-1, 4.0), (1, 1.7)]
+
+
+def test_shortest_path_follows_graph():
+    adj = {1: [(2, 1.0, None), (3, 5.0, None)], 2: [(1, 1.0, None), (3, 1.0, "bridge")], 3: [(1, 5.0, None), (2, 1.0, "bridge")]}
+    assert route.shortest_path(adj, 1, 3) == [(1, None), (2, None), (3, "bridge")]
+
+
+def test_shortest_path_cannot_reverse_at_a_switch():
+    # Main line 1-2-3-4 east; a short spur from 2 back west to 5, which joins 4 via a long
+    # detour 5-6-4. Undirected, 1-2-5-... is never shorter here, so instead check that a
+    # U-turn shortcut is refused: goal 7 hangs off 2 pointing back west.
+    coords = {1: (0, 0), 2: (100, 0), 3: (200, 0), 7: (10, 5), 8: (400, 5), 9: (310, 0)}
+    adj = {}
+    def link(a, b):
+        d = ((coords[a][0] - coords[b][0]) ** 2 + (coords[a][1] - coords[b][1]) ** 2) ** 0.5
+        adj.setdefault(a, []).append((b, d, None))
+        adj.setdefault(b, []).append((a, d, None))
+    for a, b in [(1, 2), (2, 3), (2, 7), (3, 9), (9, 8)]:
+        link(a, b)
+    # Undirected: 1 -> 2 -> 7 (a sharp reversal at 2).
+    assert [n for n, _ in route.shortest_path(adj, 1, 7)] == [1, 2, 7]
+    # Direction aware: no way to reach 7 without reversing.
+    import pytest
+    with pytest.raises(ValueError):
+        route.shortest_path(adj, 1, 7, coords)
+    assert [n for n, _ in route.shortest_path(adj, 1, 8, coords)] == [1, 2, 3, 9, 8]
