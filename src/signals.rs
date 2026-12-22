@@ -208,7 +208,7 @@ pub struct SignalEvents {
 }
 
 /// What every signal shows now, by index in [`SIGNALS`].
-#[derive(Resource, Debug, Default, PartialEq)]
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct Signals {
     pub main: [MainAspect; SIGNALS.len()],
     /// The distant signal of each main signal; dark where there is none.

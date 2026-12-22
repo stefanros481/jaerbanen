@@ -48,6 +48,7 @@ fn main() {
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
+        .init_resource::<service::LastDeparture>()
         .add_plugins((devshot::plugin, sound::plugin))
         .add_systems(
             Startup,

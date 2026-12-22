@@ -362,7 +362,7 @@ pub fn prompt_text(
             )),
             Notice::Missed(i) => (
                 format!(
-                    "MISSED {}",
+                    "MISSED {}   Backspace: last station",
                     ascii_name(&service.stops[i].name).to_uppercase()
                 ),
                 RED,
@@ -387,7 +387,10 @@ pub fn prompt_text(
             ))
         }
         Phase::Finished => info(String::new()),
-        Phase::Failed => ("HIT THE BUFFER STOP   Backspace: restart".to_string(), RED),
+        Phase::Failed => (
+            "HIT THE BUFFER STOP   Backspace: last station   Shift+Backspace: restart".to_string(),
+            RED,
+        ),
         _ if service.holds_train() && wants_to_go => {
             alert("DOORS OPEN - traction locked".to_string())
         }
@@ -460,7 +463,7 @@ pub fn results_text(service: &Service) -> String {
     let (points, max) = service.total();
     let n = stars(points, max);
     out += &format!(
-        "\nTOTAL {points} / {max}   [{}{}]\n\nEnter: {} run   Backspace: again   Esc: quit",
+        "\nTOTAL {points} / {max}   [{}{}]\n\nEnter: {} run   Backspace: last stop again\nShift+Backspace: whole run again   Esc: quit",
         "*".repeat(n),
         "-".repeat(3 - n),
         match service.leg {

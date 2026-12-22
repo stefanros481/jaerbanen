@@ -212,7 +212,7 @@ pub fn is_speeding(speed: f32, limit: f32) -> bool {
 }
 
 /// How smoothly the train is being driven to the next stop.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Ride {
     /// Recent (dt, deceleration), covering `FINAL_WINDOW`.
     window: VecDeque<(f32, f32)>,
@@ -268,7 +268,7 @@ pub struct ServiceInput {
     pub emergency: bool,
 }
 
-#[derive(Resource, Debug)]
+#[derive(Resource, Clone, Debug)]
 pub struct Service {
     pub section: Section,
     pub leg: Leg,
@@ -587,6 +587,18 @@ impl Service {
     }
 }
 
+/// Everything as it was when the train last left a station, for another try from there.
+#[derive(Resource, Default)]
+pub struct LastDeparture(Option<Departure>);
+
+struct Departure {
+    service: Service,
+    signals: Signals,
+    crowd: Option<Crowd>,
+    head_s: f32,
+    reverser_index: usize,
+}
+
 /// Advances the service and the signals by the step the train has just made, and lets a red
 /// signal brake the train.
 fn advance(
@@ -616,7 +628,8 @@ fn clock_seed() -> u32 {
         .map_or(0, |t| t.as_millis() as u32)
 }
 
-/// Reads the service keys (Q/E doors, Enter continue, Backspace restart) and advances the
+/// Reads the service keys (Q/E doors, Enter continue, Backspace back to the last station, with
+/// Shift to the start of the leg) and advances the
 /// service by the step the train has just made.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_service(
@@ -628,15 +641,40 @@ pub fn update_service(
     mut train: ResMut<Train>,
     mut controls: ResMut<Controls>,
     mut rig: ResMut<CameraRig>,
-    (track, timetable, crowd): (
+    (track, timetable, mut crowd, mut last): (
         Option<Res<Track>>,
         Option<ResMut<Timetable>>,
         Option<ResMut<Crowd>>,
+        ResMut<LastDeparture>,
     ),
 ) {
     let confirm = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
+    let whole_leg = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if keys.just_pressed(KeyCode::Backspace)
+        && !whole_leg
+        && let Some(departure) = &last.0
+    {
+        // The other train follows the clock, and so is back where it was too.
+        *service = departure.service.clone();
+        *signals = departure.signals.clone();
+        if let (Some(crowd), Some(before)) = (&mut crowd, &departure.crowd) {
+            **crowd = before.clone();
+        }
+        *train = Train {
+            head_s: departure.head_s,
+            speed: 0.0,
+        };
+        *controls = Controls {
+            reverser_index: departure.reverser_index,
+            ..default()
+        };
+        *step = Step::default();
+        rig.cut();
+        return;
+    }
     if keys.just_pressed(KeyCode::Backspace) {
         if let Some(fresh) = Service::new(&route, service.section, service.leg) {
+            last.0 = None;
             train.head_s = fresh.stop().head_s;
             train.speed = 0.0;
             *service = fresh;
@@ -658,6 +696,7 @@ pub fn update_service(
         if let Some(mut next) = Service::new(&route, service.section, service.leg.other()) {
             next.phase = Phase::Boarding;
             *service = next;
+            last.0 = None;
             let seed = clock_seed();
             *signals = Signals::new(Situations::draw(service.leg, seed));
             if let Some(mut timetable) = timetable {
@@ -676,6 +715,7 @@ pub fn update_service(
         confirm,
         emergency: controls.emergency,
     };
+    let closing = service.phase == Phase::Closing;
     advance(
         &mut service,
         &mut signals,
@@ -685,6 +725,15 @@ pub fn update_service(
         &train,
         &step,
     );
+    if closing && service.phase == Phase::Running {
+        last.0 = Some(Departure {
+            service: service.clone(),
+            signals: signals.clone(),
+            crowd: crowd.as_deref().cloned(),
+            head_s: train.head_s,
+            reverser_index: controls.reverser_index,
+        });
+    }
     if service.holds_train() {
         // The lever must not be set up in advance, or the train would jerk away.
         controls.throttle = 0.0;
@@ -1030,6 +1079,7 @@ mod tests {
         world.insert_resource(standing(start_head()));
         world.insert_resource(still(DT));
         world.init_resource::<Signals>();
+        world.init_resource::<LastDeparture>();
         world.init_resource::<Controls>();
         world.init_resource::<CameraRig>();
         let press = |world: &mut World, key: KeyCode| {
@@ -1076,6 +1126,98 @@ mod tests {
         // Restarting the return goes back to Mariero, not to Stavanger.
         press(&mut world, KeyCode::Backspace);
         assert!((world.resource::<Train>().head_s - 4166.65).abs() < 0.1);
+    }
+
+    #[test]
+    fn backspace_goes_back_to_the_last_departure_and_with_shift_to_the_start() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (track, route) = real();
+        let mut world = World::new();
+        // At Jåttåvågen on the way back, with a held signal ahead and doors about to close.
+        let mut service = Service::new(&route, Section::Whole, Leg::Return).unwrap();
+        (service.at, service.phase, service.doors) = (2, Phase::Closing, 0.0);
+        service.clock = service.stop().depart + 7.0;
+        for name in ["Gausel", "Jåttåvågen"] {
+            service.results.push(StopResult {
+                name: name.to_string(),
+                missed: false,
+                error_m: 1.0,
+                late: 3.0,
+                points: score(1.0, Some(0.3), 3.0, 0.0),
+            });
+        }
+        let start_s = service.stops[0].head_s;
+        let head_s = service.stop().head_s + 1.0;
+        world.insert_resource(Crowd::new(real_areas(), &service, &track, 4));
+        world.insert_resource(service);
+        world.insert_resource(route);
+        world.insert_resource(track);
+        world.insert_resource(Signals::new(Situation::Held(13)));
+        world.insert_resource(standing(head_s));
+        world.insert_resource(still(DT));
+        world.insert_resource(Controls {
+            reverser_index: 2,
+            ..default()
+        });
+        world.init_resource::<LastDeparture>();
+        world.init_resource::<CameraRig>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.run_system_once(update_service).unwrap();
+        let state = |world: &World| {
+            let s = world.resource::<Service>();
+            let crowd = world.resource::<Crowd>();
+            (
+                (s.clock, s.at, s.phase, s.total(), s.stop().arrive),
+                world.resource::<Signals>().clone(),
+                (
+                    world.resource::<Train>().head_s,
+                    world.resource::<Train>().speed,
+                ),
+                crowd
+                    .people
+                    .iter()
+                    .map(|p| (p.id, p.pos))
+                    .collect::<Vec<_>>(),
+                world.resource::<Controls>().reverser_index,
+            )
+        };
+        let left = state(&world);
+        assert_eq!((left.0.1, left.0.2), (3, Phase::Running));
+
+        // Past the distant signal and the red one, which delays, trips the brake and costs points.
+        for front in [6460.0, 6400.0, 5510.0, 5490.0] {
+            world.insert_resource(Train {
+                head_s: front + train_length(),
+                speed: -20.0,
+            });
+            world.run_system_once(update_service).unwrap();
+        }
+        world.resource_mut::<Crowd>().people.clear();
+        assert!(world.resource::<Controls>().emergency);
+        assert_ne!(state(&world), left);
+        let press = |world: &mut World, held: &[KeyCode]| {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            for key in held {
+                keys.press(*key);
+            }
+            world.insert_resource(keys);
+            world.run_system_once(update_service).unwrap();
+        };
+        // As often as one likes, also after a crash.
+        for _ in 0..2 {
+            press(&mut world, &[KeyCode::Backspace]);
+            assert_eq!(state(&world), left);
+            assert!(!world.resource::<Controls>().emergency);
+            assert_eq!(world.resource::<Service>().ride.penalty, 0.0);
+            world.resource_mut::<Service>().phase = Phase::Failed;
+        }
+        press(&mut world, &[KeyCode::ShiftLeft, KeyCode::Backspace]);
+        let service = world.resource::<Service>();
+        assert_eq!((service.at, service.results.len()), (0, 0));
+        assert_eq!(world.resource::<Train>().head_s, start_s);
+        // Nothing to go back to before the first departure.
+        press(&mut world, &[KeyCode::Backspace]);
+        assert_eq!(world.resource::<Service>().at, 0);
     }
 
     /// A player in the automated runs. The default one is careful.
@@ -1494,6 +1636,7 @@ mod tests {
         world.insert_resource(route);
         let held = Situation::Held(2);
         world.insert_resource(Signals::new(held));
+        world.init_resource::<LastDeparture>();
         world.insert_resource(standing(1890.0));
         world.insert_resource(still(DT));
         world.init_resource::<Controls>();
@@ -1677,6 +1820,7 @@ mod tests {
         world.insert_resource(standing(2000.0));
         world.insert_resource(still(DT));
         world.init_resource::<Signals>();
+        world.init_resource::<LastDeparture>();
         world.init_resource::<Controls>();
         world.init_resource::<CameraRig>();
         let press = |world: &mut World, key: KeyCode| {
