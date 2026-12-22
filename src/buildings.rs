@@ -1,15 +1,13 @@
 //! Buildings from the map: walls with a pitched roof, or a flat one with a low edge. The
 //! windows are a repeating texture that is multiplied by the colour of the wall.
 
-use bevy::asset::RenderAssetUsages;
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::Building;
 use crate::scenery::{chunk_key, merge_by_chunk, srgb};
 use crate::terrain::Terrain;
+use crate::textures::{Content, repeating_image};
 
 /// How far walls reach below the lowest ground point of a footprint (m).
 const WALL_FOOTING: f32 = 1.0;
@@ -286,49 +284,8 @@ fn window_tile() -> Vec<Vec3> {
         .collect()
 }
 
-/// A square image followed by all its smaller versions down to one pixel, as sRGB bytes.
-/// Each pixel is the average of four in linear light, so that all have the same brightness.
-fn mip_chain(mut pixels: Vec<Vec3>, mut size: usize) -> Vec<u8> {
-    let mut data = Vec::new();
-    loop {
-        for p in &pixels {
-            data.extend(Color::linear_rgb(p.x, p.y, p.z).to_srgba().to_u8_array());
-        }
-        if size == 1 {
-            return data;
-        }
-        let half = size / 2;
-        pixels = (0..half * half)
-            .map(|i| {
-                let k = i / half * 2 * size + i % half * 2;
-                (pixels[k] + pixels[k + 1] + pixels[k + size] + pixels[k + size + 1]) / 4.0
-            })
-            .collect();
-        size = half;
-    }
-}
-
-/// Bevy makes no smaller versions of generated images, and without them distant walls shimmer.
 fn window_texture() -> Image {
-    let mut image = Image::new_uninit(
-        Extent3d {
-            width: TILE as u32,
-            height: TILE as u32,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.data = Some(mip_chain(window_tile(), TILE));
-    image.texture_descriptor.mip_level_count = TILE.ilog2() + 1;
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        anisotropy_clamp: 8,
-        ..ImageSamplerDescriptor::linear()
-    });
-    image
+    repeating_image(window_tile(), TILE, Content::Colour)
 }
 
 pub fn building_chunks(buildings: &[Building], terrain: &Terrain) -> Vec<MeshData> {

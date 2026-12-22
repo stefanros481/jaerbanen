@@ -4,6 +4,7 @@ mod camera;
 mod controls;
 mod devshot;
 mod gradient_posts;
+mod ground_textures;
 mod hud;
 mod lineside;
 mod mesh_data;
@@ -20,6 +21,7 @@ mod sound;
 mod speed_boards;
 mod synth;
 mod terrain;
+mod textures;
 #[allow(dead_code)]
 mod track;
 mod track_mesh;
@@ -49,7 +51,7 @@ fn main() {
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
         .init_resource::<service::LastDeparture>()
-        .add_plugins((devshot::plugin, sound::plugin))
+        .add_plugins((devshot::plugin, sound::plugin, ground_textures::plugin))
         .add_systems(
             Startup,
             (
@@ -97,6 +99,7 @@ fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ground: ResMut<Assets<ground_textures::GroundMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
     let dir = Path::new(route::ASSET_DIR);
@@ -110,7 +113,14 @@ fn setup(
     });
     let (track, second) = match loaded {
         Ok((track, route, terrain, features)) => {
-            terrain::spawn_terrain(&mut commands, &mut meshes, &mut materials, &terrain, &track);
+            terrain::spawn_terrain(
+                &mut commands,
+                &mut meshes,
+                &mut ground,
+                &mut images,
+                &terrain,
+                &track,
+            );
             buildings::spawn_buildings(
                 &mut commands,
                 &mut meshes,
@@ -123,6 +133,7 @@ fn setup(
                 &mut commands,
                 &mut meshes,
                 &mut materials,
+                &mut images,
                 &features,
                 &route,
                 &track,

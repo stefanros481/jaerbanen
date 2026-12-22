@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 
 use crate::gradient_posts::{PostsData, post_points, posts_data};
+use crate::ground_textures::{
+    ASPHALT_TILE, PAVING_TILE, PLAIN, asphalt_material, paving_material, vary_colours,
+};
 use crate::lineside::{Spot, Surroundings, TREE_SPREAD, tree_hides};
 use crate::mesh_data::{MeshData, hash01};
 use crate::nearby::Nearby;
@@ -93,7 +96,7 @@ pub fn road_data(road: &Road, terrain: &Terrain) -> MeshData {
             let u = k as f32 / lanes as f32;
             let p = pts[i] + side * (u - 0.5);
             let y = terrain.height_at(p.x, p.y) + ROAD_LIFT;
-            m.push_vertex(Vec3::new(p.x, y, p.y), Vec3::Y, Vec2::new(u, i as f32));
+            m.push_vertex(Vec3::new(p.x, y, p.y), Vec3::Y, p / ASPHALT_TILE);
         }
     }
     let row = lanes + 1;
@@ -107,6 +110,7 @@ pub fn road_data(road: &Road, terrain: &Terrain) -> MeshData {
     }
     let shade = if road.width <= 2.5 { 0.45 } else { 0.16 };
     m.fill_color(srgb(shade, shade, shade * 1.05));
+    vary_colours(&mut m, 0, 0.18);
     m
 }
 
@@ -194,6 +198,17 @@ fn platform_mesh(p: &Platform, track: &Track, outer: impl Fn(f32) -> f32) -> Mes
     let lift = RAIL_TOP + PLATFORM_HEIGHT;
     let at = |s: f32, lateral: f32, up: f32| beside(track, p.side, s, lateral, up);
     let towards_track = |s: f32| -track.right(s) * p.side;
+    // The slabs lie in rows along the edge. `flat` are the places of the corners in metres.
+    let paved = |m: &mut MeshData, corners: [Vec3; 4], flat: [Vec2; 4], normal: Vec3| {
+        m.push_quad(corners, normal);
+        let first = m.positions.len() - 4;
+        for i in first..first + 4 {
+            // `push_quad` may have turned the corners around.
+            let same = |c: &Vec3| c.to_array() == m.positions[i];
+            let k = corners.iter().position(same).unwrap_or(0);
+            m.uvs[i] = (flat[k] / PAVING_TILE).to_array();
+        }
+    };
     for k in 0..n {
         let (a, b) = (
             s0 + (s1 - s0) * k as f32 / n as f32,
@@ -205,29 +220,42 @@ fn platform_mesh(p: &Platform, track: &Track, outer: impl Fn(f32) -> f32) -> Mes
             at(b, outer(b), lift),
             at(a, outer(a), lift),
         ];
-        m.push_quad(top, Vec3::Y);
+        let across = |s: f32| outer(s) - p.inner;
+        let flat = [(a, 0.0), (b, 0.0), (b, across(b)), (a, across(a))].map(Vec2::from);
+        paved(&mut m, top, flat, Vec3::Y);
+        let front = [(a, -0.3), (b, -0.3), (b, lift), (a, lift)].map(Vec2::from);
+        let back = [(a, -1.0), (b, -1.0), (b, lift), (a, lift)].map(Vec2::from);
         // Edge facing the track, and the back face down to the ground.
-        m.push_quad(
+        paved(
+            &mut m,
             [at(a, p.inner, -0.3), at(b, p.inner, -0.3), top[1], top[0]],
+            front,
             towards_track((a + b) / 2.0),
         );
-        m.push_quad(
+        paved(
+            &mut m,
             [at(a, outer(a), -1.0), at(b, outer(b), -1.0), top[2], top[3]],
+            back,
             -towards_track((a + b) / 2.0),
         );
     }
     for (s, sign) in [(s0, -1.0), (s1, 1.0)] {
-        m.push_quad(
+        let (i, o) = (p.inner, outer(s));
+        paved(
+            &mut m,
             [
-                at(s, p.inner, -0.3),
-                at(s, outer(s), -1.0),
-                at(s, outer(s), lift),
-                at(s, p.inner, lift),
+                at(s, i, -0.3),
+                at(s, o, -1.0),
+                at(s, o, lift),
+                at(s, i, lift),
             ],
+            [(i, -0.3), (o, -1.0), (o, lift), (i, lift)].map(Vec2::from),
             track.tangent(s) * sign,
         );
     }
     m.fill_color(srgb(0.62, 0.61, 0.58));
+    vary_colours(&mut m, 0, 0.12);
+    let slab = m.positions.len();
 
     // Shelter: four posts and a roof, set back from the edge.
     let mid = (s0 + s1) / 2.0;
@@ -261,6 +289,7 @@ fn platform_mesh(p: &Platform, track: &Track, outer: impl Fn(f32) -> f32) -> Mes
         Vec3::new(0.05, 0.3, 1.5),
     );
     m.fill_color(srgb(0.20, 0.30, 0.45));
+    m.uvs[slab..].fill(PLAIN.to_array());
     m
 }
 
@@ -575,10 +604,12 @@ pub fn place_lineside(around: &Surroundings, route: &Route) -> Lineside {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_scenery(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
     features: &Features,
     route: &Route,
     track: &Track,
@@ -590,11 +621,10 @@ pub fn spawn_scenery(
         ..default()
     });
     let road_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.9,
         depth_bias: 50.0,
-        ..default()
+        ..asphalt_material(images)
     });
+    let paving_mat = materials.add(paving_material(images));
     let water_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.10, 0.22, 0.30),
         perceptual_roughness: 0.08,
@@ -638,11 +668,11 @@ pub fn spawn_scenery(
             Some(second) if p.side > 0.0 => platform_between_data(p, track, second),
             _ => platform_data(p, track),
         };
-        spawn(data, &painted);
+        spawn(data, &paving_mat);
     }
     if let Some(second) = &route.second_track {
         for p in &route.other_platforms {
-            spawn(platform_data(p, second), &painted);
+            spawn(platform_data(p, second), &paving_mat);
         }
     }
     for (platform, lead_s) in stop_marks(route) {
