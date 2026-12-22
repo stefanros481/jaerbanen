@@ -6,7 +6,6 @@ mod mesh_data;
 mod physics;
 mod route;
 mod scenery;
-#[allow(dead_code)] // wired up in the next step
 mod service;
 mod terrain;
 #[allow(dead_code)]
@@ -31,16 +30,18 @@ fn main() {
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
         .add_plugins(devshot::plugin)
-        .add_systems(Startup, (setup, hud::spawn_hud))
+        .add_systems(Startup, (setup, hud::spawn_hud, hud::spawn_service_hud))
         .add_systems(
             Update,
             (
                 controls::read_keyboard,
                 train::drive_train,
+                service::update_service.run_if(resource_exists::<service::Service>),
                 train::place_vehicles,
                 camera::read_camera_input,
                 camera::update_camera,
                 hud::update_hud,
+                hud::update_service_hud,
             )
                 .chain(),
         )
@@ -75,6 +76,10 @@ fn setup(
                 &terrain,
             );
             commands.insert_resource(scenery::Skyline::from_buildings(&features.buildings, 2.0));
+            // Without the timetable's stations the line can still be driven freely.
+            if let Some(service) = service::Service::new(&route, service::Leg::Outbound) {
+                commands.insert_resource(service);
+            }
             commands.insert_resource(route);
             commands.insert_resource(terrain);
             track

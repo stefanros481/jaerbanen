@@ -411,6 +411,14 @@ fn desired(rig: &CameraRig, a: &Anchor, track: &Track, speed: f32) -> Desired {
     }
 }
 
+impl CameraRig {
+    /// Jumps to the train on the next update, for when it has been moved elsewhere.
+    pub fn cut(&mut self) {
+        self.snap = true;
+        self.trackside_s = None;
+    }
+}
+
 /// C cycles views; left or right mouse drag looks/orbits; scroll zooms.
 pub fn read_camera_input(
     keys: Res<ButtonInput<KeyCode>>,

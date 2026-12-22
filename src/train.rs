@@ -9,6 +9,7 @@ use bevy::prelude::*;
 use crate::controls::Controls;
 use crate::mesh_data::MeshData;
 use crate::physics::{DriveInput, MAX_DT, step_speed};
+use crate::service::Service;
 use crate::track::Track;
 use crate::track_mesh::{GAUGE, RAIL_TOP};
 
@@ -432,7 +433,6 @@ pub fn start_head() -> f32 {
 }
 
 /// What happened to the train during the last simulation step.
-#[allow(dead_code)] // read by the station service
 #[derive(Resource, Debug, Default, Clone, Copy)]
 pub struct Step {
     /// Simulated time (s); shorter than the frame when that exceeds `MAX_DT`.
@@ -471,15 +471,13 @@ pub fn drive_train(
     time: Res<Time>,
     track: Res<Track>,
     controls: Res<Controls>,
+    service: Option<Res<Service>>,
     mut train: ResMut<Train>,
     mut step: ResMut<Step>,
 ) {
-    *step = step_train(
-        &track,
-        &mut train,
-        &controls.drive_input(),
-        time.delta_secs(),
-    );
+    let input = controls.drive_input();
+    let input = service.map_or(input, |s| s.interlock(input));
+    *step = step_train(&track, &mut train, &input, time.delta_secs());
 }
 
 pub fn place_vehicles(

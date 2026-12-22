@@ -9,6 +9,7 @@ use crate::physics::{
     CurveWarning, Reverser, curve_speed_limit, curve_warning, upcoming_min_radius,
 };
 use crate::route::Route;
+use crate::service::{Alignment, Leg, Notice, Phase, Service, clock_text, stars};
 use crate::track::Track;
 use crate::train::{Train, at_buffer_stop};
 
@@ -175,6 +176,246 @@ pub fn station_text(next: Option<(&str, f32)>) -> String {
     }
 }
 
+/// Distance to the stopping mark, finer the closer it gets.
+fn mark_text(d: f32) -> String {
+    let a = d.abs();
+    let amount = match a {
+        _ if a >= 1000.0 => format!("{:.1} km", a / 1000.0),
+        _ if a >= 100.0 => format!("{:.0} m", (a / 10.0).round() * 10.0),
+        _ if a >= 10.0 => format!("{a:.0} m"),
+        _ => format!("{a:.1} m"),
+    };
+    if d < 0.0 && a >= 0.05 {
+        format!("PAST MARK {amount}")
+    } else if a < 100.0 {
+        format!("STOP IN {amount}")
+    } else {
+        amount
+    }
+}
+
+/// Clock, next stop and platform side for the status panel.
+pub fn service_text(service: &Service, train: &Train) -> String {
+    let stop = service.stop();
+    let name = ascii_name(&stop.name);
+    let time = format!("Time     {}", clock_text(service.clock));
+    if service.phase != Phase::Running {
+        return format!("{time}\nAt       {name}");
+    }
+    let side = match (stop.both_sides, service.platform_side() > 0.0) {
+        (true, _) => "BOTH SIDES",
+        (_, true) => "RIGHT",
+        (_, false) => "LEFT",
+    };
+    format!(
+        "{time}\nNext     {name} {}\nArrive   {}\nPlatform {side}",
+        mark_text(service.distance_to_mark(train)),
+        clock_text(stop.arrive),
+    )
+}
+
+/// What the player should do now, shown large at the bottom. Empty when just driving.
+pub fn prompt_text(
+    service: &Service,
+    train: &Train,
+    reverser: Reverser,
+    wants_to_go: bool,
+) -> (String, Color) {
+    let info = |s: String| (s, Color::WHITE);
+    let alert = |s: String| (s, AMBER);
+    let stop = service.stop();
+    if service.phase == Phase::Running
+        && let Some((notice, _)) = service.notice
+    {
+        return match notice {
+            Notice::WrongSide => alert(format!(
+                "WRONG SIDE - platform is on the {}",
+                if service.platform_side() > 0.0 {
+                    "right"
+                } else {
+                    "left"
+                }
+            )),
+            Notice::Missed(i) => (
+                format!(
+                    "MISSED {}",
+                    ascii_name(&service.stops[i].name).to_uppercase()
+                ),
+                RED,
+            ),
+            Notice::BufferTouched => ("TOUCHED THE BUFFER STOP".to_string(), RED),
+        };
+    }
+    let wrong_gear = reverser.direction() != service.leg.dir();
+    let gear = match service.leg {
+        Leg::Outbound => "FWD",
+        Leg::Return => "REV",
+    };
+    match service.phase {
+        Phase::Briefing => {
+            let name = |i: usize| ascii_name(&service.stops[i].name).to_uppercase();
+            info(format!(
+                "{} - {}   Press Enter to start",
+                name(0),
+                name(service.stops.len() - 1)
+            ))
+        }
+        Phase::Finished => info(String::new()),
+        Phase::Failed => ("HIT THE BUFFER STOP   Backspace: restart".to_string(), RED),
+        _ if service.holds_train() && wants_to_go => {
+            alert("DOORS OPEN - traction locked".to_string())
+        }
+        Phase::Opening => info("DOORS OPENING".to_string()),
+        Phase::Closing => info("DOORS CLOSING".to_string()),
+        Phase::Boarding if service.at_terminus() => info("ARRIVED".to_string()),
+        Phase::Boarding if wrong_gear => alert(format!(
+            "BOARDING   Departs {}   Set the reverser to {gear} (R)",
+            clock_text(stop.depart)
+        )),
+        Phase::Boarding => info(format!("BOARDING   Departs {}", clock_text(stop.depart))),
+        Phase::Ready => info("READY - press Q or E to close doors".to_string()),
+        Phase::Running if train.speed != 0.0 => info(String::new()),
+        Phase::Running => match service.alignment(train) {
+            Alignment::Full if stop.both_sides => info("Press Q or E to open doors".to_string()),
+            Alignment::Full if service.platform_side() > 0.0 => {
+                info("Press E to open doors (right)".to_string())
+            }
+            Alignment::Full => info("Press Q to open doors (left)".to_string()),
+            Alignment::Partly(d) => alert(format!(
+                "NOT FULLY AT PLATFORM - {} {:.0} m",
+                if d > 0.0 { "move forward" } else { "back up" },
+                d.abs().ceil()
+            )),
+            Alignment::Away if wrong_gear && service.distance_to_mark(train) > 0.0 => {
+                alert(format!("Set the reverser to {gear} (R)"))
+            }
+            Alignment::Away => info(String::new()),
+        },
+    }
+}
+
+/// Score table at the end of a leg.
+pub fn results_text(service: &Service) -> String {
+    let mut out = format!(
+        "{} - RUN COMPLETE\n\n{:<11}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
+        ascii_name(&service.stop().name).to_uppercase(),
+        "",
+        "Stop",
+        "Accuracy",
+        "Smooth",
+        "Late",
+        "Time",
+        "Penalty",
+        "Total"
+    );
+    for r in &service.results {
+        let name = ascii_name(&r.name);
+        if r.missed {
+            out += &format!("{name:<11}{:>8}{:>50}\n", "MISSED", 0);
+            continue;
+        }
+        let p = &r.points;
+        out += &format!(
+            "{name:<11}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
+            format!("{:+.1} m", r.error_m),
+            format!("{:.0}/40", p.accuracy),
+            format!("{:.0}/30", p.smoothness),
+            format!("{:.0} s", r.late.max(0.0)),
+            format!("{:.0}/30", p.punctuality),
+            format!("{:.0}", -p.penalty + 0.0),
+            p.total(),
+        );
+    }
+    let (points, max) = service.total();
+    let n = stars(points, max);
+    out += &format!(
+        "\nTOTAL {points} / {max}   [{}{}]\n\nEnter: {} run   Backspace: again   Esc: quit",
+        "*".repeat(n),
+        "-".repeat(3 - n),
+        match service.leg {
+            Leg::Outbound => "return",
+            Leg::Return => "outbound",
+        }
+    );
+    out
+}
+
+#[derive(Component)]
+pub enum ServiceText {
+    Prompt,
+    Results,
+}
+
+/// Prompt line and results panel; both are hidden while empty.
+pub fn spawn_service_hud(mut commands: Commands) {
+    let mut panel = |marker: ServiceText, node: Node, size: f32| {
+        commands
+            .spawn(Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                ..node
+            })
+            .with_children(|row| {
+                row.spawn((
+                    marker,
+                    Node {
+                        padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
+                    Visibility::Hidden,
+                    Text::new(""),
+                    TextFont::from_font_size(size),
+                    TextColor(Color::WHITE),
+                ));
+            });
+    };
+    panel(
+        ServiceText::Prompt,
+        Node {
+            bottom: Val::Px(64.0),
+            ..default()
+        },
+        24.0,
+    );
+    panel(
+        ServiceText::Results,
+        Node {
+            top: Val::Percent(34.0),
+            ..default()
+        },
+        20.0,
+    );
+}
+
+pub fn update_service_hud(
+    keys: Res<ButtonInput<KeyCode>>,
+    service: Option<Res<Service>>,
+    train: Res<Train>,
+    controls: Res<Controls>,
+    mut texts: Query<(&ServiceText, &mut Text, &mut TextColor, &mut Visibility)>,
+) {
+    let Some(service) = service else { return };
+    let wants_to_go = keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]);
+    for (kind, mut text, mut color, mut visibility) in &mut texts {
+        let (new, tint) = match kind {
+            ServiceText::Prompt => prompt_text(&service, &train, controls.reverser(), wants_to_go),
+            ServiceText::Results if service.phase == Phase::Finished => {
+                (results_text(&service), Color::WHITE)
+            }
+            ServiceText::Results => (String::new(), Color::WHITE),
+        };
+        visibility.set_if_neq(if new.is_empty() {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        });
+        text.set_if_neq(Text(new));
+        color.set_if_neq(TextColor(tint));
+    }
+}
+
 pub const BUFFER_STOP_TEXT: &str = "BUFFER STOP - use the reverser";
 
 #[allow(clippy::too_many_arguments)]
@@ -184,6 +425,7 @@ pub fn update_hud(
     controls: Res<Controls>,
     rig: Res<CameraRig>,
     route: Option<Res<Route>>,
+    service: Option<Res<Service>>,
     mut status: Single<&mut Text, StatusFilter>,
     mut station: Single<&mut Text, (With<StationText>, Without<WarningText>)>,
     mut warning: Single<(&mut Text, &mut TextColor), With<WarningText>>,
@@ -197,12 +439,16 @@ pub fn update_hud(
     } else {
         1.0
     };
-    station.0 = station_text(
-        route
-            .as_ref()
-            .and_then(|r| r.next_station(train.leading_s(dir), dir))
-            .map(|(st, d)| (st.name.as_str(), d)),
-    );
+    station.0 = if let Some(service) = &service {
+        service_text(service, &train)
+    } else {
+        station_text(
+            route
+                .as_ref()
+                .and_then(|r| r.next_station(train.leading_s(dir), dir))
+                .map(|(st, d)| (st.name.as_str(), d)),
+        )
+    };
 
     let radius = upcoming_min_radius(&track, train.leading_s(dir), dir);
     let (text, color) = if at_buffer_stop(&track, train.head_s) {
@@ -307,6 +553,121 @@ mod tests {
             station_text(Some(("Jåttåvågen", 30.0))),
             "At       Jaattaavaagen"
         );
+    }
+
+    #[test]
+    fn mark_text_gets_finer_near_the_mark() {
+        assert_eq!(mark_text(1234.0), "1.2 km");
+        assert_eq!(mark_text(847.0), "850 m");
+        assert_eq!(mark_text(42.4), "STOP IN 42 m");
+        assert_eq!(mark_text(3.42), "STOP IN 3.4 m");
+        assert_eq!(mark_text(-3.42), "PAST MARK 3.4 m");
+        assert_eq!(mark_text(-0.01), "STOP IN 0.0 m");
+    }
+
+    fn real_service(leg: Leg) -> Service {
+        let dir = std::path::Path::new(crate::route::ASSET_DIR);
+        let (_, route) = crate::route::load_route(dir).unwrap();
+        Service::new(&route, leg).unwrap()
+    }
+
+    #[test]
+    fn prompts_cover_every_phase_and_are_ascii() {
+        for leg in [Leg::Outbound, Leg::Return] {
+            let mut s = real_service(leg);
+            for at in 0..3 {
+                s.at = at;
+                let train = Train {
+                    head_s: s.stop().head_s,
+                    speed: 0.0,
+                };
+                for phase in [
+                    Phase::Briefing,
+                    Phase::Opening,
+                    Phase::Boarding,
+                    Phase::Ready,
+                    Phase::Closing,
+                    Phase::Running,
+                    Phase::Failed,
+                ] {
+                    s.phase = phase;
+                    let (text, _) = prompt_text(&s, &train, Reverser::Forward, false);
+                    assert!(!text.is_empty() && text.is_ascii(), "{phase:?}: {text}");
+                    assert!(service_text(&s, &train).is_ascii());
+                }
+            }
+        }
+        // Paradis: right on the way out, left on the way back.
+        for (leg, key) in [(Leg::Outbound, "Press E"), (Leg::Return, "Press Q")] {
+            let mut s = real_service(leg);
+            (s.at, s.phase) = (1, Phase::Running);
+            let mut train = Train {
+                head_s: s.stop().head_s,
+                speed: 0.0,
+            };
+            let prompt = |t: &Train| prompt_text(&s, t, Reverser::Forward, false).0;
+            assert!(prompt(&train).starts_with(key));
+            train.head_s += 50.0 * leg.dir();
+            assert!(
+                prompt(&train).ends_with("back up 10 m"),
+                "{}",
+                prompt(&train)
+            );
+        }
+    }
+
+    #[test]
+    fn results_table_lines_up() {
+        let mut s = real_service(Leg::Outbound);
+        s.at = 2;
+        for (name, missed) in [("Paradis", true), ("Mariero", false)] {
+            s.results.push(crate::service::StopResult {
+                name: name.into(),
+                missed,
+                error_m: -7.0,
+                late: 20.0,
+                points: if missed {
+                    default()
+                } else {
+                    crate::service::score(-7.0, Some(1.0), 20.0, 5.0)
+                },
+            });
+        }
+        let text = results_text(&s);
+        assert!(
+            text.is_ascii() && text.contains("TOTAL 58 / 200   [---]"),
+            "{text}"
+        );
+        let widths: Vec<usize> = text.lines().skip(2).take(3).map(str::len).collect();
+        assert!(widths.iter().all(|w| *w == widths[0]), "{text}");
+    }
+
+    #[test]
+    fn hud_systems_run_together() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let dir = std::path::Path::new(crate::route::ASSET_DIR);
+        let (track, route) = crate::route::load_route(dir).unwrap();
+        world.insert_resource(real_service(Leg::Outbound));
+        world.insert_resource(route);
+        world.insert_resource(track);
+        world.insert_resource(Train {
+            head_s: 130.5,
+            speed: 0.0,
+        });
+        world.init_resource::<Controls>();
+        world.init_resource::<CameraRig>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.run_system_once(spawn_hud).unwrap();
+        world.run_system_once(spawn_service_hud).unwrap();
+        world.run_system_once(update_hud).unwrap();
+        world.run_system_once(update_service_hud).unwrap();
+        let shown: Vec<String> = world
+            .query::<(&ServiceText, &Text)>()
+            .iter(&world)
+            .map(|(_, t)| t.0.clone())
+            .collect();
+        assert!(shown.contains(&"STAVANGER - MARIERO   Press Enter to start".to_string()));
     }
 
     #[test]

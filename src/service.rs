@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 
 use bevy::prelude::*;
 
+use crate::camera::CameraRig;
+use crate::controls::Controls;
 use crate::physics::{CurveWarning, DriveInput, curve_warning};
 use crate::route::{Platform, Route};
 use crate::track::Track;
@@ -485,6 +487,52 @@ impl Service {
         self.notice = None;
         self.door_side = side;
         self.phase = Phase::Opening;
+    }
+}
+
+/// Reads the service keys (Q/E doors, Enter continue, Backspace restart) and advances the
+/// service by the step the train has just made.
+#[allow(clippy::too_many_arguments)]
+pub fn update_service(
+    keys: Res<ButtonInput<KeyCode>>,
+    track: Res<Track>,
+    route: Res<Route>,
+    mut step: ResMut<Step>,
+    mut service: ResMut<Service>,
+    mut train: ResMut<Train>,
+    mut controls: ResMut<Controls>,
+    mut rig: ResMut<CameraRig>,
+) {
+    let confirm = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
+    if keys.just_pressed(KeyCode::Backspace) {
+        if let Some(fresh) = Service::new(&route, service.leg) {
+            train.head_s = fresh.stop().head_s;
+            train.speed = 0.0;
+            *service = fresh;
+            *controls = Controls::default();
+            *step = Step::default();
+            rig.cut();
+        }
+        return;
+    }
+    if service.phase == Phase::Finished && confirm {
+        // Straight on in the other direction, from where the train stands.
+        if let Some(mut next) = Service::new(&route, service.leg.other()) {
+            next.phase = Phase::Boarding;
+            *service = next;
+        }
+        return;
+    }
+    let input = ServiceInput {
+        left: keys.just_pressed(KeyCode::KeyQ),
+        right: keys.just_pressed(KeyCode::KeyE),
+        confirm,
+        emergency: controls.emergency,
+    };
+    service.update(&input, &track, &train, &step);
+    if service.holds_train() {
+        // The lever must not be set up in advance, or the train would jerk away.
+        controls.throttle = 0.0;
     }
 }
 
