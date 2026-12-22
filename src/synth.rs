@@ -339,6 +339,24 @@ pub fn buffer() -> Vec<f32> {
     finish_shot(out)
 }
 
+/// Two rising notes in the cab: the next signal calls for braking.
+pub fn caution() -> Vec<f32> {
+    bells(1.2, &[(0.0, 880.0), (0.16, 1174.66)])
+}
+
+/// Short beep in the cab, repeated while speeding.
+pub fn speeding() -> Vec<f32> {
+    let n = samples(0.22);
+    let clip = (0..n)
+        .map(|i| {
+            let t = i as f32 / RATE;
+            let envelope = (t / 0.01).min(1.0) * ((n - 1 - i) as f32 / RATE / 0.03).min(1.0);
+            envelope * ((TAU * 1480.0 * t).sin() + 0.3 * (TAU * 2960.0 * t).sin())
+        })
+        .collect();
+    finish_shot(clip)
+}
+
 /// All sounds by name, and whether they loop.
 pub fn all() -> Vec<(String, Vec<f32>, bool)> {
     let mut out: Vec<(String, Vec<f32>, bool)> = [
@@ -353,6 +371,8 @@ pub fn all() -> Vec<(String, Vec<f32>, bool)> {
         ("door", door(), false),
         ("horn", horn(), false),
         ("buffer", buffer(), false),
+        ("caution", caution(), false),
+        ("speeding", speeding(), false),
     ]
     .into_iter()
     .map(|(name, clip, looped)| (name.to_string(), clip, looped))

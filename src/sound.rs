@@ -13,7 +13,9 @@ use bevy::prelude::*;
 use crate::camera::{CameraRig, CameraView, damp_factor, update_camera};
 use crate::controls::Controls;
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser, V_MAX, curve_speed_limit};
-use crate::service::{Phase, Service};
+use crate::route::Route;
+use crate::service::{Phase, Service, is_speeding};
+use crate::signals::{DistantAspect, Signals};
 use crate::synth::{self, SAMPLE_RATE};
 use crate::track::Track;
 use crate::train::{
@@ -37,6 +39,13 @@ const CHIME: f32 = 0.30;
 const DOOR: f32 = 0.40;
 const HORN: f32 = 0.50;
 const BUFFER: f32 = 0.90;
+const CAUTION: f32 = 0.22;
+const SPEEDING: f32 = 0.16;
+/// The cab's warnings are heard outside too, this much quieter, as the driver needs them in
+/// every view.
+const WARNING_OUTSIDE: f32 = 0.6;
+/// Time between the beeps while speeding (s).
+const SPEEDING_INTERVAL: f32 = 1.0;
 
 /// Speed at which the motor clip plays at its own pitch (m/s).
 const MOTOR_SPEED: f32 = 20.0;
@@ -279,6 +288,9 @@ pub enum Shot {
     Chime,
     Door,
     Buffer(f32),
+    /// Passed a distant signal that calls for braking.
+    Caution,
+    Speeding,
 }
 
 /// The part of the last frame that events are detected from.
@@ -287,6 +299,10 @@ pub struct Before {
     head_s: f32,
     brake: f32,
     phase: Option<Phase>,
+    /// The next main signal is known to show stop or reduced speed.
+    caution: bool,
+    /// How long the train has been speeding so far (s).
+    speeding: Option<f32>,
 }
 
 /// Joint clip whose axle distance suits the speed best.
@@ -321,6 +337,15 @@ pub fn events(before: &Before, now: &Before, train: &Train, step: &Step) -> Vec<
             _ => {}
         }
     }
+    if now.caution && !before.caution {
+        out.push(Shot::Caution);
+    }
+    if let Some(time) = now.speeding {
+        let beeps = |t: f32| (t / SPEEDING_INTERVAL).floor();
+        if before.speeding.is_none_or(|t| beeps(t) != beeps(time)) {
+            out.push(Shot::Speeding);
+        }
+    }
     if let Some(v) = step.buffer_speed {
         out.push(Shot::Buffer(BUFFER * (v / 6.0).clamp(0.15, 1.0)));
     }
@@ -336,6 +361,8 @@ struct Shots {
     door: Handle<Clip>,
     buffer: Handle<Clip>,
     horn: Handle<Clip>,
+    caution: Handle<Clip>,
+    speeding: Handle<Clip>,
 }
 
 #[derive(Resource)]
@@ -360,7 +387,7 @@ pub fn plugin(app: &mut App) {
 
 fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
     let cutoff = Shared::new(OPEN_CUTOFF);
-    let mut add = |samples: Vec<f32>, looped: bool, pitch: &Shared| {
+    let mut add_with = |samples: Vec<f32>, looped: bool, pitch: &Shared, cutoff: &Shared| {
         clips.add(Clip {
             samples: samples.into(),
             looped,
@@ -379,7 +406,7 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
         };
         let pitch = Shared::new(1.0);
         commands.spawn((
-            AudioPlayer(add(samples, true, &pitch)),
+            AudioPlayer(add_with(samples, true, &pitch, &cutoff)),
             SoundLoop {
                 kind,
                 now: Mix {
@@ -391,7 +418,11 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
             PlaybackSettings::ONCE.with_volume(Volume::Linear(0.0)),
         ));
     }
-    let mut add = |samples: Vec<f32>| add(samples, false, &Shared::new(1.0));
+    // The warnings sound inside the cab, so they keep their treble there.
+    let open = Shared::new(OPEN_CUTOFF);
+    let mut warning = |samples| add_with(samples, false, &Shared::new(1.0), &open);
+    let (caution, speeding) = (warning(synth::caution()), warning(synth::speeding()));
+    let mut add = |samples| add_with(samples, false, &Shared::new(1.0), &cutoff);
     commands.insert_resource(Shots {
         joints: synth::JOINT_GAPS
             .iter()
@@ -402,6 +433,8 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
         door: add(synth::door()),
         buffer: add(synth::buffer()),
         horn: add(synth::horn()),
+        caution,
+        speeding,
     });
     commands.insert_resource(SoundSettings { on: true, cutoff });
 }
@@ -413,7 +446,8 @@ fn update_sound(
     time: Res<Time>,
     (track, train, step): (Res<Track>, Res<Train>, Res<Step>),
     controls: Res<Controls>,
-    service: Option<Res<Service>>,
+    (service, route): (Option<Res<Service>>, Option<Res<Route>>),
+    signals: Res<Signals>,
     rig: Res<CameraRig>,
     shots: Res<Shots>,
     mut settings: ResMut<SoundSettings>,
@@ -465,16 +499,28 @@ fn update_sound(
         sound.pitch.set(sound.now.pitch);
     }
 
+    let expected = service.as_ref().and_then(|s| signals.ahead(s.leg, &train));
+    let over = route
+        .and_then(|r| r.limit_at(&train))
+        .is_some_and(|limit| is_speeding(train.speed, limit));
+    let sped = before.as_ref().and_then(|b| b.speeding);
     let now = Before {
         head_s: train.head_s,
         brake,
         phase: service.as_ref().map(|s| s.phase),
+        caution: matches!(
+            expected,
+            Some((DistantAspect::ExpectStop | DistantAspect::ExpectReduced, _))
+        ),
+        speeding: over.then(|| sped.map_or(0.0, |t| t + time.delta_secs())),
     };
     let last = before.replace(now).unwrap_or(now);
     // Without a sound device one-shots would never finish, and pile up.
     if !has_output || !settings.on {
         return;
     }
+    // Relative to `gain`: the warnings do not depend on how far away the camera is.
+    let warning = if in_cab { 1.0 } else { WARNING_OUTSIDE } / place.max(0.01);
     let play = |clip: &Handle<Clip>, volume: f32| {
         (
             AudioPlayer(clip.clone()),
@@ -488,6 +534,8 @@ fn update_sound(
             Shot::Chime => play(&shots.chime, CHIME),
             Shot::Door => play(&shots.door, DOOR),
             Shot::Buffer(volume) => play(&shots.buffer, volume),
+            Shot::Caution => play(&shots.caution, CAUTION * warning),
+            Shot::Speeding => play(&shots.speeding, SPEEDING * warning),
         });
     }
     if keys.just_pressed(KeyCode::KeyH) && horns.is_empty() {
@@ -513,6 +561,8 @@ mod tests {
             head_s,
             brake: 0.0,
             phase: Some(Phase::Running),
+            caution: false,
+            speeding: None,
         }
     }
 
@@ -603,8 +653,8 @@ mod tests {
                 worst = worst.max(LOOPS.iter().map(|&k| volume(k, &h)).sum());
             }
         }
-        // Clips peak at 0.9; the horn may come on top.
-        let peak = 0.9 * MASTER * (worst + HORN);
+        // Clips peak at 0.9; the horn may come on top, or both warnings.
+        let peak = 0.9 * MASTER * (worst + HORN.max(CAUTION + SPEEDING));
         assert!(peak <= 1.0, "{peak}");
     }
 
@@ -657,6 +707,7 @@ mod tests {
             head_s: 1390.0,
             brake,
             phase: Some(phase),
+            ..at(1390.0)
         };
         let heard = |a: Before, b: Before| events(&a, &b, &train, &Step::default());
         use Phase::*;
@@ -678,6 +729,37 @@ mod tests {
         assert_eq!(heard(state(Running, 0.0), state(Running, 0.0)), []);
         // Restart while boarding.
         assert_eq!(heard(state(Boarding, 1.0), state(Briefing, 1.0)), []);
+    }
+
+    #[test]
+    fn caution_sounds_once_and_speeding_repeats() {
+        let train = train_at(2010.0, 0.0);
+        let count = |now: Before, seconds: f32, dt: f32| {
+            let mut before = at(2010.0);
+            let mut out = Vec::new();
+            for i in 0..(seconds / dt).round() as usize {
+                let now = Before {
+                    speeding: now.speeding.map(|_| i as f32 * dt),
+                    ..now
+                };
+                out.extend(events(&before, &now, &train, &Step::default()));
+                before = now;
+            }
+            out
+        };
+        for dt in [1.0 / 30.0, 1.0 / 144.0] {
+            let caution = Before {
+                caution: true,
+                ..at(2010.0)
+            };
+            assert_eq!(count(caution, 5.0, dt), [Shot::Caution]);
+            let speeding = Before {
+                speeding: Some(0.0),
+                ..at(2010.0)
+            };
+            assert_eq!(count(speeding, 3.5, dt), [Shot::Speeding; 4]);
+            assert_eq!(count(at(2010.0), 5.0, dt), []);
+        }
     }
 
     #[test]
