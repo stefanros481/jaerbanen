@@ -6,7 +6,7 @@ mod gradient_posts;
 mod hud;
 mod lineside;
 mod mesh_data;
-#[allow(dead_code)] // until the train and its sound are in place
+#[allow(dead_code)] // some of it is for the sound of the other train
 mod oncoming;
 mod physics;
 mod route;
@@ -54,6 +54,7 @@ fn main() {
                 controls::read_keyboard,
                 train::drive_train,
                 service::update_service.run_if(resource_exists::<service::Service>),
+                oncoming::run_oncoming.run_if(resource_exists::<oncoming::Timetable>),
                 train::animate_doors.run_if(resource_exists::<service::Service>),
                 train::place_vehicles,
                 camera::read_camera_input,
@@ -107,6 +108,10 @@ fn setup(
             );
             // Without the timetable's stations the line can still be driven freely.
             if let Some(service) = service::Service::new(&route, service::Leg::Outbound) {
+                if let Some(timetable) = oncoming::Timetable::new(&route, &track) {
+                    commands.insert_resource(timetable.at(&service));
+                    commands.insert_resource(timetable);
+                }
                 commands.insert_resource(service);
             }
             let second = route.second_track.clone();

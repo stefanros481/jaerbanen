@@ -14,6 +14,8 @@ pub const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/stavang
 
 /// A station is still "next" while the leading end is less than this far past it.
 const STATION_PASSED: f32 = 50.0;
+/// A station belongs to a platform that reaches within this distance of it (m).
+pub const STATION_MATCH: f32 = 50.0;
 /// The next speed limit is announced from this distance (m).
 const LIMIT_AHEAD: f32 = 500.0;
 
@@ -62,7 +64,7 @@ pub struct Route {
     pub platforms: Vec<Platform>,
     /// In order of `s`, covering the whole line.
     pub speed_limits: Vec<SpeedLimit>,
-    /// The line's other track, to the right of ours. No train runs there.
+    /// The line's other track, to the right of ours, where [`crate::oncoming`] runs.
     pub second_track: Option<Track>,
     /// Platforms that serve only the second track, measured along and beside that. Scenery:
     /// they must not become stops.
