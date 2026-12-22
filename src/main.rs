@@ -84,7 +84,6 @@ fn setup(
                 &track,
                 &terrain,
             );
-            commands.insert_resource(scenery::Skyline::from_buildings(&features.buildings, 2.0));
             // Without the timetable's stations the line can still be driven freely.
             if let Some(service) = service::Service::new(&route, service::Leg::Outbound) {
                 commands.insert_resource(service);

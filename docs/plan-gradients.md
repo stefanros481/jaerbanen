@@ -83,3 +83,10 @@ Each one passes `cargo test`, `cargo clippy --all-targets` and `cargo fmt --chec
 
 ## Not in this version
 Different weights per vehicle, wheel slip, curve resistance, passenger load, regenerative braking.
+
+## Implementation notes
+Built as planned by two sub-agents, one for physics and HUD and one for the gradient posts. Details that were settled along the way:
+- **Holding brake:** a start needs actual traction. A slope alone never starts the train, not even in the direction of the reverser.
+- **Paradis:** the slope at the exact outbound mark is 7.0‰ (8.2‰ 20 m before it), not 8‰.
+- **Results panel:** moved from 34% to 38% from the top, to clear the longer driving panel.
+- **Gradient posts** (`src/gradient_posts.rs`): 13 posts, placed where a least-squares division of the line into stretches of at least 150 m changes slope. Each driver sees one white arm pointing right: level, or tilted 20, 40 or 60 degrees from 1, 4.5 and 7‰. The design is stylised, not a copy of a real sign.

@@ -546,15 +546,17 @@ pub fn spawn_scenery(
             spawn(stop_mark_data(&stop.platform, track, lead_s), &painted);
         }
     }
+    let skyline = Skyline::from_buildings(&features.buildings, 2.0);
     let posts = posts_data(&Surroundings {
         track,
         platforms: &route.platforms,
         features,
         terrain,
-        skyline: &Skyline::from_buildings(&features.buildings, 2.0),
+        skyline: &skyline,
     });
     spawn(posts.frame, &painted);
     spawn(posts.faces, &reflective);
+    commands.insert_resource(skyline);
 
     let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)
         .map(|k| meshes.add(tree_data(k).into_mesh()))
