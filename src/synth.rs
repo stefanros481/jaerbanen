@@ -9,7 +9,7 @@ pub const SAMPLE_RATE: u32 = 44_100;
 const RATE: f32 = SAMPLE_RATE as f32;
 
 /// Loudest sample of a finished clip.
-const PEAK: f32 = 0.9;
+pub const PEAK: f32 = 0.9;
 /// Overlap that hides the seam of a noise loop (s).
 const CROSSFADE: f32 = 0.25;
 /// Every one-shot fades in and out over this time (s).
@@ -339,6 +339,31 @@ pub fn buffer() -> Vec<f32> {
     finish_shot(out)
 }
 
+/// Air pushed aside as the fronts of two trains meet: a hiss that dies away, and a deeper
+/// rumble that comes a little later and lasts longer.
+pub fn rush() -> Vec<f32> {
+    let mut noise = Noise(0x3a55_1e77);
+    let mut air = Filter::band_pass(650.0, 0.6);
+    let mut soft = Filter::low_pass(2000.0);
+    let mut rumble = Filter::band_pass(170.0, 0.6);
+    let seconds = 1.8;
+    finish_shot(
+        (0..samples(seconds))
+            .map(|i| {
+                let t = i as f32 / RATE;
+                let swell = |attack: f32, decay: f32| {
+                    let rise = (t / attack).min(1.0);
+                    rise * rise * (3.0 - 2.0 * rise) * (-t / decay).exp()
+                };
+                let x = noise.next();
+                let out = soft.run(air.run(x)) * swell(0.06, 0.3)
+                    + 1.6 * rumble.run(x) * swell(0.12, 0.45);
+                out * ((seconds - t) / 0.3).min(1.0)
+            })
+            .collect(),
+    )
+}
+
 /// Two rising notes in the cab: the next signal calls for braking.
 pub fn caution() -> Vec<f32> {
     bells(1.2, &[(0.0, 880.0), (0.16, 1174.66)])
@@ -371,6 +396,7 @@ pub fn all() -> Vec<(String, Vec<f32>, bool)> {
         ("door", door(), false),
         ("horn", horn(), false),
         ("buffer", buffer(), false),
+        ("rush", rush(), false),
         ("caution", caution(), false),
         ("speeding", speeding(), false),
     ]
@@ -503,6 +529,22 @@ mod tests {
             };
             assert!(energy(gap) > 2.0 * energy(gap - 0.025), "gap {gap}");
         }
+    }
+
+    #[test]
+    fn the_rush_swells_and_dies_away_without_a_click() {
+        let clip = rush();
+        let rms = |from: f32, to: f32| {
+            let part = &clip[samples(from)..samples(to)];
+            (part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32).sqrt()
+        };
+        let top = rms(0.05, 0.25);
+        assert!(rms(0.0, 0.01) < 0.2 * top, "starts abruptly");
+        assert!(rms(1.5, 1.8) < 0.1 * top, "ends abruptly");
+        let step = clip
+            .windows(2)
+            .fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(step < 0.2, "{step}");
     }
 
     #[test]

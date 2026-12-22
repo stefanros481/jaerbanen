@@ -1,6 +1,6 @@
 //! Plays the generated sounds. Loops run all the time and only change volume and pitch with
 //! the state of the train; one-shots are started by events. What is heard is decided in pure
-//! functions (`loop_mix`, `events`); `docs/plan-sound.md` has the reasoning.
+//! functions (`loop_mix`, `other_mix`, `Meeting`, `events`); `docs/plan-sound.md` has the reasoning.
 
 use std::num::NonZero;
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use bevy::prelude::*;
 
 use crate::camera::{CameraRig, CameraView, damp_factor, update_camera};
 use crate::controls::Controls;
+use crate::oncoming::{self, Oncoming};
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser, V_MAX, curve_speed_limit};
 use crate::route::Route;
 use crate::service::{Phase, Service, is_speeding};
@@ -20,7 +21,7 @@ use crate::synth::{self, SAMPLE_RATE};
 use crate::track::Track;
 use crate::train::{
     CARRIAGE_BOGIE_HALF, CARRIAGE_LENGTH, LOCO_BOGIE_HALF, LOCO_LENGTH, Step, Train, Vehicle,
-    WHEELBASE,
+    WHEELBASE, train_length,
 };
 
 // Volumes, all relative to `MASTER`. The loops' maxima are chosen so that they never add up
@@ -41,6 +42,11 @@ const HORN: f32 = 0.50;
 const BUFFER: f32 = 0.90;
 const CAUTION: f32 = 0.22;
 const SPEEDING: f32 = 0.16;
+/// The other train's motor and rolling, relative to our own.
+const OTHER: f32 = 0.9;
+/// Air between two trains that meet at `RUSH_SPEED`, and how much of it as the rear passes.
+const RUSH: f32 = 0.50;
+const RUSH_REAR: f32 = 0.4;
 /// The cab's warnings are heard outside too, this much quieter, as the driver needs them in
 /// every view.
 const WARNING_OUTSIDE: f32 = 0.6;
@@ -58,6 +64,19 @@ const FULL_VOLUME_DISTANCE: f32 = 15.0;
 /// Outside sounds reach the cab this much quieter, and without their treble.
 const CAB_VOLUME: f32 = 0.7;
 const CAB_CUTOFF: f32 = 900.0;
+
+/// Speed of sound (m/s).
+const SOUND_SPEED: f32 = 343.0;
+/// Traction of the other train once it is moving; only its speed is known.
+const OTHER_TRACTION: f32 = 0.25;
+/// Its motor is tuned a little lower, so that the two do not merge at equal speed.
+const OTHER_TUNING: f32 = 0.96;
+/// Closing speed of the loudest rush, and the lowest that makes one (m/s).
+const RUSH_SPEED: f32 = 200.0 / 3.6;
+const RUSH_MIN_SPEED: f32 = 8.0;
+/// Another meeting can only follow once the trains are this far apart (m). More than a train
+/// length, as the leading end moves that far when a train changes direction.
+const MEETING_REARM: f32 = 150.0;
 
 const OPEN_CUTOFF: f32 = 20_000.0;
 
@@ -193,6 +212,9 @@ const LOOPS: [LoopKind; 6] = [
     LoopKind::CurveSqueal,
 ];
 
+/// Loops of the other train.
+const OTHER_LOOPS: [LoopKind; 2] = [LoopKind::Motor, LoopKind::Rolling];
+
 /// Volume and pitch (playback speed) of a loop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mix {
@@ -203,6 +225,8 @@ pub struct Mix {
 #[derive(Component)]
 pub struct SoundLoop {
     kind: LoopKind,
+    /// Belongs to the other train.
+    other: bool,
     now: Mix,
     pitch: Shared,
 }
@@ -256,6 +280,137 @@ pub fn loop_mix(kind: LoopKind, h: &Heard) -> Mix {
 /// Loudness of the train at a distance (m).
 pub fn distance_gain(distance: f32) -> f32 {
     (FULL_VOLUME_DISTANCE / distance.max(FULL_VOLUME_DISTANCE)).powf(1.2)
+}
+
+/// Who hears the other train: where they are, and how they move.
+#[derive(Clone, Copy, Debug)]
+pub struct Listener {
+    pub at: Vec3,
+    pub velocity: Vec3,
+}
+
+/// Pitch of a source at `at`, relative to its pitch when nothing moves.
+pub fn doppler(ear: &Listener, at: Vec3, velocity: Vec3) -> f32 {
+    let line = (at - ear.at).normalize_or_zero();
+    let parting = (velocity - ear.velocity).dot(line);
+    SOUND_SPEED / (SOUND_SPEED + parting)
+}
+
+/// The other train as it is heard from one place.
+#[derive(Clone, Copy, Debug)]
+pub struct OtherHeard {
+    /// Speed regardless of direction (m/s).
+    pub speed: f32,
+    /// Loudness at this distance.
+    pub gain: f32,
+    pub doppler: f32,
+}
+
+/// The other train is heard from the place on it nearest to the listener. That place stays
+/// beside the listener while the train passes, so the pitch falls as the front goes by, holds,
+/// and falls again after the rear.
+pub fn other_heard(other: &Oncoming, track: &Track, ear: &Listener) -> OtherHeard {
+    let s = other.nearest_s(track, ear.at);
+    let at = track.position(s);
+    OtherHeard {
+        speed: other.speed.abs(),
+        gain: distance_gain(at.distance(ear.at)),
+        doppler: doppler(ear, at, other.velocity(track, s)),
+    }
+}
+
+/// How a loop of the other train should sound at the listener, before master volume.
+pub fn other_mix(kind: LoopKind, h: &OtherHeard) -> Mix {
+    let mix = loop_mix(
+        kind,
+        &Heard {
+            speed: h.speed,
+            traction: OTHER_TRACTION * (h.speed / 10.0).min(1.0),
+            ..default()
+        },
+    );
+    Mix {
+        volume: OTHER * h.gain * mix.volume,
+        pitch: OTHER_TUNING * h.doppler * mix.pitch,
+    }
+}
+
+/// Share of the other train's volume there is room for next to our own loops and the horn.
+/// Our own sounds are never turned down.
+pub fn room_for_other(own: f32, other: f32) -> f32 {
+    let room = 1.0 / (synth::PEAK * MASTER) - HORN - own;
+    (room / other.max(1e-6)).clamp(0.0, 1.0)
+}
+
+/// Volume of the rush of air when trains meet at this speed (m/s).
+pub fn rush_volume(closing: f32) -> f32 {
+    if closing < RUSH_MIN_SPEED {
+        return 0.0;
+    }
+    RUSH * (closing / RUSH_SPEED).min(1.0).powf(1.5)
+}
+
+/// How far the other train has come past the meeting point.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Passing {
+    #[default]
+    Ahead,
+    Beside,
+    Gone,
+}
+
+/// Follows the other train past our leading end, or past a camera beside the track.
+#[derive(Debug, Default)]
+pub struct Meeting {
+    /// Distance its front had left to the meeting point in the last frame (m).
+    gap: Option<f32>,
+    passing: Passing,
+}
+
+impl Meeting {
+    /// Volume of the rush to start now, if any: one for the front, a softer one for the rear.
+    /// `s` is the meeting point along the other track, `velocity` how fast it moves along it.
+    pub fn update(&mut self, other: &Oncoming, s: f32, velocity: f32) -> Option<f32> {
+        if other.speed == 0.0 {
+            self.gap = None;
+            return None;
+        }
+        let dir = other.speed.signum();
+        let front = if dir < 0.0 {
+            other.front_s
+        } else {
+            other.tail_s()
+        };
+        let gap = (s - front) * dir;
+        if gap > MEETING_REARM {
+            self.passing = Passing::Ahead;
+        }
+        let before = self.gap.replace(gap)?;
+        // Further than two trains can drive in one step: one of them was moved, or the view
+        // has changed.
+        if (gap - before).abs() > 2.0 * V_MAX * MAX_DT * 1.1 {
+            return None;
+        }
+        let passed = |length: f32| before + length > 0.0 && gap + length <= 0.0;
+        let share = match self.passing {
+            Passing::Ahead if passed(0.0) => {
+                self.passing = Passing::Beside;
+                1.0
+            }
+            Passing::Beside if passed(train_length()) => {
+                self.passing = Passing::Gone;
+                RUSH_REAR
+            }
+            _ => return None,
+        };
+        let volume = share * rush_volume((other.speed - velocity) * dir);
+        (volume > 0.0).then_some(volume)
+    }
+}
+
+/// The other train follows the service clock, so it stands still whenever that does.
+fn clock_stands(phase: Phase) -> bool {
+    matches!(phase, Phase::Briefing | Phase::Finished | Phase::Failed)
 }
 
 /// Rail joints between two positions along the track, whichever way it moved.
@@ -361,6 +516,7 @@ struct Shots {
     door: Handle<Clip>,
     buffer: Handle<Clip>,
     horn: Handle<Clip>,
+    rush: Handle<Clip>,
     caution: Handle<Clip>,
     speeding: Handle<Clip>,
 }
@@ -395,8 +551,9 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
             pitch: pitch.clone(),
         })
     };
-    for kind in LOOPS {
-        let samples = match kind {
+    let own = LOOPS.map(|kind| (kind, false));
+    for (kind, other) in own.into_iter().chain(OTHER_LOOPS.map(|kind| (kind, true))) {
+        let mut samples = match kind {
             LoopKind::Hum => synth::hum(),
             LoopKind::Motor => synth::motor(),
             LoopKind::Rolling => synth::rolling(),
@@ -404,11 +561,17 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
             LoopKind::BrakeSqueal => synth::brake_squeal(),
             LoopKind::CurveSqueal => synth::curve_squeal(),
         };
+        if other {
+            // Out of step with the same clip of our own train, which would sound hollow.
+            let half = samples.len() / 2;
+            samples.rotate_left(half);
+        }
         let pitch = Shared::new(1.0);
         commands.spawn((
             AudioPlayer(add_with(samples, true, &pitch, &cutoff)),
             SoundLoop {
                 kind,
+                other,
                 now: Mix {
                     volume: 0.0,
                     pitch: 1.0,
@@ -433,6 +596,7 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
         door: add(synth::door()),
         buffer: add(synth::buffer()),
         horn: add(synth::horn()),
+        rush: add(synth::rush()),
         caution,
         speeding,
     });
@@ -448,14 +612,15 @@ fn update_sound(
     controls: Res<Controls>,
     (service, route): (Option<Res<Service>>, Option<Res<Route>>),
     signals: Res<Signals>,
-    rig: Res<CameraRig>,
+    (rig, other): (Res<CameraRig>, Option<Res<Oncoming>>),
     shots: Res<Shots>,
     mut settings: ResMut<SoundSettings>,
     camera: Single<&Transform, With<Camera3d>>,
     vehicles: Query<&Transform, With<Vehicle>>,
-    mut loops: Query<(&mut SoundLoop, &mut AudioSink)>,
+    mut loops: Query<(&mut SoundLoop, Option<&mut AudioSink>)>,
     horns: Query<(), With<Horn>>,
     mut before: Local<Option<Before>>,
+    mut meeting: Local<Meeting>,
 ) {
     if keys.just_pressed(KeyCode::KeyM) {
         settings.on = !settings.on;
@@ -488,19 +653,77 @@ fn update_sound(
         .set(if in_cab { CAB_CUTOFF } else { OPEN_CUTOFF });
     let gain = if settings.on { MASTER * place } else { 0.0 };
 
+    let second = route.as_ref().and_then(|r| oncoming::track(r));
+    let mut passing = None;
+    let mut rush = None;
+    if let (Some(mut other), Some(second)) = (other.map(|o| *o), second) {
+        if service.as_ref().is_some_and(|s| clock_stands(s.phase)) {
+            other.speed = 0.0;
+        }
+        let trackside = rig.view == CameraView::Trackside;
+        let leading = train.leading_s(train.speed);
+        let ear = Listener {
+            at: camera.translation,
+            // From the train, not the camera, which jumps when the view changes.
+            velocity: if trackside {
+                Vec3::ZERO
+            } else {
+                track.tangent(leading) * train.speed
+            },
+        };
+        let mut heard = other_heard(&other, second, &ear);
+        // The rush belongs to our train, except beside the track.
+        let mut rush_place = place;
+        if in_cab {
+            heard.gain *= CAB_VOLUME;
+        } else if trackside {
+            rush_place = heard.gain;
+        }
+        let point = if in_cab || trackside {
+            ear.at
+        } else {
+            track.position(leading)
+        };
+        let s = second.nearest(point).0;
+        rush = meeting
+            .update(&other, s, ear.velocity.dot(second.tangent(s)))
+            .map(|volume| volume * rush_place);
+        passing = Some(heard);
+    } else {
+        *meeting = Meeting::default();
+    }
+    let own: f32 = LOOPS.iter().map(|&k| loop_mix(k, &heard).volume).sum();
+    let others = passing.map_or(0.0, |h| {
+        OTHER_LOOPS.iter().map(|&k| other_mix(k, &h).volume).sum()
+    });
+    let other_gain = if settings.on {
+        MASTER * room_for_other(own * place, others)
+    } else {
+        0.0
+    };
+
     let ease = damp_factor(EASE_RATE, time.delta_secs());
     let mut has_output = false;
-    for (mut sound, mut sink) in &mut loops {
-        has_output = true;
-        let want = loop_mix(sound.kind, &heard);
+    for (mut sound, sink) in &mut loops {
+        let (want, gain) = if !sound.other {
+            (loop_mix(sound.kind, &heard), gain)
+        } else if let Some(passing) = &passing {
+            (other_mix(sound.kind, passing), other_gain)
+        } else {
+            (sound.now, 0.0)
+        };
         sound.now.volume += (want.volume * gain - sound.now.volume) * ease;
         sound.now.pitch += (want.pitch - sound.now.pitch) * ease;
-        sink.set_volume(Volume::Linear(sound.now.volume));
         sound.pitch.set(sound.now.pitch);
+        if let Some(mut sink) = sink {
+            has_output = true;
+            sink.set_volume(Volume::Linear(sound.now.volume));
+        }
     }
 
     let expected = service.as_ref().and_then(|s| signals.ahead(s.leg, &train));
     let over = route
+        .as_ref()
         .and_then(|r| r.limit_at(&train))
         .is_some_and(|limit| is_speeding(train.speed, limit));
     let sped = before.as_ref().and_then(|b| b.speeding);
@@ -537,6 +760,9 @@ fn update_sound(
             Shot::Caution => play(&shots.caution, CAUTION * warning),
             Shot::Speeding => play(&shots.speeding, SPEEDING * warning),
         });
+    }
+    if let Some(volume) = rush {
+        commands.spawn(play(&shots.rush, volume / place.max(0.01)));
     }
     if keys.just_pressed(KeyCode::KeyH) && horns.is_empty() {
         commands.spawn((Horn, play(&shots.horn, HORN)));
@@ -653,9 +879,293 @@ mod tests {
                 worst = worst.max(LOOPS.iter().map(|&k| volume(k, &h)).sum());
             }
         }
-        // Clips peak at 0.9; the horn may come on top, or both warnings.
-        let peak = 0.9 * MASTER * (worst + HORN.max(CAUTION + SPEEDING));
+        // The horn may come on top, or both warnings.
+        let peak = synth::PEAK * MASTER * (worst + HORN.max(CAUTION + SPEEDING));
         assert!(peak <= 1.0, "{peak}");
+        // The other train only fills what is left, and the rush is no louder than the horn.
+        let heard = OtherHeard {
+            speed: V_MAX,
+            gain: 1.0,
+            doppler: 1.0,
+        };
+        let other: f32 = OTHER_LOOPS
+            .iter()
+            .map(|&k| other_mix(k, &heard).volume)
+            .sum();
+        for i in 0..=100 {
+            let own = worst * i as f32 / 100.0;
+            let both = own + other * room_for_other(own, other);
+            let peak = synth::PEAK * MASTER * (both + HORN.max(RUSH));
+            assert!(peak <= 1.0001, "{peak} with our own at {own}");
+        }
+        assert!(room_for_other(worst, other) > 0.0);
+    }
+
+    const OURS: f32 = 90.0 / 3.6;
+    const THEIRS: f32 = 100.0 / 3.6;
+
+    /// The other track, straight and 4.5 m to the right of ours.
+    fn beside() -> Track {
+        Track::open_line(&[Vec3::X * 4.5, Vec3::new(4.5, 0.0, -4000.0)])
+    }
+
+    /// One pass at `dt` per frame as (seconds, heard, eased pitch factor, eased gain). The
+    /// listener drives at `speed` in the cab; the other train meets it after 10 s.
+    fn pass(speed: f32, theirs: f32, dt: f32) -> Vec<(f32, OtherHeard, f32, f32)> {
+        let track = beside();
+        let ease = damp_factor(EASE_RATE, dt);
+        let (mut pitch, mut gain) = (None, 0.0);
+        (0..(23.0 / dt) as usize)
+            .map(|i| {
+                let t = i as f32 * dt - 10.0;
+                let ear = Listener {
+                    at: Vec3::new(0.0, 3.0, -2000.0 - speed * t),
+                    velocity: Vec3::NEG_Z * speed,
+                };
+                let front = 2000.0 + theirs * t;
+                let other = Oncoming {
+                    front_s: if theirs < 0.0 {
+                        front
+                    } else {
+                        front - train_length()
+                    },
+                    speed: theirs,
+                };
+                let heard = other_heard(&other, &track, &ear);
+                let eased = pitch.get_or_insert(heard.doppler);
+                *eased += (heard.doppler - *eased) * ease;
+                gain += (heard.gain - gain) * ease;
+                (t, heard, *eased, gain)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_pitch_falls_and_the_volume_peaks_as_the_other_train_passes() {
+        for (speed, theirs) in [(OURS, -THEIRS), (-OURS, THEIRS), (0.0, -THEIRS)] {
+            for fps in [30.0, 60.0, 144.0] {
+                let run = pass(speed, theirs, 1.0 / fps);
+                let beside = train_length() / (speed - theirs).abs();
+                let mut largest = 0.0_f32;
+                for w in run.windows(2) {
+                    let ((_, a, pa, _), (t, b, pb, _)) = (w[0], w[1]);
+                    assert!(b.doppler <= a.doppler + 1e-3, "pitch rises at {t}");
+                    if t < 0.0 {
+                        assert!(b.gain >= a.gain - 1e-4, "quieter at {t}");
+                    } else if t > beside + 1.0 / fps {
+                        assert!(b.gain <= a.gain + 1e-4, "louder at {t}");
+                    } else {
+                        assert_eq!(b.gain, 1.0, "at {t}");
+                    }
+                    largest = largest.max(pa - pb);
+                }
+                // Under a semitone per frame even at 30 fps.
+                assert!(largest < 1.7 / fps, "step of {largest} at {fps} fps");
+                let middle = run.iter().find(|r| r.0 > beside / 2.0).unwrap();
+                assert!((middle.1.doppler - 1.0).abs() < 0.002);
+                assert!((middle.2 - 1.0).abs() < 0.01, "{}", middle.2);
+            }
+        }
+    }
+
+    #[test]
+    fn the_pitch_follows_the_speed_of_sound() {
+        let run = pass(OURS, -THEIRS, 1.0 / 60.0);
+        let together = OURS + THEIRS;
+        for (got, parting) in [(run[300].1, -together), (run[run.len() - 1].1, together)] {
+            let want = SOUND_SPEED / (SOUND_SPEED + parting);
+            assert!((got.doppler / want - 1.0).abs() < 0.01, "{got:?} vs {want}");
+        }
+        assert!((run[300].1.doppler - 1.18).abs() < 0.01);
+        assert!((run[run.len() - 1].1.doppler - 0.87).abs() < 0.01);
+        // The same speed the same way changes nothing.
+        let ear = Listener {
+            at: Vec3::ZERO,
+            velocity: Vec3::X * 20.0,
+        };
+        assert_eq!(doppler(&ear, Vec3::X * 100.0, Vec3::X * 20.0), 1.0);
+    }
+
+    #[test]
+    fn the_real_curves_do_not_make_the_pitch_waver() {
+        let dir = std::path::Path::new(crate::route::ASSET_DIR);
+        let (track, route) = crate::route::load_route(dir).unwrap();
+        let second = oncoming::track(&route).unwrap();
+        // The train is beside the driver at every place along the line.
+        let mut s = 200.0;
+        while s < track.length() - 200.0 {
+            let ear = Listener {
+                at: track.position(s) + Vec3::Y * 3.0,
+                velocity: track.tangent(s) * OURS,
+            };
+            let other = Oncoming {
+                front_s: second.nearest(ear.at).0 - train_length() / 2.0,
+                speed: -THEIRS,
+            };
+            let heard = other_heard(&other, second, &ear);
+            assert!((heard.doppler - 1.0).abs() < 0.01, "{heard:?} at {s}");
+            s += 0.7;
+        }
+    }
+
+    #[test]
+    fn the_other_train_is_silent_at_a_stand() {
+        let heard = OtherHeard {
+            speed: 0.0,
+            gain: 1.0,
+            doppler: 1.0,
+        };
+        for kind in OTHER_LOOPS {
+            assert_eq!(other_mix(kind, &heard).volume, 0.0);
+        }
+    }
+
+    /// Rushes heard as the front of the other train comes towards us from 200 m away.
+    fn rushes(ours: f32, theirs: f32, dt: f32, seconds: f32) -> Vec<f32> {
+        let mut meeting = Meeting::default();
+        let dir = if theirs == 0.0 { -1.0 } else { theirs.signum() };
+        let start = 2000.0 - dir * 200.0;
+        (0..(seconds / dt) as usize)
+            .filter_map(|i| {
+                let t = i as f32 * dt;
+                let front = start + theirs * t;
+                let other = Oncoming {
+                    front_s: if dir < 0.0 {
+                        front
+                    } else {
+                        front - train_length()
+                    },
+                    speed: theirs,
+                };
+                meeting.update(&other, 2000.0 + ours * t, ours)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn air_rushes_once_for_the_front_and_softer_for_the_rear() {
+        for dt in [1.0 / 30.0, 1.0 / 60.0, 1.0 / 144.0] {
+            // Both ways, and past a train or a camera that stands still.
+            for (ours, theirs) in [(OURS, -THEIRS), (-20.0, THEIRS), (0.0, -THEIRS)] {
+                let heard = rushes(ours, theirs, dt, 30.0);
+                let front = rush_volume(ours.abs() + theirs.abs());
+                assert_eq!(heard.len(), 2, "{heard:?} for {ours} and {theirs}");
+                assert!((heard[0] - front).abs() < 1e-4 && heard[1] < 0.5 * front);
+            }
+            assert!(rushes(OURS, 0.0, dt, 30.0).is_empty(), "it stands");
+            assert!(rushes(1.0, -2.0, dt, 200.0).is_empty(), "too slow");
+        }
+        assert!(rush_volume(50.0) > 1.5 * rush_volume(30.0));
+    }
+
+    #[test]
+    fn no_rush_when_a_train_is_moved_or_turns_round() {
+        let other = |front_s: f32| Oncoming {
+            front_s,
+            speed: -THEIRS,
+        };
+        let mut meeting = Meeting::default();
+        assert_eq!(meeting.update(&other(3000.0), 2000.0, OURS), None);
+        // Put on the far side of us, and back again.
+        assert_eq!(meeting.update(&other(1900.0), 2000.0, OURS), None);
+        assert_eq!(meeting.update(&other(2001.0), 2000.0, OURS), None);
+        assert!(meeting.update(&other(1999.0), 2000.0, OURS).is_some());
+        // We reverse, so that our leading end is now the other one, further along its way.
+        let tail = 2000.0 - train_length();
+        assert_eq!(meeting.update(&other(1998.0), tail, -1.0), None);
+        assert_eq!(meeting.update(&other(tail + 1.0), tail, -1.0), None);
+        assert_eq!(meeting.update(&other(tail - 1.0), tail, -1.0), None);
+        // A new leg: it meets us again.
+        assert_eq!(meeting.update(&other(3000.0), 2000.0, OURS), None);
+        assert_eq!(meeting.update(&other(2001.0), 2000.0, OURS), None);
+        assert!(meeting.update(&other(1999.0), 2000.0, OURS).is_some());
+    }
+
+    /// The real system without a sound device.
+    fn quiet_app() -> App {
+        let dir = std::path::Path::new(crate::route::ASSET_DIR);
+        let (track, route) = crate::route::load_route(dir).unwrap();
+        let eye = track.position(2000.0) + Vec3::Y * 3.0;
+        let mut rig = CameraRig::default();
+        rig.view = CameraView::Cab;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                Duration::from_millis(16),
+            ))
+            .init_asset::<Clip>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Controls>()
+            .init_resource::<Signals>()
+            .init_resource::<Step>()
+            .insert_resource(rig)
+            .insert_resource(track)
+            .insert_resource(route)
+            .insert_resource(train_at(2000.0, OURS))
+            .add_systems(Startup, setup_sound)
+            .add_systems(Update, update_sound);
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::from_translation(eye)));
+        app
+    }
+
+    /// Volumes of all loops of one train after they have settled.
+    fn settled(app: &mut App, other: bool) -> Vec<f32> {
+        for _ in 0..120 {
+            app.update();
+        }
+        let world = app.world_mut();
+        let mut loops = world.query::<&SoundLoop>();
+        loops
+            .iter(world)
+            .filter(|l| l.other == other)
+            .map(|l| l.now.volume)
+            .collect()
+    }
+
+    #[test]
+    fn the_other_train_is_heard_when_it_exists_and_never_changes_our_own() {
+        let mut app = quiet_app();
+        let own = settled(&mut app, false);
+        assert_eq!(settled(&mut app, true), [0.0; 2], "no other train yet");
+
+        let front_s = {
+            let route = app.world().resource::<Route>();
+            let place = app.world().resource::<Track>().position(2000.0);
+            oncoming::track(route).unwrap().nearest(place).0 - 50.0
+        };
+        let other = |speed: f32| Oncoming { front_s, speed };
+        app.insert_resource(other(-THEIRS));
+        assert!(settled(&mut app, true).iter().all(|&v| v > 0.05));
+        assert_eq!(settled(&mut app, false), own);
+
+        app.insert_resource(other(0.0));
+        assert!(settled(&mut app, true).iter().all(|&v| v < 1e-4), "stands");
+
+        app.insert_resource(other(-THEIRS));
+        let service = Service::new(
+            app.world().resource::<Route>(),
+            crate::service::Leg::Outbound,
+        );
+        app.insert_resource(service.unwrap());
+        assert!(
+            settled(&mut app, true).iter().all(|&v| v < 1e-4),
+            "briefing"
+        );
+        app.world_mut().remove_resource::<Service>();
+        assert!(settled(&mut app, true).iter().all(|&v| v > 0.05));
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        assert!(settled(&mut app, true).iter().all(|&v| v < 1e-4), "muted");
+
+        app.world_mut().remove_resource::<Oncoming>();
+        assert!(settled(&mut app, true).iter().all(|&v| v < 1e-4), "gone");
     }
 
     #[test]
