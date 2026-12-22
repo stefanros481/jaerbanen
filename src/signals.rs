@@ -42,7 +42,6 @@ pub struct MainSignal {
     pub s: f32,
     pub leg: Leg,
     /// A station exit signal shows steady red instead of flashing.
-    #[allow(dead_code)] // only read by the masts
     pub exit: bool,
     /// Where its distant signal stands, if it has one.
     pub distant: Option<f32>,
@@ -60,11 +59,11 @@ const fn main_signal(s: f32, leg: Leg, exit: bool, distant: Option<f32>) -> Main
 /// Every main signal, in the order a train meets them on each leg.
 pub const SIGNALS: [MainSignal; 8] = [
     main_signal(255.0, Leg::Outbound, true, None),
-    main_signal(1460.0, Leg::Outbound, false, Some(660.0)),
+    main_signal(1460.0, Leg::Outbound, false, Some(640.0)),
     main_signal(2700.0, Leg::Outbound, false, Some(1900.0)),
-    main_signal(4215.0, Leg::Outbound, false, Some(3415.0)),
+    main_signal(4215.0, Leg::Outbound, false, Some(3520.0)),
     main_signal(4005.0, Leg::Return, false, None),
-    main_signal(2650.0, Leg::Return, false, Some(3450.0)),
+    main_signal(2650.0, Leg::Return, false, Some(3500.0)),
     main_signal(1215.0, Leg::Return, false, Some(2015.0)),
     // The distant signal shares the mast of the main signal at 1215 m.
     main_signal(620.0, Leg::Return, false, Some(1215.0)),
@@ -153,7 +152,6 @@ pub struct SignalEvents {
 pub struct Signals {
     pub main: [MainAspect; SIGNALS.len()],
     /// The distant signal of each main signal; dark where there is none.
-    #[allow(dead_code)] // only read by the masts; the panel goes by the main signal
     pub distant: [DistantAspect; SIGNALS.len()],
     /// The same for the whole leg, and again after a restart.
     pub situation: Situation,

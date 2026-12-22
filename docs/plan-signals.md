@@ -51,20 +51,20 @@ Positions are where the front of the train passes.
 | Main signal | Distant signal | Shows |
 |---|---|---|
 | Stavanger exit, 255 m | none | Red, then 21 before departure |
-| Block after Paradis, 1460 m | 660 m | Red until just before departure, then 22 |
+| Block after Paradis, 1460 m | 640 m | Red until just before departure, then 22 |
 | Block, 2700 m | 1900 m | **Varies** |
-| Block after Mariero, 4215 m | 3415 m | Always red: the end of the run |
+| Block after Mariero, 4215 m | 3520 m | Always red: the end of the run |
 
 **Return**
 
 | Main signal | Distant signal | Shows |
 |---|---|---|
 | Block at Mariero, 4005 m | none | Red, then 22 before departure |
-| Block, 2650 m | 3450 m | **Varies** |
+| Block, 2650 m | 3500 m | **Varies** |
 | Block after Paradis, 1215 m | 2015 m | Red until just before departure, then 22 |
 | Stavanger entry, 620 m | on the 1215 m mast | **Varies**, otherwise 21 |
 
-800 m between distant and main is enough to stop from 100 km/h at 0.5 m/s² (772 m). A mast that would stand in a road, building or platform is moved a little, with the search the gradient posts use.
+At least 800 m between distant and main is enough to stop from 100 km/h at 0.5 m/s² (772 m). The one for 4215 m has 695 m, as a hill hides it further out; the train stops at Mariero before that anyway. A mast that would stand in a road, building or platform is moved a little, with the search the gradient posts use.
 
 ### Situations
 At most one varying signal per leg is against the train:
@@ -160,3 +160,8 @@ Other trains, switches and routes, shunting signals, the real safety system's br
 - The curve check covers the line up to the end of the last platform. A 5 m kink near the buffer stop (4309 m, 90 km/h) lies beyond the end signal.
 - With all signals clear, the automated driver reaches Paradis 10 s early, Mariero 12 s early, Paradis on the return 12 s early and Stavanger 10 s early. For that, Stavanger was moved to 930 s; at the planned 920 s there was no slack.
 - `TRAIN_SIM_SITUATION` (`clear`, `approach`, `held`) and `TRAIN_SIM_SPEED` (km/h) were added for screenshots.
+- **Distant signals moved** after looking from the cab: 660 to 640 m, 3415 to 3520 m and 3450 to 3500 m. They were hidden, or hid another signal.
+- **The main signal at 620 m is hidden by trees** until about 175 m before it, and good sight starts only at 760 m. When it opens on approach (from 300 m), the driver never sees it red and has only the distant signal and the panel to go by.
+- **The signal at 1460 m stands on the left**, as it cannot be seen on the right.
+- Lamps are 0.94 m across and boards 2.9 m wide, far larger than real ones. The red lamp sits between the two greens so that one and two greens can be told apart; that order was not checked against the rules.
+- `TRAIN_SIM_ASPECT` and `TRAIN_SIM_LEG` were added for screenshots.

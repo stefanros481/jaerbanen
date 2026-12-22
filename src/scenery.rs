@@ -5,10 +5,13 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 
-use crate::gradient_posts::{Surroundings, posts_data};
+use crate::gradient_posts::{post_points, posts_data};
+use crate::lineside::Surroundings;
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Service};
+use crate::signal_masts::{masts_data, placed_masts, spawn_lamps};
+use crate::speed_boards::{board_points, boards_data, placed_boards};
 use crate::terrain::Terrain;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
@@ -547,15 +550,31 @@ pub fn spawn_scenery(
         }
     }
     let skyline = Skyline::from_buildings(&features.buildings, 2.0);
-    let posts = posts_data(&Surroundings {
+    let around = Surroundings {
         track,
         platforms: &route.platforms,
         features,
         terrain,
         skyline: &skyline,
-    });
+    };
+    let placed = around.placed_posts();
+    let posts = posts_data(&around, &placed);
     spawn(posts.frame, &painted);
     spawn(posts.faces, &reflective);
+    let mut taken = post_points(track, &placed);
+    let boards = placed_boards(&around, &route.speed_limits, &taken);
+    taken.extend(board_points(track, &boards));
+    // Without speed limits there are no boards, and an empty mesh cannot be drawn.
+    if !boards.is_empty() {
+        let boards = boards_data(&around, &boards);
+        spawn(boards.frame, &painted);
+        spawn(boards.faces, &reflective);
+    }
+    let masts = placed_masts(&around, &taken);
+    let masts_mesh = masts_data(&around, &masts);
+    spawn(masts_mesh.frame, &painted);
+    spawn(masts_mesh.edges, &reflective);
+    spawn_lamps(commands, meshes, materials, &around, &masts);
     commands.insert_resource(skyline);
 
     let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)

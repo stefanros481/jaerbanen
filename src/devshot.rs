@@ -7,6 +7,10 @@
 //! is given), `doors` (boarding at Paradis) or `summary` (sample results at Mariero).
 //! `TRAIN_SIM_SITUATION` puts a signal against the train: `clear` (the default), `approach`
 //! or `held`. `TRAIN_SIM_SPEED` gives the train a speed to start with, in km/h.
+//! `TRAIN_SIM_LEG=return` looks the way the return leg goes, from the last carriage; the head
+//! position is still that of the locomotive.
+//! `TRAIN_SIM_ASPECT` (`stop`, `reduced`, `go` or `dark`) makes all signals show this, with
+//! the matching distant aspect; flashing lamps stay lit.
 
 use std::time::Duration;
 
@@ -19,9 +23,10 @@ use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 
 use crate::camera::{CameraRig, CameraView};
-use crate::controls;
+use crate::controls::{self, Controls};
 use crate::service::{Leg, Phase, Service, StopResult, score};
-use crate::signals::{Signals, Situation, varying};
+use crate::signal_masts::ForcedAspect;
+use crate::signals::{DistantAspect, MainAspect, Signals, Situation, varying};
 use crate::train::Train;
 
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
@@ -38,6 +43,7 @@ struct ShotRequest {
     state: Option<String>,
     situation: Option<Situation>,
     speed: Option<f32>,
+    leg: Leg,
     target: RenderTarget,
     frame: u32,
 }
@@ -61,6 +67,17 @@ fn parse_situation(s: &str) -> Option<Situation> {
         "held" => Some(Situation::Held(signal)),
         _ => None,
     }
+}
+
+fn parse_aspect(s: &str) -> Option<ForcedAspect> {
+    let (main, distant) = match s.to_ascii_lowercase().as_str() {
+        "stop" => (MainAspect::Stop, DistantAspect::ExpectStop),
+        "reduced" => (MainAspect::Reduced, DistantAspect::ExpectReduced),
+        "go" => (MainAspect::Go, DistantAspect::ExpectGo),
+        "dark" => (MainAspect::Dark, DistantAspect::Dark),
+        _ => return None,
+    };
+    Some(ForcedAspect { main, distant })
 }
 
 /// True when the game only runs to take a screenshot.
@@ -95,6 +112,9 @@ pub fn plugin(app: &mut App) {
         return;
     };
     let env = |k: &str| std::env::var(k).ok();
+    if let Some(aspect) = env("TRAIN_SIM_ASPECT").and_then(|v| parse_aspect(&v)) {
+        app.insert_resource(aspect);
+    }
     app.insert_resource(ShotRequest {
         path,
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),
@@ -102,6 +122,10 @@ pub fn plugin(app: &mut App) {
         state: env("TRAIN_SIM_STATE"),
         situation: env("TRAIN_SIM_SITUATION").and_then(|v| parse_situation(&v)),
         speed: env("TRAIN_SIM_SPEED").and_then(|v| v.parse().ok()),
+        leg: match env("TRAIN_SIM_LEG").as_deref() {
+            Some("return") => Leg::Return,
+            _ => Leg::Outbound,
+        },
         target: RenderTarget::default(),
         frame: 0,
     })
@@ -144,6 +168,7 @@ fn take_shot(
     mut req: ResMut<ShotRequest>,
     mut train: ResMut<Train>,
     mut rig: ResMut<CameraRig>,
+    mut controls: ResMut<Controls>,
     service: Option<ResMut<Service>>,
     mut signals: ResMut<Signals>,
     mut exit: MessageWriter<AppExit>,
@@ -174,6 +199,10 @@ fn take_shot(
         }
         if let Some(kmh) = req.speed {
             train.speed = kmh / 3.6;
+        }
+        if req.leg == Leg::Return {
+            // Forward, neutral, reverse: the camera looks the way the reverser points.
+            controls.reverser_index = 2;
         }
         if let Some(view) = req.view {
             while rig.view != view {
