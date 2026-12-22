@@ -22,8 +22,12 @@ pub const MAX_DT: f32 = 0.05;
 /// Comfortable lateral acceleration on (canted) track, used for curve speed limits.
 pub const LATERAL_ACCEL_LIMIT: f32 = 1.5;
 /// How far ahead of the train the curve warning looks (m).
-/// Slowing from 120 to 82 km/h, a typical curve limit, takes 296 m at full service brake.
-pub const LOOKAHEAD: f32 = 300.0;
+/// Slowing from 120 to 82 km/h, a typical curve limit, takes 312 m at full service brake
+/// on the steepest descent of the line (284 m on the level).
+pub const LOOKAHEAD: f32 = 350.0;
+pub const GRAVITY: f32 = 9.81;
+/// 1.0 is the real effect of slopes; larger exaggerates it.
+pub const SLOPE_EFFECT: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reverser {
@@ -58,9 +62,17 @@ fn drag(speed: f32) -> f32 {
     DRAG_BASE + DRAG_QUAD * speed * speed
 }
 
-/// Advances the signed speed along +s (m/s) by `dt` seconds.
-/// Brakes and drag never push the speed through zero.
-pub fn step_speed(speed: f32, input: &DriveInput, dt: f32) -> f32 {
+/// Acceleration along +s (m/s^2) from a slope of `gradient` metres of rise per metre along
+/// +s; negative when the line rises with +s.
+pub fn slope_accel(gradient: f32) -> f32 {
+    -GRAVITY * SLOPE_EFFECT * gradient
+}
+
+/// Advances the signed speed along +s (m/s) by `dt` seconds. `slope` is the acceleration
+/// from `slope_accel`.
+/// The speed never passes through zero within a step, and a standing train is held until
+/// traction can move it the way the reverser points.
+pub fn step_speed(speed: f32, input: &DriveInput, slope: f32, dt: f32) -> f32 {
     let dt = dt.clamp(0.0, MAX_DT);
     let dir = input.reverser.direction();
     let limit = if dir < 0.0 { V_MAX_REVERSE } else { V_MAX };
@@ -72,6 +84,11 @@ pub fn step_speed(speed: f32, input: &DriveInput, dt: f32) -> f32 {
         let x = (speed.abs() / limit).min(1.0);
         dir * input.throttle.clamp(0.0, 1.0) * TRACTION_ACCEL * (1.0 - x * x)
     };
+    let pull = traction + slope;
+    // The holding brake: a slope alone never starts the train, not even the right way.
+    if speed == 0.0 && (traction == 0.0 || pull * dir <= 0.0) {
+        return 0.0;
+    }
 
     let brake = if input.emergency {
         EMERGENCY_BRAKE
@@ -80,8 +97,8 @@ pub fn step_speed(speed: f32, input: &DriveInput, dt: f32) -> f32 {
     };
     let resist = (brake + drag(speed.abs())) * dt;
 
-    let mut v = speed + traction * dt;
-    if v.abs() <= resist {
+    let mut v = speed + pull * dt;
+    if v.abs() <= resist || v * speed < 0.0 {
         v = 0.0;
     } else {
         v -= v.signum() * resist;
@@ -136,8 +153,24 @@ mod tests {
         }
     }
 
-    /// Runs the dynamics until `done(speed)` or `max_t` seconds; returns (time, distance, speed).
+    /// Acceleration on a slope of 10 per mille rising / falling with +s.
+    const UP: f32 = -0.0981;
+    const DOWN: f32 = 0.0981;
+
+    /// `run_on` on the level.
     fn run(
+        speed: f32,
+        inp: DriveInput,
+        dt: f32,
+        max_t: f32,
+        done: impl Fn(f32) -> bool,
+    ) -> (f32, f32, f32) {
+        run_on(0.0, speed, inp, dt, max_t, done)
+    }
+
+    /// Runs the dynamics until `done(speed)` or `max_t` seconds; returns (time, distance, speed).
+    fn run_on(
+        slope: f32,
         mut speed: f32,
         inp: DriveInput,
         dt: f32,
@@ -146,7 +179,7 @@ mod tests {
     ) -> (f32, f32, f32) {
         let (mut t, mut d) = (0.0, 0.0);
         while t < max_t && !done(speed) {
-            speed = step_speed(speed, &inp, dt);
+            speed = step_speed(speed, &inp, slope, dt);
             d += speed * dt;
             t += dt;
         }
@@ -176,7 +209,7 @@ mod tests {
         let mut v = V_MAX;
         // Rolling resistance is small, so coasting from 120 km/h takes about 20 minutes.
         for _ in 0..(1500 * 60) {
-            let next = step_speed(v, &inp, DT);
+            let next = step_speed(v, &inp, 0.0, DT);
             assert!(next <= v && next >= 0.0);
             v = next;
         }
@@ -207,7 +240,7 @@ mod tests {
             let inp = input(0.0, 1.0, rev);
             let mut v = start;
             for _ in 0..600 {
-                v = step_speed(v, &inp, DT);
+                v = step_speed(v, &inp, 0.0, DT);
                 assert!(v * start >= 0.0, "crossed zero: {v}");
             }
             assert_eq!(v, 0.0);
@@ -216,7 +249,7 @@ mod tests {
 
     #[test]
     fn neutral_gives_no_acceleration() {
-        let v = step_speed(0.0, &input(1.0, 0.0, Reverser::Neutral), DT);
+        let v = step_speed(0.0, &input(1.0, 0.0, Reverser::Neutral), 0.0, DT);
         assert_eq!(v, 0.0);
     }
 
@@ -234,8 +267,8 @@ mod tests {
 
     #[test]
     fn brake_interlock_cuts_traction() {
-        let free = step_speed(5.0, &input(1.0, 0.0, Reverser::Forward), DT);
-        let held = step_speed(5.0, &input(1.0, 0.5, Reverser::Forward), DT);
+        let free = step_speed(5.0, &input(1.0, 0.0, Reverser::Forward), 0.0, DT);
+        let held = step_speed(5.0, &input(1.0, 0.5, Reverser::Forward), 0.0, DT);
         assert!(free > 5.0);
         assert!(held < 5.0, "brake applied but speed rose to {held}");
     }
@@ -243,7 +276,7 @@ mod tests {
     #[test]
     fn tiny_throttle_does_not_overcome_standstill_friction() {
         assert_eq!(
-            step_speed(0.0, &input(0.01, 0.0, Reverser::Forward), DT),
+            step_speed(0.0, &input(0.01, 0.0, Reverser::Forward), 0.0, DT),
             0.0
         );
     }
@@ -262,7 +295,90 @@ mod tests {
     #[test]
     fn dt_is_clamped() {
         let inp = input(1.0, 0.0, Reverser::Forward);
-        assert_eq!(step_speed(0.0, &inp, 10.0), step_speed(0.0, &inp, MAX_DT));
+        assert_eq!(
+            step_speed(0.0, &inp, 0.0, 10.0),
+            step_speed(0.0, &inp, 0.0, MAX_DT)
+        );
+    }
+
+    #[test]
+    fn slope_pulls_downhill() {
+        assert!((slope_accel(0.010) + 0.0981).abs() < 1e-6);
+        assert!((slope_accel(-0.010) - 0.0981).abs() < 1e-6);
+        assert_eq!(slope_accel(0.0), 0.0);
+    }
+
+    #[test]
+    fn climbing_is_slower_and_descending_brakes_longer() {
+        let full = input(1.0, 0.0, Reverser::Forward);
+        let time_to_80 = |slope| run_on(slope, 0.0, full, DT, 300.0, |v| v >= 80.0 / 3.6).0;
+        assert!(time_to_80(UP) > time_to_80(0.0) + 1.0);
+        assert!(time_to_80(DOWN) < time_to_80(0.0) - 1.0);
+
+        let brake = input(0.0, 1.0, Reverser::Forward);
+        let stop = |slope| run_on(slope, V_MAX, brake, DT, 120.0, |v| v == 0.0).1;
+        assert!(stop(DOWN) > stop(0.0) + 20.0);
+        assert!(stop(UP) < stop(0.0) - 20.0);
+    }
+
+    #[test]
+    fn top_speeds_hold_downhill() {
+        for (rev, slope, top) in [
+            (Reverser::Forward, DOWN, V_MAX),
+            (Reverser::Reverse, UP, -V_MAX_REVERSE),
+        ] {
+            let (_, _, v) = run_on(slope, 0.0, input(1.0, 0.0, rev), DT, 600.0, |_| false);
+            assert_eq!(v, top);
+        }
+    }
+
+    #[test]
+    fn standing_train_is_held_on_a_slope() {
+        for dt in [1.0 / 30.0, 1.0 / 144.0] {
+            for slope in [UP, DOWN] {
+                for rev in [Reverser::Forward, Reverser::Neutral, Reverser::Reverse] {
+                    let (_, d, v) = run_on(slope, 0.0, input(0.0, 0.0, rev), dt, 60.0, |_| false);
+                    assert_eq!((d, v), (0.0, 0.0), "{rev:?} on {slope}");
+                }
+                // Neutral holds whatever the throttle says.
+                let neutral = input(1.0, 0.0, Reverser::Neutral);
+                assert_eq!(run_on(slope, 0.0, neutral, dt, 60.0, |_| false).1, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn hill_start_needs_enough_throttle_and_never_rolls_back() {
+        for (rev, slope) in [(Reverser::Forward, UP), (Reverser::Reverse, DOWN)] {
+            for dt in [1.0 / 30.0, 1.0 / 144.0] {
+                let mut v = 0.0;
+                for _ in 0..(10.0 / dt) as usize {
+                    let next = step_speed(v, &input(1.0, 0.0, rev), slope, dt);
+                    assert!(next * rev.direction() > v * rev.direction());
+                    v = next;
+                }
+                // 0.09 m/s^2 of traction against 0.098 of slope.
+                let weak = run_on(slope, 0.0, input(0.1, 0.0, rev), dt, 60.0, |_| false);
+                assert_eq!((weak.1, weak.2), (0.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn running_out_of_speed_uphill_ends_at_a_stand() {
+        for (start, rev, slope) in [
+            (3.0, Reverser::Forward, UP),
+            (-3.0, Reverser::Reverse, DOWN),
+        ] {
+            for dt in [1.0 / 30.0, 1.0 / 144.0] {
+                let mut v = start;
+                for _ in 0..(60.0 / dt) as usize {
+                    v = step_speed(v, &input(0.0, 0.0, rev), slope, dt);
+                    assert!(v * start >= 0.0, "rolled back: {v}");
+                }
+                assert_eq!(v, 0.0);
+            }
+        }
     }
 
     #[test]

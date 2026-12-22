@@ -8,7 +8,7 @@ use bevy::prelude::*;
 
 use crate::controls::Controls;
 use crate::mesh_data::MeshData;
-use crate::physics::{DriveInput, MAX_DT, step_speed};
+use crate::physics::{DriveInput, MAX_DT, slope_accel, step_speed};
 use crate::service::Service;
 use crate::track::Track;
 use crate::track_mesh::{GAUGE, RAIL_TOP};
@@ -335,6 +335,13 @@ impl Train {
             self.head_s - train_length()
         }
     }
+
+    /// Average slope under the train: metres of rise per metre along +s. Using the heights
+    /// of the two ends makes it change smoothly over a crest without any filtering.
+    pub fn gradient(&self, track: &Track) -> f32 {
+        let length = train_length();
+        (track.position(self.head_s).y - track.position(self.head_s - length).y) / length
+    }
 }
 
 /// Total length of the consist including coupling gaps (m).
@@ -503,9 +510,10 @@ pub fn start_head() -> f32 {
 pub struct Step {
     /// Simulated time (s); shorter than the frame when that exceeds `MAX_DT`.
     pub dt: f32,
-    /// Rate at which the speed fell through driving and braking (m/s^2), without buffer impacts.
+    /// Rate at which the speed fell through driving, braking and slopes (m/s^2), without
+    /// buffer impacts.
     pub decel: f32,
-    /// The brakes brought the train to a stand in this step.
+    /// The train came to a stand in this step, by its brakes or on a climb.
     pub stopped: bool,
     /// Speed of an impact with a buffer stop (m/s), only in the step it happens.
     pub buffer_speed: Option<f32>,
@@ -515,7 +523,7 @@ pub struct Step {
 pub fn step_train(track: &Track, train: &mut Train, input: &DriveInput, dt: f32) -> Step {
     let dt = dt.clamp(0.0, MAX_DT);
     let before = train.speed;
-    let driven = step_speed(before, input, dt);
+    let driven = step_speed(before, input, slope_accel(train.gradient(track)), dt);
     let (head_s, speed) = advance(track, train.head_s, driven, dt);
     // Pushing against a buffer the train already stands at is not another impact.
     let hit = speed != driven && head_s != train.head_s;
@@ -565,6 +573,7 @@ pub fn place_vehicles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::physics::{LOOKAHEAD, Reverser, V_MAX, V_MAX_REVERSE};
 
     #[test]
     fn open_line_train_stops_at_both_buffer_stops() {
@@ -598,7 +607,7 @@ mod tests {
             throttle: 1.0,
             brake: 0.0,
             emergency: false,
-            reverser: crate::physics::Reverser::Forward,
+            reverser: Reverser::Forward,
         };
         let steps: Vec<Step> = (0..200)
             .map(|_| step_train(&track, &mut train, &input, 0.02))
@@ -608,6 +617,128 @@ mod tests {
         assert!(hits[0] > 5.0 && hits[0] < 6.0);
         assert!(steps.iter().all(|s| s.decel <= 0.0 && !s.stopped));
         assert_eq!(step_train(&track, &mut train, &input, 0.0).decel, 0.0);
+    }
+
+    fn real_track() -> Track {
+        let dir = std::path::Path::new(crate::route::ASSET_DIR);
+        crate::route::load_route(dir).expect("route data").0
+    }
+
+    fn train_at(head_s: f32) -> Train {
+        Train { head_s, speed: 0.0 }
+    }
+
+    /// The steepest climb and descent (along +s) of the real line, with the head there.
+    fn steepest(track: &Track) -> [(f32, f32); 2] {
+        let (lo, hi) = head_limits(track).unwrap();
+        let slopes = (lo as usize..=hi as usize)
+            .map(|s| (s as f32, train_at(s as f32).gradient(track)))
+            .collect::<Vec<_>>();
+        let by_slope = |a: &&(f32, f32), b: &&(f32, f32)| a.1.total_cmp(&b.1);
+        [
+            *slopes.iter().max_by(by_slope).unwrap(),
+            *slopes.iter().min_by(by_slope).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn gradient_on_the_real_route() {
+        let track = real_track();
+        let [(_, up), (_, down)] = steepest(&track);
+        assert!((0.009..=0.010).contains(&up), "steepest climb {up}");
+        assert!((-0.010..=-0.009).contains(&down), "steepest descent {down}");
+        // At the Paradis stop: up on the way out, so the pull is backwards, and helps
+        // the train along on the way back.
+        let paradis = train_at(1390.25).gradient(&track);
+        assert!((0.006..0.009).contains(&paradis), "Paradis {paradis}");
+        assert!(slope_accel(paradis) < 0.0);
+    }
+
+    #[test]
+    fn gradient_wraps_on_a_loop() {
+        let height = |s: f32| 5.0 * (s / 800.0 * std::f32::consts::TAU).sin();
+        let track = Track::closed_loop(&[
+            Vec3::new(0.0, height(0.0), 0.0),
+            Vec3::new(0.0, height(200.0), -200.0),
+            Vec3::new(200.0, height(400.0), -200.0),
+            Vec3::new(200.0, height(600.0), 0.0),
+        ]);
+        // The tail is still behind the seam; the slope runs on smoothly across it.
+        let before = train_at(track.length() - 0.5).gradient(&track);
+        let after = train_at(0.5).gradient(&track);
+        assert!(after > 0.01, "{after}");
+        assert!((before - after).abs() < 1e-3, "{before} vs {after}");
+    }
+
+    #[test]
+    fn climb_brings_the_train_to_one_stand() {
+        let track = real_track();
+        let [(up_s, _), (down_s, _)] = steepest(&track);
+        // Coasting uphill, forwards and with the carriages leading.
+        for (head_s, speed, reverser) in [
+            (up_s, 2.0, Reverser::Forward),
+            (down_s, -2.0, Reverser::Reverse),
+        ] {
+            for dt in [1.0 / 30.0, 1.0 / 144.0] {
+                let mut train = Train { head_s, speed };
+                let input = DriveInput {
+                    throttle: 0.0,
+                    brake: 0.0,
+                    emergency: false,
+                    reverser,
+                };
+                let stops = (0..(90.0 / dt) as usize)
+                    .filter(|_| step_train(&track, &mut train, &input, dt).stopped)
+                    .count();
+                assert_eq!((stops, train.speed), (1, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn service_brake_stops_on_the_steepest_descents() {
+        let track = real_track();
+        let [(up_s, _), (down_s, _)] = steepest(&track);
+        for (head_s, speed) in [(down_s, V_MAX), (up_s, -V_MAX_REVERSE)] {
+            let slope = slope_accel(train_at(head_s).gradient(&track));
+            assert!(slope * speed > 0.0, "not a descent");
+            let input = DriveInput {
+                throttle: 0.0,
+                brake: 1.0,
+                emergency: false,
+                reverser: Reverser::Neutral,
+            };
+            let (mut v, mut t) = (speed, 0.0);
+            while v != 0.0 && t < 60.0 {
+                v = step_speed(v, &input, slope, 0.02);
+                t += 0.02;
+            }
+            assert_eq!(v, 0.0);
+        }
+    }
+
+    #[test]
+    fn curve_warning_leaves_room_to_brake_on_the_steepest_descent() {
+        let track = real_track();
+        let slope = slope_accel(steepest(&track)[1].1);
+        let input = DriveInput {
+            throttle: 0.0,
+            brake: 1.0,
+            emergency: false,
+            reverser: Reverser::Forward,
+        };
+        let distance = |slope: f32| {
+            let (mut v, mut d) = (V_MAX, 0.0);
+            while v > 82.0 / 3.6 {
+                v = step_speed(v, &input, slope, 0.005);
+                d += v * 0.005;
+            }
+            d
+        };
+        let (level, descent) = (distance(0.0), distance(slope));
+        assert!((level - 284.0).abs() < 3.0, "{level}");
+        assert!((descent - 312.0).abs() < 3.0, "{descent}");
+        assert!(descent < LOOKAHEAD);
     }
 
     #[test]
