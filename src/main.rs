@@ -1,6 +1,7 @@
 mod camera;
 mod controls;
 mod devshot;
+mod gradient_posts;
 mod hud;
 mod mesh_data;
 mod physics;

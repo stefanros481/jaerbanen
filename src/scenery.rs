@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 
+use crate::gradient_posts::{Surroundings, posts_data};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Service};
@@ -32,7 +33,7 @@ fn chunk_key(x: f32, z: f32) -> (i32, i32) {
     ((x / CHUNK).floor() as i32, (z / CHUNK).floor() as i32)
 }
 
-fn srgb(r: f32, g: f32, b: f32) -> [f32; 4] {
+pub fn srgb(r: f32, g: f32, b: f32) -> [f32; 4] {
     Color::srgb(r, g, b).to_linear().to_f32_array()
 }
 
@@ -497,6 +498,11 @@ pub fn spawn_scenery(
         depth_bias: 20.0,
         ..default()
     });
+    let reflective = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        ..default()
+    });
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
         commands.spawn((
             Mesh3d(meshes.add(m.into_mesh())),
@@ -540,6 +546,15 @@ pub fn spawn_scenery(
             spawn(stop_mark_data(&stop.platform, track, lead_s), &painted);
         }
     }
+    let posts = posts_data(&Surroundings {
+        track,
+        platforms: &route.platforms,
+        features,
+        terrain,
+        skyline: &Skyline::from_buildings(&features.buildings, 2.0),
+    });
+    spawn(posts.frame, &painted);
+    spawn(posts.faces, &reflective);
 
     let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)
         .map(|k| meshes.add(tree_data(k).into_mesh()))
