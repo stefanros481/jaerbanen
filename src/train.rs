@@ -207,6 +207,51 @@ pub fn locomotive_data() -> VehicleData {
     d
 }
 
+/// Door positions along a carriage, either way from its centre, and door width (m).
+const DOOR_Z: f32 = 11.0;
+const DOOR_WIDTH: f32 = 1.2;
+
+/// Sliding door leaf of a carriage. It hangs outside the body, in front of the dark doorway.
+#[derive(Component, Debug)]
+pub struct DoorLeaf {
+    /// +1 right of the direction of increasing `s`, -1 left.
+    side: f32,
+    /// Position along the carriage when closed.
+    closed_z: f32,
+}
+
+/// Door leaf centred on its own origin, standing on the carriage floor.
+pub fn door_leaf_data() -> MeshData {
+    let mut m = MeshData::default();
+    let half = DOOR_WIDTH / 2.0;
+    m.push_aabb(Vec3::new(-0.015, 1.1, -half), Vec3::new(0.015, 3.2, half));
+    m.fill_color(Color::srgb(0.12, 0.27, 0.60).to_linear().to_f32_array());
+    m.push_aabb(Vec3::new(-0.02, 1.9, -0.35), Vec3::new(0.02, 2.95, 0.35));
+    m.fill_color(Color::srgb(0.04, 0.05, 0.07).to_linear().to_f32_array());
+    m
+}
+
+/// Offset of a door leaf from its carriage; opening slides it towards the middle.
+fn door_leaf_position(leaf: &DoorLeaf, open: f32) -> Vec3 {
+    let slide = -leaf.closed_z.signum() * DOOR_WIDTH * open;
+    Vec3::new(leaf.side * 1.50, 0.0, leaf.closed_z + slide)
+}
+
+/// Slides the doors on the platform side as far as the service has opened them.
+pub fn animate_doors(service: Res<Service>, mut leaves: Query<(&DoorLeaf, &mut Transform)>) {
+    for (leaf, mut transform) in &mut leaves {
+        let open = if leaf.side == service.door_side {
+            service.doors
+        } else {
+            0.0
+        };
+        let position = door_leaf_position(leaf, open);
+        if transform.translation != position {
+            transform.translation = position;
+        }
+    }
+}
+
 /// Passenger carriage, 24 m, 2.9 m wide, 3.8 m above the rail head.
 pub fn carriage_data() -> VehicleData {
     let mut d = VehicleData::default();
@@ -234,16 +279,20 @@ pub fn carriage_data() -> VehicleData {
                 Vec3::new(x + 0.01, 3.0, z + 0.9),
             );
         }
-        for z in [-11.0_f32, 11.0] {
+        for z in [-DOOR_Z, DOOR_Z] {
             d.dark.push_aabb(
                 Vec3::new(x - 0.015, 1.1, z - 0.6),
                 Vec3::new(x + 0.015, 3.2, z + 0.6),
             );
         }
-        d.accent.push_aabb(
-            Vec3::new(x - 0.015, 1.25, -half_l + 0.1),
-            Vec3::new(x + 0.015, 1.55, half_l - 0.1),
-        );
+        // Stripe along the side, interrupted at the doors.
+        let (gap0, gap1) = (DOOR_Z - DOOR_WIDTH / 2.0, DOOR_Z + DOOR_WIDTH / 2.0);
+        for (z0, z1) in [(-half_l + 0.1, -gap1), (-gap0, gap0), (gap1, half_l - 0.1)] {
+            d.accent.push_aabb(
+                Vec3::new(x - 0.015, 1.25, z0),
+                Vec3::new(x + 0.015, 1.55, z1),
+            );
+        }
     }
 
     // Roof air-conditioning strip, underfloor equipment, end gear and bogies.
@@ -356,7 +405,10 @@ pub fn spawn_train(
     let dark = paint(Color::srgb(0.04, 0.05, 0.07), 0.2, 0.2);
     let steel = paint(Color::srgb(0.40, 0.41, 0.43), 0.9, 0.4);
 
+    let leaf_paint = paint(Color::WHITE, 0.1, 0.5); // coloured per vertex
+
     let mut add = |d: MeshData| meshes.add(d.into_mesh());
+    let leaf_mesh = add(door_leaf_data());
     let loco = locomotive_data();
     let loco_handles = [
         add(loco.paint),
@@ -392,6 +444,20 @@ pub fn spawn_train(
             .with_children(|parent| {
                 for (h, m) in handles.iter().zip(mats) {
                     parent.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.clone())));
+                }
+                if i == 0 {
+                    return; // no passenger doors on the locomotive
+                }
+                for side in [-1.0, 1.0] {
+                    for closed_z in [-DOOR_Z, DOOR_Z] {
+                        let leaf = DoorLeaf { side, closed_z };
+                        parent.spawn((
+                            Mesh3d(leaf_mesh.clone()),
+                            MeshMaterial3d(leaf_paint.clone()),
+                            Transform::from_translation(door_leaf_position(&leaf, 0.0)),
+                            leaf,
+                        ));
+                    }
                 }
             });
     }
@@ -559,6 +625,26 @@ mod tests {
         for (name, d) in [("loco", locomotive_data()), ("carriage", carriage_data())] {
             for (k, m) in d.all().iter().enumerate() {
                 assert_valid(m, &format!("{name} mesh {k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn door_leaves_stay_between_body_and_platform() {
+        let data = door_leaf_data();
+        assert_valid(&data, "door leaf");
+        let (lo, hi) = data.bounds();
+        for side in [-1.0, 1.0] {
+            for closed_z in [-DOOR_Z, DOOR_Z] {
+                let leaf = DoorLeaf { side, closed_z };
+                for open in [0.0, 0.5, 1.0] {
+                    let p = door_leaf_position(&leaf, open);
+                    assert!(p.x.abs() + lo.x > 1.475 && p.x.abs() + hi.x < 1.65);
+                    assert!(p.z.abs() + hi.z < CARRIAGE_LENGTH / 2.0);
+                }
+                // Fully open, the doorway is clear.
+                let slid = (door_leaf_position(&leaf, 1.0).z - closed_z).abs();
+                assert!(slid >= DOOR_WIDTH - 1e-4);
             }
         }
     }

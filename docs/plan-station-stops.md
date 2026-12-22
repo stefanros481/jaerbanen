@@ -5,7 +5,7 @@ The train drives the real 4.3 km line Stavanger S - Paradis - Mariero, but there
 
 Planned by a master agent merging two sub-agent reports (gameplay design, technical architecture). Run times and braking figures come from a throwaway simulation using the constants in `physics.rs` and `controls.rs`; scoring weights, tolerances and dwell times are judgement calls to tune by playing.
 
-## Open decisions (defaults used below)
+## Decisions (approved by the user as recommended)
 1. **Return speed**: raise `V_MAX_REVERSE` from 40 to **80 km/h**. At 40 the return takes 7.8 min, 5 of them on one section at constant speed; at 80 it takes 4.8 min.
 2. **Doors**: **manual, with a choice of side** (the HUD names the side). Alternative: open automatically on a valid stop.
 3. **Moving door leaves**: **included, as the last code step**. The game is playable without them, so they are easy to drop.
@@ -156,3 +156,10 @@ Boards (5) and door leaves (6) do not depend on each other.
 
 ## Not in this version
 Sound, passengers, signals, saved scores, pause, difficulty levels, scoring of departures, a cab on the rear carriage, gradient physics.
+
+## Implementation notes
+- The wiring and the HUD (steps 3 and 4) went in as one commit; screenshot states came with them.
+- `Backspace` restarts the current leg, so on the return it goes back to Mariero.
+- After the return run `Enter` starts the outbound run again.
+- A halt made by the buffer instead of the brakes gets the minimum 10 smoothness points.
+- `devshot` now renders to an image without opening a window. The old version gave black pictures when the screen was locked.

@@ -6,9 +6,15 @@
 //! `TRAIN_SIM_STATE` picks the moment of the service: `running` (the default when a position
 //! is given), `doors` (boarding at Paradis) or `summary` (sample results at Mariero).
 
-use bevy::app::AppExit;
+use std::time::Duration;
+
+use bevy::app::{AppExit, PluginGroupBuilder, ScheduleRunnerPlugin};
+use bevy::camera::{ImageRenderTarget, RenderTarget};
 use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::window::ExitCondition;
+use bevy::winit::WinitPlugin;
 
 use crate::camera::{CameraRig, CameraView};
 use crate::controls;
@@ -18,6 +24,8 @@ use crate::train::Train;
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
 const SETTLE_FRAMES: u32 = 120;
 const EXIT_AFTER: u32 = 30;
+/// Picture size in pixels, at two pixels per UI unit.
+const SIZE: (u32, u32) = (2560, 1440);
 
 #[derive(Resource)]
 struct ShotRequest {
@@ -25,6 +33,7 @@ struct ShotRequest {
     head_s: Option<f32>,
     view: Option<CameraView>,
     state: Option<String>,
+    target: RenderTarget,
     frame: u32,
 }
 
@@ -38,6 +47,27 @@ fn parse_view(s: &str) -> Option<CameraView> {
     }
 }
 
+/// Bevy's default plugins with the game window, or without any window for a screenshot:
+/// nothing is drawn while macOS cannot show the window, e.g. with the screen locked.
+pub fn default_plugins(window: Window) -> PluginGroupBuilder {
+    if std::env::var_os("TRAIN_SIM_SHOT").is_none() {
+        return DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(window),
+            ..default()
+        });
+    }
+    DefaultPlugins
+        .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .disable::<WinitPlugin>()
+        .add(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f32(
+            1.0 / 60.0,
+        )))
+}
+
 /// Adds the screenshot system when `TRAIN_SIM_SHOT` is set.
 pub fn plugin(app: &mut App) {
     let Ok(path) = std::env::var("TRAIN_SIM_SHOT") else {
@@ -49,6 +79,7 @@ pub fn plugin(app: &mut App) {
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),
         view: env("TRAIN_SIM_VIEW").and_then(|v| parse_view(&v)),
         state: env("TRAIN_SIM_STATE"),
+        target: RenderTarget::default(),
         frame: 0,
     })
     .add_systems(Update, take_shot.before(controls::read_keyboard));
@@ -84,6 +115,7 @@ fn set_scene(state: &str, service: &mut Service, train: &mut Train) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn take_shot(
     mut commands: Commands,
     mut req: ResMut<ShotRequest>,
@@ -91,10 +123,21 @@ fn take_shot(
     mut rig: ResMut<CameraRig>,
     service: Option<ResMut<Service>>,
     mut exit: MessageWriter<AppExit>,
-    camera: Single<&Transform, With<Camera3d>>,
+    camera: Single<(Entity, &Transform), With<Camera3d>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
+    let (camera_id, camera) = *camera;
     req.frame += 1;
     if req.frame == 1 {
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let handle = images.add(Image::new_target_texture(SIZE.0, SIZE.1, format, None));
+        req.target = RenderTarget::Image(ImageRenderTarget {
+            handle,
+            scale_factor: 2.0,
+        });
+        commands
+            .entity(camera_id)
+            .insert((req.target.clone(), IsDefaultUiCamera));
         if let Some(s) = req.head_s {
             train.head_s = s;
         }
@@ -115,8 +158,9 @@ fn take_shot(
             camera.translation,
             camera.forward().as_vec3()
         );
+        // `Screenshot::image` would assume a scale factor of 1 and so miss this target.
         commands
-            .spawn(Screenshot::primary_window())
+            .spawn(Screenshot(req.target.clone()))
             .observe(save_to_disk(req.path.clone()));
     }
     if req.frame == SETTLE_FRAMES + EXIT_AFTER {

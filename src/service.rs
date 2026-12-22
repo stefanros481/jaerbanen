@@ -812,6 +812,57 @@ mod tests {
         assert_eq!(clock_text(100.5), "12:01:40");
     }
 
+    #[test]
+    fn keys_start_restart_and_begin_the_return() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (track, route) = real();
+        let mut world = World::new();
+        world.insert_resource(Service::new(&route, Leg::Outbound).unwrap());
+        world.insert_resource(route);
+        world.insert_resource(track);
+        world.insert_resource(standing(start_head()));
+        world.insert_resource(still(DT));
+        world.init_resource::<Controls>();
+        world.init_resource::<CameraRig>();
+        let press = |world: &mut World, key: KeyCode| {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(key);
+            world.insert_resource(keys);
+            world.run_system_once(update_service).unwrap();
+        };
+        press(&mut world, KeyCode::Enter);
+        assert_eq!(world.resource::<Service>().phase, Phase::Boarding);
+
+        // The throttle cannot be set up in advance while the doors are open.
+        world.resource_mut::<Controls>().throttle = 0.8;
+        press(&mut world, KeyCode::KeyW);
+        assert_eq!(world.resource::<Controls>().throttle, 0.0);
+
+        // Restart in the middle of the line.
+        world.resource_mut::<Service>().phase = Phase::Failed;
+        world.insert_resource(Train {
+            head_s: 2000.0,
+            speed: 30.0,
+        });
+        press(&mut world, KeyCode::Backspace);
+        assert_eq!(world.resource::<Service>().phase, Phase::Briefing);
+        let train = world.resource::<Train>();
+        assert_eq!((train.head_s, train.speed), (start_head(), 0.0));
+
+        // The return starts from where the train stands, ready for boarding.
+        world.resource_mut::<Service>().phase = Phase::Finished;
+        world.resource_mut::<Train>().head_s = 4160.0;
+        press(&mut world, KeyCode::Enter);
+        let service = world.resource::<Service>();
+        assert_eq!((service.leg, service.phase), (Leg::Return, Phase::Boarding));
+        assert_eq!(service.stop().name, "Mariero");
+        assert_eq!(world.resource::<Train>().head_s, 4160.0);
+
+        // Restarting the return goes back to Mariero, not to Stavanger.
+        press(&mut world, KeyCode::Backspace);
+        assert!((world.resource::<Train>().head_s - 4166.65).abs() < 0.1);
+    }
+
     /// Drives a whole leg like a careful player and returns the service at its end.
     fn drive_leg(leg: Leg, dt: f32) -> Service {
         let (track, route) = real();

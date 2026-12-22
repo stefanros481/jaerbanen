@@ -7,9 +7,11 @@ use bevy::prelude::*;
 
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
+use crate::service::{Leg, Service};
 use crate::terrain::Terrain;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
+use crate::train::train_length;
 
 /// Side of the square cells that buildings and roads are merged into (m).
 const CHUNK: f32 = 256.0;
@@ -170,6 +172,34 @@ pub fn road_data(road: &Road, terrain: &Terrain) -> MeshData {
     m
 }
 
+/// Point beside the track at `s`: `lateral` metres out on `side`, `up` above the track bed.
+fn beside(track: &Track, side: f32, s: f32, lateral: f32, up: f32) -> Vec3 {
+    track.position(s) + track.right(s) * (lateral * side) + Vec3::Y * up
+}
+
+/// Board and platform stripe where the leading end of the train should stop.
+pub fn stop_mark_data(p: &Platform, track: &Track, lead_s: f32) -> MeshData {
+    let mut m = MeshData::default();
+    let lift = RAIL_TOP + PLATFORM_HEIGHT;
+    let at = |lateral: f32, up: f32| beside(track, p.side, lead_s, lateral, lift + up);
+    let t = track.tangent(lead_s);
+    let axes = [
+        track.right(lead_s),
+        Vec3::Y,
+        Vec3::new(t.x, 0.0, t.z).normalize(),
+    ];
+    // The stripe is a thin slab, as a flat quad would flicker against the platform.
+    m.push_oriented_box(at(p.inner + 0.8, 0.0), axes, Vec3::new(0.75, 0.03, 0.2));
+    m.push_oriented_box(at(p.inner + 1.0, 2.4), axes, Vec3::new(0.45, 0.45, 0.04));
+    m.fill_color(srgb(0.98, 0.78, 0.08));
+    let base = at(p.inner + 1.0, 0.0);
+    m.push_beam(base, base + Vec3::Y * 2.0, 0.1, 0.1);
+    // Dark bar across both faces of the board.
+    m.push_oriented_box(at(p.inner + 1.0, 2.4), axes, Vec3::new(0.32, 0.09, 0.05));
+    m.fill_color(srgb(0.08, 0.08, 0.09));
+    m
+}
+
 /// Platform slab beside the track, with a shelter and a blank name board at mid-length.
 pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
     let mut m = MeshData::default();
@@ -179,9 +209,7 @@ pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
     }
     let n = ((s1 - s0) / PLATFORM_STEP).ceil() as usize;
     let lift = RAIL_TOP + PLATFORM_HEIGHT;
-    let at = |s: f32, lateral: f32, up: f32| {
-        track.position(s) + track.right(s) * (lateral * p.side) + Vec3::Y * up
-    };
+    let at = |s: f32, lateral: f32, up: f32| beside(track, p.side, s, lateral, up);
     let towards_track = |s: f32| -track.right(s) * p.side;
     for k in 0..n {
         let (a, b) = (
@@ -501,6 +529,17 @@ pub fn spawn_scenery(
     for p in &route.platforms {
         spawn(platform_data(p, track), &painted);
     }
+    // Every leg starts at the first stop, so that one needs no mark.
+    for leg in [Leg::Outbound, Leg::Return] {
+        let stops = Service::new(route, leg).map_or(Vec::new(), |s| s.stops);
+        for stop in stops.iter().skip(1) {
+            let lead_s = match leg {
+                Leg::Outbound => stop.head_s,
+                Leg::Return => stop.head_s - train_length(),
+            };
+            spawn(stop_mark_data(&stop.platform, track, lead_s), &painted);
+        }
+    }
 
     let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)
         .map(|k| meshes.add(tree_data(k).into_mesh()))
@@ -656,6 +695,12 @@ mod tests {
         // Top at platform height, on the left of the track.
         let (lo, hi) = m.bounds();
         assert!(hi.y > RAIL_TOP + PLATFORM_HEIGHT && lo.x < -1.6);
+        // The stopping mark stands on the platform, clear of the train.
+        let mark = stop_mark_data(&p, &track, 150.0);
+        assert_valid(&mark, "stop mark");
+        let (lo, hi) = mark.bounds();
+        let edge = track.position(150.0).x - p.inner;
+        assert!(hi.x <= edge && lo.x > edge - 2.0, "{lo} {hi} {edge}");
         for k in 0..TREE_KINDS {
             let t = tree_data(k);
             assert_valid(&t, "tree");

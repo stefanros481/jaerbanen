@@ -19,11 +19,8 @@ use bevy::prelude::*;
 
 fn main() {
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Train Sim".into(),
-                ..default()
-            }),
+        .add_plugins(devshot::default_plugins(Window {
+            title: "Train Sim".into(),
             ..default()
         }))
         .init_resource::<controls::Controls>()
@@ -37,6 +34,7 @@ fn main() {
                 controls::read_keyboard,
                 train::drive_train,
                 service::update_service.run_if(resource_exists::<service::Service>),
+                train::animate_doors.run_if(resource_exists::<service::Service>),
                 train::place_vehicles,
                 camera::read_camera_input,
                 camera::update_camera,
