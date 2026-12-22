@@ -5,11 +5,9 @@ use bevy::prelude::*;
 
 use crate::camera::{CameraRig, CameraView};
 use crate::controls::Controls;
-use crate::physics::{
-    CurveWarning, Reverser, curve_speed_limit, curve_warning, upcoming_min_radius,
-};
+use crate::physics::Reverser;
 use crate::route::Route;
-use crate::service::{Alignment, Leg, Notice, Phase, Service, clock_text, stars};
+use crate::service::{Alignment, Leg, Notice, Phase, Service, clock_text, is_speeding, stars};
 use crate::track::Track;
 use crate::train::{Train, at_buffer_stop};
 
@@ -31,6 +29,10 @@ const ATTRIBUTION: &str =
     "Map data (c) OpenStreetMap contributors (ODbL), terrain (c) Kartverket (CC BY 4.0)";
 /// Within this distance of a station the HUD says "At" instead of "Next".
 const AT_STATION: f32 = 60.0;
+
+/// Just below the driving panel at its tallest while the results are shown (UI pixels): eight
+/// status, two station and one warning line.
+const RESULTS_TOP: f32 = 352.0;
 
 const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   H horn   M sound   Esc quit";
 
@@ -153,14 +155,37 @@ pub fn status_text(speed: f32, gradient: f32, controls: &Controls, view: CameraV
     )
 }
 
-/// Warning line text and colour; empty text means no warning.
-pub fn warning_text(warning: CurveWarning, limit_ms: f32) -> (String, Color) {
-    let limit = format!("CURVE LIMIT {:.0} km/h", limit_ms * 3.6);
-    match warning {
-        CurveWarning::Ok => (String::new(), AMBER),
-        CurveWarning::Caution => (limit, AMBER),
-        CurveWarning::Overspeed => (format!("OVERSPEED - {limit}"), RED),
+/// Distance ahead, finer the closer it gets: "640 m", "42 m".
+fn ahead_text(d: f32) -> String {
+    let d = d.max(0.0);
+    if d >= 100.0 {
+        format!("{:.0} m", (d / 10.0).round() * 10.0)
+    } else {
+        format!("{d:.0} m")
     }
+}
+
+/// "Limit    40 km/h  (100 in 380 m)"; `next` is the coming limit and its distance.
+pub fn limit_text(limit: f32, next: Option<(f32, f32)>) -> String {
+    let next = next.map_or(String::new(), |(kmh, d)| {
+        format!("  ({kmh:.0} in {})", ahead_text(d))
+    });
+    format!("Limit    {limit:.0} km/h{next}")
+}
+
+/// Warning line text and colour for a speed (m/s) and limit (km/h); empty text means no
+/// warning. It is red when the speeding costs points.
+pub fn warning_text(speed: f32, limit: f32) -> (String, Color) {
+    let over = speed.abs() * 3.6 - limit;
+    if over <= 0.0 {
+        return (String::new(), AMBER);
+    }
+    let color = if is_speeding(speed, limit) {
+        RED
+    } else {
+        AMBER
+    };
+    (format!("SPEED LIMIT {limit:.0}"), color)
 }
 
 /// Spells Norwegian letters the bundled font lacks in ASCII (e.g. "Jattavagen").
@@ -396,7 +421,7 @@ pub fn spawn_service_hud(mut commands: Commands) {
     panel(
         ServiceText::Results,
         Node {
-            top: Val::Percent(38.0),
+            top: Val::Px(RESULTS_TOP),
             ..default()
         },
         20.0,
@@ -457,6 +482,11 @@ pub fn update_hud(
         &controls,
         rig.view,
     );
+    let limit = route.as_ref().and_then(|r| r.limit_at(&train));
+    if let (Some(route), Some(limit)) = (&route, limit) {
+        status.0 += "\n";
+        status.0 += &limit_text(limit, route.next_limit(&train, dir));
+    }
     station.0 = if let Some(service) = &service {
         service_text(service, &train)
     } else {
@@ -468,14 +498,10 @@ pub fn update_hud(
         )
     };
 
-    let radius = upcoming_min_radius(&track, train.leading_s(dir), dir);
     let (text, color) = if at_buffer_stop(&track, train.head_s) {
         (BUFFER_STOP_TEXT.to_string(), RED)
     } else {
-        warning_text(
-            curve_warning(train.speed, radius),
-            curve_speed_limit(radius),
-        )
+        limit.map_or((String::new(), AMBER), |l| warning_text(train.speed, l))
     };
     let (warning_text_component, warning_color) = &mut *warning;
     warning_text_component.0 = text;
@@ -579,13 +605,8 @@ mod tests {
     fn hud_text_is_ascii_only() {
         let controls = Controls::default();
         assert!(status_text(12.0, 0.0, &controls, CameraView::Chase).is_ascii());
-        for w in [
-            CurveWarning::Ok,
-            CurveWarning::Caution,
-            CurveWarning::Overspeed,
-        ] {
-            assert!(warning_text(w, 24.5).0.is_ascii());
-        }
+        assert!(warning_text(30.0, 40.0).0.is_ascii());
+        assert!(limit_text(40.0, Some((100.0, 380.0))).is_ascii());
     }
 
     #[test]
@@ -725,11 +746,24 @@ mod tests {
 
     #[test]
     fn warning_text_levels() {
-        assert!(warning_text(CurveWarning::Ok, 24.5).0.is_empty());
-        let (caution, c1) = warning_text(CurveWarning::Caution, 24.5);
-        assert_eq!(caution, "CURVE LIMIT 88 km/h");
-        let (over, c2) = warning_text(CurveWarning::Overspeed, 24.5);
-        assert_eq!(over, "OVERSPEED - CURVE LIMIT 88 km/h");
-        assert_ne!(c1, c2);
+        let at = |kmh: f32| warning_text(kmh / 3.6, 40.0);
+        assert!(at(39.9).0.is_empty());
+        assert_eq!(at(41.0), ("SPEED LIMIT 40".to_string(), AMBER));
+        assert_eq!(at(44.9).1, AMBER);
+        assert_eq!(at(45.1), ("SPEED LIMIT 40".to_string(), RED));
+        assert_eq!(at(-45.1).1, RED);
+    }
+
+    #[test]
+    fn limit_text_shows_the_next_limit() {
+        assert_eq!(limit_text(100.0, None), "Limit    100 km/h");
+        assert_eq!(
+            limit_text(40.0, Some((100.0, 381.0))),
+            "Limit    40 km/h  (100 in 380 m)"
+        );
+        assert_eq!(
+            limit_text(100.0, Some((40.0, 41.7))),
+            "Limit    100 km/h  (40 in 42 m)"
+        );
     }
 }

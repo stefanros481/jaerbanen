@@ -8,16 +8,15 @@ use bevy::prelude::*;
 
 use crate::camera::CameraRig;
 use crate::controls::Controls;
-use crate::physics::{CurveWarning, DriveInput, curve_warning};
+use crate::physics::DriveInput;
 use crate::route::{Platform, Route};
-use crate::track::Track;
 use crate::train::{Step, Train, start_head, train_length};
 
 /// Clock time (s after midnight) that timetable times count from: 12:00:00.
 const CLOCK_ZERO: f32 = 12.0 * 3600.0;
 /// (arrive, depart) per stop in travel order, seconds after `CLOCK_ZERO`.
-const OUTBOUND_TIMES: [(f32, f32); 3] = [(0.0, 0.0), (100.0, 125.0), (290.0, 290.0)];
-const RETURN_TIMES: [(f32, f32); 3] = [(600.0, 600.0), (780.0, 805.0), (910.0, 910.0)];
+const OUTBOUND_TIMES: [(f32, f32); 3] = [(0.0, 0.0), (125.0, 150.0), (315.0, 315.0)];
+const RETURN_TIMES: [(f32, f32); 3] = [(600.0, 600.0), (780.0, 805.0), (920.0, 920.0)];
 /// A leg starts this long before its first departure (s).
 const LEAD_IN: f32 = 20.0;
 
@@ -46,6 +45,8 @@ const SAFE_BUFFER_SPEED: f32 = 15.0 / 3.6;
 const BUFFER_PENALTY: f32 = 10.0;
 const WRONG_DOOR_PENALTY: f32 = 5.0;
 const MAX_OVERSPEED_PENALTY: f32 = 10.0;
+/// Exceeding the speed limit costs points from this much over it (km/h).
+const SPEEDING_MARGIN: f32 = 5.0;
 
 pub const MAX_POINTS: u32 = 100;
 
@@ -150,6 +151,11 @@ pub fn score(error_m: f32, final_decel: Option<f32>, late: f32, penalty: f32) ->
         punctuality: 30.0 * ((60.0 - late) / 50.0).clamp(0.0, 1.0),
         penalty,
     }
+}
+
+/// True when a speed (m/s) is so far above the limit (km/h) that it costs points.
+pub fn is_speeding(speed: f32, limit: f32) -> bool {
+    speed.abs() * 3.6 >= limit + SPEEDING_MARGIN
 }
 
 /// How smoothly the train is being driven to the next stop.
@@ -361,7 +367,7 @@ impl Service {
     }
 
     /// Advances the service by one simulation step that has already moved the train.
-    pub fn update(&mut self, input: &ServiceInput, track: &Track, train: &Train, step: &Step) {
+    pub fn update(&mut self, input: &ServiceInput, route: &Route, train: &Train, step: &Step) {
         if self.phase == Phase::Briefing {
             if input.confirm {
                 self.phase = Phase::Boarding;
@@ -410,7 +416,7 @@ impl Service {
                     self.head_for_next();
                 }
             }
-            Phase::Running => self.run(input, track, train, step),
+            Phase::Running => self.run(input, route, train, step),
             Phase::Briefing | Phase::Finished | Phase::Failed => {}
         }
     }
@@ -424,7 +430,7 @@ impl Service {
         self.notice = Some((notice, NOTICE_TIME));
     }
 
-    fn run(&mut self, input: &ServiceInput, track: &Track, train: &Train, step: &Step) {
+    fn run(&mut self, input: &ServiceInput, route: &Route, train: &Train, step: &Step) {
         self.ride.push(step);
         self.ride.emergency |= input.emergency;
         if let Some(speed) = step.buffer_speed {
@@ -435,8 +441,8 @@ impl Service {
             self.ride.penalty += BUFFER_PENALTY;
             self.notify(Notice::BufferTouched);
         }
-        let lead = train.leading_s(train.speed);
-        if curve_warning(train.speed, track.curve_radius(lead)) == CurveWarning::Overspeed {
+        let limit = route.limit_at(train);
+        if limit.is_some_and(|l| is_speeding(train.speed, l)) {
             self.ride.overspeed_time += step.dt;
         }
 
@@ -495,7 +501,6 @@ impl Service {
 #[allow(clippy::too_many_arguments)]
 pub fn update_service(
     keys: Res<ButtonInput<KeyCode>>,
-    track: Res<Track>,
     route: Res<Route>,
     mut step: ResMut<Step>,
     mut service: ResMut<Service>,
@@ -529,7 +534,7 @@ pub fn update_service(
         confirm,
         emergency: controls.emergency,
     };
-    service.update(&input, &track, &train, &step);
+    service.update(&input, &route, &train, &step);
     if service.holds_train() {
         // The lever must not be set up in advance, or the train would jerk away.
         controls.throttle = 0.0;
@@ -553,8 +558,9 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::physics::{Reverser, curve_speed_limit, upcoming_min_radius};
+    use crate::physics::Reverser;
     use crate::route::{ASSET_DIR, load_route};
+    use crate::track::Track;
     use crate::train::step_train;
 
     const DT: f32 = 1.0 / 60.0;
@@ -638,30 +644,30 @@ mod tests {
 
     #[test]
     fn doors_refuse_unless_stopped_at_the_platform_on_the_right_side() {
-        let (track, route) = real();
+        let (_, route) = real();
         let mut s = running(&route, Leg::Outbound, 1);
         let mark = s.stop().head_s;
         let moving = Train {
             head_s: mark,
             speed: 0.3,
         };
-        s.update(&RIGHT, &track, &moving, &still(DT));
+        s.update(&RIGHT, &route, &moving, &still(DT));
         assert_eq!(s.phase, Phase::Running);
-        s.update(&RIGHT, &track, &standing(mark + 50.0), &still(DT));
+        s.update(&RIGHT, &route, &standing(mark + 50.0), &still(DT));
         assert_eq!(s.phase, Phase::Running);
         assert!(s.notice.is_none() && s.ride.penalty == 0.0);
         // Paradis is on the right on the way out.
-        s.update(&LEFT, &track, &standing(mark), &still(DT));
+        s.update(&LEFT, &route, &standing(mark), &still(DT));
         assert_eq!(s.phase, Phase::Running);
         assert_eq!(s.notice.unwrap().0, Notice::WrongSide);
-        s.update(&RIGHT, &track, &standing(mark + 10.0), &still(DT));
+        s.update(&RIGHT, &route, &standing(mark + 10.0), &still(DT));
         assert_eq!((s.phase, s.door_side), (Phase::Opening, 1.0));
         assert_eq!(s.results[0].points.penalty, WRONG_DOOR_PENALTY);
         assert!((s.results[0].error_m - 10.0).abs() < 1e-3);
         // ... and on the left on the way back, with short of the mark still negative.
         let mut s = running(&route, Leg::Return, 1);
         assert_eq!(s.platform_side(), -1.0);
-        s.update(&LEFT, &track, &standing(mark + 10.0), &still(DT));
+        s.update(&LEFT, &route, &standing(mark + 10.0), &still(DT));
         assert_eq!((s.phase, s.door_side), (Phase::Opening, 1.0));
         assert!((s.results[0].error_m + 10.0).abs() < 1e-3);
     }
@@ -682,7 +688,7 @@ mod tests {
 
     #[test]
     fn train_is_held_until_the_doors_have_closed() {
-        let (track, route) = real();
+        let (_, route) = real();
         let mut s = Service::new(&route, Leg::Outbound).unwrap();
         let train = standing(start_head());
         let full = DriveInput {
@@ -692,13 +698,13 @@ mod tests {
             reverser: Reverser::Forward,
         };
         let clock = s.clock;
-        s.update(&NONE, &track, &train, &still(DT));
+        s.update(&NONE, &route, &train, &still(DT));
         assert_eq!((s.phase, s.clock), (Phase::Briefing, clock));
         let confirm = ServiceInput {
             confirm: true,
             ..NONE
         };
-        s.update(&confirm, &track, &train, &still(DT));
+        s.update(&confirm, &route, &train, &still(DT));
         let mut left_at = None;
         for _ in 0..(40.0 / DT) as usize {
             if s.phase == Phase::Running {
@@ -707,7 +713,7 @@ mod tests {
             }
             assert_eq!(s.interlock(full).throttle, 0.0);
             assert_eq!(s.interlock(full).brake, 1.0);
-            s.update(&RIGHT, &track, &train, &still(DT));
+            s.update(&RIGHT, &route, &train, &still(DT));
         }
         // Doors shut right at the scheduled departure when closed at the first chance.
         assert!(left_at.unwrap().abs() < 0.2, "{left_at:?}");
@@ -717,14 +723,14 @@ mod tests {
 
     #[test]
     fn late_arrival_still_gets_the_minimum_boarding_time() {
-        let (track, route) = real();
+        let (_, route) = real();
         let mut s = running(&route, Leg::Outbound, 1);
         s.clock = s.stop().depart + 60.0;
         let train = standing(s.stop().head_s);
-        s.update(&RIGHT, &track, &train, &still(DT));
+        s.update(&RIGHT, &route, &train, &still(DT));
         let opened = s.clock;
         while s.phase != Phase::Ready {
-            s.update(&NONE, &track, &train, &still(DT));
+            s.update(&NONE, &route, &train, &still(DT));
         }
         let waited = s.clock - opened;
         assert!((waited - DOOR_OPEN_TIME - MIN_BOARDING).abs() < 0.2);
@@ -732,16 +738,16 @@ mod tests {
 
     #[test]
     fn passing_paradis_is_a_miss_but_a_teleport_or_terminus_is_not() {
-        let (track, route) = real();
+        let (_, route) = real();
         let mut s = running(&route, Leg::Outbound, 1);
         let far = s.stop().head_s + 170.0;
-        s.update(&NONE, &track, &standing(far), &still(DT));
+        s.update(&NONE, &route, &standing(far), &still(DT));
         assert_eq!(s.at, 1);
         let passing = Train {
             head_s: far,
             speed: 20.0,
         };
-        s.update(&NONE, &track, &passing, &still(DT));
+        s.update(&NONE, &route, &passing, &still(DT));
         assert_eq!((s.at, s.results.len()), (2, 1));
         assert!(s.results[0].missed);
         assert_eq!(s.notice.unwrap().0, Notice::Missed(1));
@@ -750,39 +756,63 @@ mod tests {
             head_s: 4320.0,
             speed: 5.0,
         };
-        s.update(&NONE, &track, &passing, &still(DT));
+        s.update(&NONE, &route, &passing, &still(DT));
         assert_eq!((s.at, s.results.len()), (2, 1));
         assert_eq!(s.phase, Phase::Running);
     }
 
     #[test]
     fn buffer_stop_costs_points_or_ends_the_leg() {
-        let (track, route) = real();
+        let (_, route) = real();
         let hit = |v: f32| Step {
             buffer_speed: Some(v),
             ..still(DT)
         };
         let mut s = running(&route, Leg::Return, 2);
-        s.update(&NONE, &track, &standing(120.5), &hit(2.0));
+        s.update(&NONE, &route, &standing(120.5), &hit(2.0));
         assert_eq!((s.phase, s.ride.penalty), (Phase::Running, BUFFER_PENALTY));
-        s.update(&NONE, &track, &standing(120.5), &hit(6.0));
+        s.update(&NONE, &route, &standing(120.5), &hit(6.0));
         assert_eq!(s.phase, Phase::Failed);
     }
 
     #[test]
     fn emergency_brake_forfeits_smoothness_only_for_that_stop() {
-        let (track, route) = real();
+        let (_, route) = real();
         let mut s = running(&route, Leg::Outbound, 1);
         let mark = standing(s.stop().head_s);
         let emergency = ServiceInput {
             emergency: true,
             ..NONE
         };
-        s.update(&emergency, &track, &mark, &still(DT));
-        s.update(&RIGHT, &track, &mark, &still(DT));
+        s.update(&emergency, &route, &mark, &still(DT));
+        s.update(&RIGHT, &route, &mark, &still(DT));
         assert_eq!(s.results[0].points.smoothness, 0.0);
         s.head_for_next();
         assert!(!s.ride.emergency);
+    }
+
+    #[test]
+    fn speeding_counts_from_5_km_h_over_the_limit() {
+        let (_, route) = real();
+        let penalty = |head_s: f32, kmh: f32, seconds: f32| {
+            let mut s = running(&route, Leg::Outbound, 1);
+            let train = Train {
+                head_s,
+                speed: kmh / 3.6,
+            };
+            for _ in 0..(seconds * 10.0) as usize {
+                s.update(&NONE, &route, &train, &still(0.1));
+            }
+            s.ride.total_penalty()
+        };
+        assert_eq!(penalty(400.0, 44.0, 5.0), 0.0);
+        assert_eq!(penalty(400.0, 46.0, 3.55), 3.0);
+        assert_eq!(penalty(400.0, -46.0, 3.55), 3.0);
+        assert_eq!(penalty(400.0, 80.0, 60.0), MAX_OVERSPEED_PENALTY);
+        // The rear is still in the 40 stretch, then it is not.
+        assert_eq!(penalty(600.0, 80.0, 3.55), 3.0);
+        assert_eq!(penalty(700.0, 104.0, 60.0), 0.0);
+        assert_eq!(penalty(700.0, 106.0, 3.55), 3.0);
     }
 
     #[test]
@@ -815,11 +845,10 @@ mod tests {
     #[test]
     fn keys_start_restart_and_begin_the_return() {
         use bevy::ecs::system::RunSystemOnce;
-        let (track, route) = real();
+        let (_, route) = real();
         let mut world = World::new();
         world.insert_resource(Service::new(&route, Leg::Outbound).unwrap());
         world.insert_resource(route);
-        world.insert_resource(track);
         world.insert_resource(standing(start_head()));
         world.insert_resource(still(DT));
         world.init_resource::<Controls>();
@@ -874,9 +903,13 @@ mod tests {
             }
             let v = train.speed.abs();
             let d = service.distance_to_mark(&train).max(0.05);
-            let radius = upcoming_min_radius(&track, train.leading_s(leg.dir()), leg.dir());
-            let limit = 0.95 * curve_speed_limit(radius);
-            let needed = v * v / (2.0 * d);
+            let limit = 0.95 * route.limit_at(&train).unwrap() / 3.6;
+            // Braking needed for the stop, and for a lower limit further on.
+            let mut needed = v * v / (2.0 * d);
+            if let Some((next, ahead)) = route.next_limit(&train, leg.dir()) {
+                let slower = 0.95 * next / 3.6;
+                needed = needed.max((v * v - slower * slower) / (2.0 * ahead.max(1.0)));
+            }
             let (throttle, brake) = if needed > 0.5 || v > limit {
                 (0.0, needed.clamp(0.2, 1.0))
             } else if v < 0.95 * limit && needed < 0.4 {
@@ -906,7 +939,7 @@ mod tests {
                 confirm: true,
                 emergency: false,
             };
-            service.update(&input, &track, &train, &step);
+            service.update(&input, &route, &train, &step);
         }
         service
     }

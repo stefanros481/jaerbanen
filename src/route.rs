@@ -7,12 +7,15 @@ use bevy::prelude::*;
 use serde::Deserialize;
 
 use crate::track::Track;
+use crate::train::{Train, train_length};
 
 /// Directory of the Stavanger S - Mariero data set.
 pub const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/stavanger_mariero");
 
 /// A station is still "next" while the leading end is less than this far past it.
 const STATION_PASSED: f32 = 50.0;
+/// The next speed limit is announced from this distance (m).
+const LIMIT_AHEAD: f32 = 500.0;
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Station {
@@ -54,7 +57,6 @@ pub struct Route {
     pub stations: Vec<Station>,
     pub platforms: Vec<Platform>,
     /// In order of `s`, covering the whole line.
-    #[allow(dead_code)]
     pub speed_limits: Vec<SpeedLimit>,
 }
 
@@ -70,6 +72,49 @@ impl Route {
             self.stations.iter().rev().find(ahead)
         }
         .map(|st| (st, dist(st)))
+    }
+
+    /// The lowest speed limit (km/h) anywhere under the train. In both directions a lower
+    /// limit so counts from when the front reaches it, and a higher one only once the
+    /// whole train is there. `None` where the line has no limits.
+    pub fn limit_at(&self, train: &Train) -> Option<f32> {
+        let (tail, head) = (train.head_s - train_length(), train.head_s);
+        self.speed_limits
+            .iter()
+            .filter(|l| l.s0 < head && l.s1 > tail)
+            .map(|l| l.kmh)
+            .reduce(f32::min)
+    }
+
+    /// The next limit (km/h) that will apply to the train when it moves in direction `dir`
+    /// (+1 / -1), and how far it has to move for that (m).
+    pub fn next_limit(&self, train: &Train, dir: f32) -> Option<(f32, f32)> {
+        let now = self.limit_at(train)?;
+        let (front, rear) = (train.leading_s(dir), train.leading_s(-dir));
+        // The limit can only change where the front enters a stretch or the rear leaves one.
+        let mut moves: Vec<f32> = self
+            .speed_limits
+            .iter()
+            .flat_map(|l| {
+                let (entry, exit) = if dir >= 0.0 {
+                    (l.s0, l.s1)
+                } else {
+                    (l.s1, l.s0)
+                };
+                [(entry - front) * dir, (exit - rear) * dir]
+            })
+            .filter(|d| (0.0..=LIMIT_AHEAD).contains(d))
+            .collect();
+        moves.sort_by(f32::total_cmp);
+        moves.into_iter().find_map(|d| {
+            let there = Train {
+                head_s: train.head_s + (d + 0.01) * dir,
+                speed: 0.0,
+            };
+            self.limit_at(&there)
+                .filter(|kmh| *kmh != now)
+                .map(|kmh| (kmh, d))
+        })
     }
 }
 
@@ -175,6 +220,70 @@ mod tests {
         assert_eq!((low.s0, low.s1), (0.0, high.s0));
         assert!((low.s1 - 513.0).abs() < 3.0, "{low:?}");
         assert!((high.s1 - track.length()).abs() < 1.0, "{high:?}");
+    }
+
+    fn train_at(head_s: f32) -> Train {
+        Train { head_s, speed: 0.0 }
+    }
+
+    #[test]
+    fn limit_applies_to_the_whole_train() {
+        let (_, route) = real();
+        let board = route.speed_limits[0].s1;
+        let limit = |head_s| route.limit_at(&train_at(head_s)).unwrap();
+        // Out: 40 until the rear is past. Back: from when the front, the tail end, is there.
+        assert_eq!(limit(crate::train::start_head()), 40.0);
+        assert_eq!(limit(board + 1.0), 40.0);
+        assert_eq!(limit(board + train_length() - 0.1), 40.0);
+        assert_eq!(limit(board + train_length() + 0.1), 100.0);
+        assert_eq!(limit(4166.65), 100.0);
+        assert_eq!(Route::default().limit_at(&train_at(500.0)), None);
+        assert_eq!(Route::default().next_limit(&train_at(500.0), 1.0), None);
+    }
+
+    #[test]
+    fn next_limit_is_announced_from_500_m() {
+        let (_, route) = real();
+        let board = route.speed_limits[0].s1;
+        let clear = board + train_length();
+        let next = |head_s, dir| route.next_limit(&train_at(head_s), dir);
+        let near = |got: Option<(f32, f32)>, kmh: f32, d: f32| {
+            let (k, m) = got.unwrap();
+            assert!(k == kmh && (m - d).abs() < 0.01, "{got:?}");
+        };
+        // The higher limit: until the rear has passed, also with the front already past.
+        assert_eq!(next(clear - 501.0, 1.0), None);
+        near(next(clear - 499.0, 1.0), 100.0, 499.0);
+        near(next(board + 20.0, 1.0), 100.0, 100.0);
+        assert_eq!(next(clear + 1.0, 1.0), None);
+        // The lower limit: until the front gets there.
+        assert_eq!(next(clear + 501.0, -1.0), None);
+        near(next(clear + 499.0, -1.0), 40.0, 499.0);
+        assert_eq!(next(clear - 1.0, -1.0), None);
+        // The end of the line is not a limit.
+        assert_eq!(next(4166.65, 1.0), None);
+    }
+
+    #[test]
+    fn curves_are_comfortable_at_the_limit() {
+        let (track, route) = real();
+        // Up to the last platform. A kink of 5 m near the buffer stop (90 km/h at 4309 m)
+        // lies beyond where any train should run.
+        let end = route.platforms.iter().map(|p| p.s1).fold(0.0, f32::max);
+        assert!(end > 4150.0, "{end}");
+        let mut tightest = f32::INFINITY;
+        for l in &route.speed_limits {
+            let mut s = l.s0.max(5.0);
+            while s < l.s1.min(end) {
+                let comfort = crate::physics::curve_speed_limit(track.curve_radius(s)) * 3.6;
+                assert!(comfort > l.kmh - 2.0, "{comfort} km/h at {s}");
+                if l.kmh == 100.0 {
+                    tightest = tightest.min(comfort);
+                }
+                s += 1.0;
+            }
+        }
+        assert!((tightest - 99.0).abs() < 1.0, "{tightest}");
     }
 
     #[test]

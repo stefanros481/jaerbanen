@@ -1,7 +1,5 @@
-//! Arcade longitudinal dynamics for the train, plus the curve speed limit.
+//! Arcade longitudinal dynamics for the train, plus the comfortable speed in curves.
 //! Pure functions in SI units (metres, seconds) so everything is unit tested.
-
-use crate::track::Track;
 
 /// Forward top speed: 120 km/h.
 pub const V_MAX: f32 = 120.0 / 3.6;
@@ -19,12 +17,9 @@ pub const EMERGENCY_BRAKE: f32 = 1.5;
 pub const BRAKE_INTERLOCK: f32 = 0.05;
 /// Largest time step the simulation takes in one frame (s).
 pub const MAX_DT: f32 = 0.05;
-/// Comfortable lateral acceleration on (canted) track, used for curve speed limits.
-pub const LATERAL_ACCEL_LIMIT: f32 = 1.5;
-/// How far ahead of the train the curve warning looks (m).
-/// Slowing from 120 to 82 km/h, a typical curve limit, takes 312 m at full service brake
-/// on the steepest descent of the line (284 m on the level).
-pub const LOOKAHEAD: f32 = 350.0;
+/// Lateral acceleration at which (canted) curves become uncomfortable and squeal. It puts
+/// the tightest curve of the line's 100 km/h stretch at about 99 km/h.
+pub const LATERAL_ACCEL_LIMIT: f32 = 2.2;
 pub const GRAVITY: f32 = 9.81;
 /// 1.0 is the real effect of slopes; larger exaggerates it.
 pub const SLOPE_EFFECT: f32 = 1.0;
@@ -109,33 +104,6 @@ pub fn step_speed(speed: f32, input: &DriveInput, slope: f32, dt: f32) -> f32 {
 /// Highest comfortable speed (m/s) through a curve of the given radius.
 pub fn curve_speed_limit(radius: f32) -> f32 {
     (LATERAL_ACCEL_LIMIT * radius).sqrt()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CurveWarning {
-    Ok,
-    Caution,
-    Overspeed,
-}
-
-/// Compares the speed with the limit for the upcoming curve radius.
-pub fn curve_warning(speed: f32, radius: f32) -> CurveWarning {
-    let limit = curve_speed_limit(radius);
-    let v = speed.abs();
-    if v <= limit {
-        CurveWarning::Ok
-    } else if v <= 1.2 * limit {
-        CurveWarning::Caution
-    } else {
-        CurveWarning::Overspeed
-    }
-}
-
-/// Smallest curve radius in the `LOOKAHEAD` metres from `s` in direction `dir` (+1 / -1).
-pub fn upcoming_min_radius(track: &Track, s: f32, dir: f32) -> f32 {
-    (0..=(LOOKAHEAD / 10.0) as usize)
-        .map(|i| track.curve_radius(s + dir * i as f32 * 10.0))
-        .fold(f32::INFINITY, f32::min)
 }
 
 #[cfg(test)]
@@ -384,38 +352,7 @@ mod tests {
     #[test]
     fn curve_limit_values() {
         let kmh = curve_speed_limit(400.0) * 3.6;
-        assert!((kmh - 88.2).abs() < 0.5, "{kmh}");
+        assert!((kmh - 106.8).abs() < 0.5, "{kmh}");
         assert!(curve_speed_limit(f32::INFINITY).is_infinite());
-    }
-
-    #[test]
-    fn warning_thresholds() {
-        let r = 400.0;
-        let limit = curve_speed_limit(r);
-        assert_eq!(curve_warning(limit * 0.99, r), CurveWarning::Ok);
-        assert_eq!(curve_warning(limit * 1.01, r), CurveWarning::Caution);
-        assert_eq!(curve_warning(limit * 1.19, r), CurveWarning::Caution);
-        assert_eq!(curve_warning(limit * 1.21, r), CurveWarning::Overspeed);
-        assert_eq!(curve_warning(-limit * 1.5, r), CurveWarning::Overspeed);
-        assert_eq!(curve_warning(V_MAX, f32::INFINITY), CurveWarning::Ok);
-    }
-
-    #[test]
-    fn lookahead_sees_the_bend_before_reaching_it() {
-        let track = Track::demo_loop();
-        let tightest = (0..track.length() as usize)
-            .step_by(5)
-            .map(|i| (i as f32, track.curve_radius(i as f32)))
-            .fold((0.0, f32::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
-        // 100 m before the tightest point, looking forward, the lookahead includes it.
-        let r = upcoming_min_radius(&track, tightest.0 - 100.0, 1.0);
-        assert!(
-            r <= tightest.1 * 1.05,
-            "lookahead {r} vs tightest {}",
-            tightest.1
-        );
-        // Looking backwards from just after it finds it too.
-        let r = upcoming_min_radius(&track, tightest.0 + 100.0, -1.0);
-        assert!(r <= tightest.1 * 1.05);
     }
 }

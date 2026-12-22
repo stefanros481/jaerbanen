@@ -573,7 +573,7 @@ pub fn place_vehicles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::{LOOKAHEAD, Reverser, V_MAX, V_MAX_REVERSE};
+    use crate::physics::{Reverser, V_MAX, V_MAX_REVERSE};
 
     #[test]
     fn open_line_train_stops_at_both_buffer_stops() {
@@ -746,30 +746,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn curve_warning_leaves_room_to_brake_on_the_steepest_descent() {
-        let track = real_track();
-        let slope = slope_accel(steepest(&track)[1].1);
-        let input = DriveInput {
-            throttle: 0.0,
-            brake: 1.0,
-            emergency: false,
-            reverser: Reverser::Forward,
-        };
-        let distance = |slope: f32| {
-            let (mut v, mut d) = (V_MAX, 0.0);
-            while v > 82.0 / 3.6 {
-                v = step_speed(v, &input, slope, 0.005);
-                d += v * 0.005;
-            }
-            d
-        };
-        let (level, descent) = (distance(0.0), distance(slope));
-        assert!((level - 284.0).abs() < 3.0, "{level}");
-        assert!((descent - 312.0).abs() < 3.0, "{descent}");
-        assert!(descent < LOOKAHEAD);
     }
 
     #[test]
