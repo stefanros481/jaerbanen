@@ -154,9 +154,8 @@ fn along_road(around: &Surroundings, road: &Road, from: Vec3) -> Vec<Vec3> {
         let end = way[way.len() - 1].xz();
         let left = PATH_LENGTH - length;
         let next = around
-            .features
-            .roads
-            .iter()
+            .near
+            .roads(end, 1.0)
             .filter(|r| {
                 r.points
                     .iter()
@@ -174,20 +173,31 @@ fn along_road(around: &Surroundings, road: &Road, from: Vec3) -> Vec<Vec3> {
     }
 }
 
-/// The part of [`along_road`] on one road, at most `longest` metres.
-fn along_piece(around: &Surroundings, road: &Road, from: Vec2, longest: f32) -> Vec<Vec3> {
-    let points: Vec<Vec2> = road.points.iter().map(|p| Vec2::from_array(*p)).collect();
+/// Where people's feet are at `p`.
+fn on_ground(around: &Surroundings, p: Vec2) -> Vec3 {
+    Vec3::new(p.x, around.terrain.height_at(p.x, p.y) + 0.12, p.y)
+}
+
+/// The place on a road that is nearest to `from`, and the number of the piece it is on.
+fn nearest_on(road: &Road, from: Vec2) -> (usize, Vec2) {
     let mut best = (f32::INFINITY, 0, from);
-    for (i, w) in points.windows(2).enumerate() {
-        let ab = w[1] - w[0];
-        let u = ((from - w[0]).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-        let p = w[0] + ab * u;
+    for (i, w) in road.points.windows(2).enumerate() {
+        let (a, b) = (Vec2::from_array(w[0]), Vec2::from_array(w[1]));
+        let ab = b - a;
+        let u = ((from - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        let p = a + ab * u;
         if p.distance(from) < best.0 {
             best = (p.distance(from), i, p);
         }
     }
-    let (_, i, start) = best;
-    let ground = |p: Vec2| Vec3::new(p.x, around.terrain.height_at(p.x, p.y) + 0.12, p.y);
+    (best.1, best.2)
+}
+
+/// The part of [`along_road`] on one road, at most `longest` metres.
+fn along_piece(around: &Surroundings, road: &Road, from: Vec2, longest: f32) -> Vec<Vec3> {
+    let points: Vec<Vec2> = road.points.iter().map(|p| Vec2::from_array(*p)).collect();
+    let (i, start) = nearest_on(road, from);
+    let ground = |p: Vec2| on_ground(around, p);
     let walk = |rest: &mut dyn Iterator<Item = Vec2>| {
         let (mut out, mut length) = (vec![ground(start)], 0.0);
         let mut at = start;
@@ -240,7 +250,7 @@ fn station_door(around: &Surroundings, p: &Platform) -> Option<Exit> {
         let holds = |b: &Building| {
             b.base + b.height > q.y + 2.0 * DOOR_HALF.y && inside(&b.rings[0], q.x, q.z)
         };
-        around.features.buildings.iter().any(holds)
+        around.near.buildings(q.xz(), 0.0).any(holds)
     };
     for (end, dir) in [(p.s1, 1.0), (p.s0, -1.0)] {
         // Up to the wall in small steps, from on the platform to just beyond its end.
@@ -309,7 +319,12 @@ fn place_exit(around: &Surroundings, p: &Platform, poles: &[Vec3]) -> Exit {
                 .fold(f32::INFINITY, f32::min)
                 < 60.0
         };
-        for road in around.features.roads.iter().filter(near) {
+        for road in around.near.roads(foot.xz(), 60.0).filter(near) {
+            // Planning the walk takes long, so not for a way that is too long already.
+            let start = on_ground(around, nearest_on(road, foot.xz()).1);
+            if best.as_ref().is_some_and(|b| foot.distance(start) >= b.0) {
+                continue;
+            }
             let on = along_road(around, road, foot);
             let blocked = between(foot, on[0], 1.0)
                 .any(|q| around.skyline.top_at(q.x, q.z) > f32::MIN || !off_tracks(around, q, 3.0));

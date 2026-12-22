@@ -2,6 +2,7 @@
 //! Units are metres, Y is up.
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::VisibilityRange;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -18,7 +19,11 @@ pub const RAIL_TOP: f32 = BALLAST_TOP + SLEEPER_HEIGHT + 0.17;
 const SLEEPER_WIDTH: f32 = 2.6;
 const SLEEPER_LENGTH: f32 = 0.25;
 const SLEEPER_SPACING: f32 = 0.6;
-const RING_STEP: f32 = 0.5;
+/// Spacing of the cross-sections of rails and ballast (m). In a curve of 280 m the straight
+/// pieces between them are less than 2 mm off.
+const RING_STEP: f32 = 2.0;
+/// Sleepers are not drawn further away than this (m): they are too small to tell apart.
+const SLEEPER_RANGE: f32 = 1000.0;
 const TEXTURE_TILE: f32 = 2.0;
 /// Side of the square cells that the track is cut into for drawing (m).
 const PIECE: f32 = 128.0;
@@ -262,6 +267,18 @@ pub fn spawn_tracks(
         perceptual_roughness: 0.6,
         ..default()
     });
+    for track in tracks {
+        for part in sleepers_data(track).0.split(PIECE) {
+            commands.spawn((
+                Mesh3d(meshes.add(part.into_mesh())),
+                MeshMaterial3d(sleeper_mat.clone()),
+                VisibilityRange {
+                    use_aabb: true,
+                    ..VisibilityRange::abrupt(0.0, SLEEPER_RANGE)
+                },
+            ));
+        }
+    }
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
         for part in m.split(PIECE) {
             commands.spawn((
@@ -273,7 +290,6 @@ pub fn spawn_tracks(
 
     for track in tracks {
         spawn(ballast_data(track), &ballast_mat);
-        spawn(sleepers_data(track).0, &sleeper_mat);
         let (mut rails, right) = rails_data(track);
         rails.append(right);
         spawn(rails, &rail_mat);

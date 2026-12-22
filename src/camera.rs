@@ -1006,7 +1006,7 @@ mod tests {
             for area in crate::passengers::test_util::real_areas() {
                 poles.extend(area.walked(around.track));
             }
-            let obstacles = Obstacles::new(&avoid.things, &poles, &around.features.trees);
+            let obstacles = Obstacles::new(&avoid.things, &poles, &around.near.features.trees);
             let (track, second) = (around.track, around.second.unwrap());
             let beside = Beside {
                 second,

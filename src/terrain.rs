@@ -6,9 +6,17 @@ use bevy::prelude::*;
 use serde::Deserialize;
 
 use crate::mesh_data::{MeshData, hash01};
+use crate::track::Track;
 
 /// Cells per side of one terrain mesh chunk.
 const CHUNK_CELLS: usize = 64;
+/// Chunks further from the line than this are drawn with fewer triangles (m). Roads and
+/// buildings, which would show the difference, end 600 m from it.
+const DETAIL_DISTANCE: f32 = 700.0;
+/// Cells per side of the triangles in those chunks.
+const COARSE: usize = 4;
+/// How far the edges of those chunks reach down, to close gaps to finer neighbours (m).
+const SKIRT: f32 = 6.0;
 
 #[derive(Deserialize)]
 struct TerrainMeta {
@@ -114,15 +122,21 @@ impl Terrain {
         Vec3::new(-dx, 1.0, -dz).normalize()
     }
 
+    /// The corners of the chunk of cells starting at (r0, c0), as rows and columns.
+    fn chunk_end(&self, r0: usize, c0: usize) -> (usize, usize) {
+        let end = |from: usize, n: usize| (from + CHUNK_CELLS).min(n - 1);
+        (end(r0, self.rows), end(c0, self.cols))
+    }
+
     /// Mesh of the cells starting at (r0, c0), up to `CHUNK_CELLS` per side, with
-    /// vertex colours from height and slope.
-    pub fn chunk_data(&self, r0: usize, c0: usize) -> MeshData {
-        let r1 = (r0 + CHUNK_CELLS).min(self.rows - 1);
-        let c1 = (c0 + CHUNK_CELLS).min(self.cols - 1);
-        let w = (c1 - c0 + 1) as u32;
+    /// vertex colours from height and slope. Each quad covers `step` cells per side.
+    pub fn chunk_data(&self, r0: usize, c0: usize, step: usize) -> MeshData {
+        let (r1, c1) = self.chunk_end(r0, c0);
+        let places = |from: usize, to: usize| (from..to).step_by(step).chain([to]);
+        let (h, w) = (places(r0, r1).count() as u32, places(c0, c1).count() as u32);
         let mut mesh = MeshData::default();
-        for r in r0..=r1 {
-            for c in c0..=c1 {
+        for r in places(r0, r1) {
+            for c in places(c0, c1) {
                 let p = Vec3::new(
                     self.x0 + c as f32 * self.cell,
                     self.at(r, c),
@@ -134,15 +148,52 @@ impl Terrain {
                     .push(ground_colour(p.y, n.y, hash01(c as u32, r as u32, 11)));
             }
         }
-        for r in 0..(r1 - r0) as u32 {
-            for c in 0..(c1 - c0) as u32 {
+        for r in 0..h - 1 {
+            for c in 0..w - 1 {
                 let a = r * w + c;
                 let (b, d, e) = (a + 1, a + w, a + w + 1);
                 // Counter-clockwise seen from above (+Y), with +Z towards the viewer's bottom.
                 mesh.indices.extend_from_slice(&[a, d, b, b, d, e]);
             }
         }
+        if step > 1 {
+            let last = (h - 1) * w;
+            self.push_skirt(&mut mesh, (0..w).rev().collect());
+            self.push_skirt(&mut mesh, (0..w).map(|c| last + c).collect());
+            self.push_skirt(&mut mesh, (0..h).map(|r| r * w).collect());
+            self.push_skirt(&mut mesh, (0..h).rev().map(|r| r * w + w - 1).collect());
+        }
         mesh
+    }
+
+    /// A wall down from the vertices in `edge`, seen from their right. It is lit like the
+    /// ground above it.
+    fn push_skirt(&self, mesh: &mut MeshData, edge: Vec<u32>) {
+        let first = mesh.positions.len() as u32;
+        for &i in &edge {
+            let i = i as usize;
+            let [x, y, z] = mesh.positions[i];
+            mesh.positions.push([x, y - SKIRT, z]);
+            mesh.normals.push(mesh.normals[i]);
+            mesh.uvs.push(mesh.uvs[i]);
+            mesh.colors.push(mesh.colors[i]);
+        }
+        for (k, w) in edge.windows(2).enumerate() {
+            let (a, b, d) = (w[0], w[1], first + k as u32);
+            mesh.indices.extend_from_slice(&[a, d, b, b, d, d + 1]);
+        }
+    }
+
+    /// Cells per side of the triangles for the chunk at (r0, c0), given places all along the
+    /// line.
+    fn detail(&self, r0: usize, c0: usize, line: &[Vec2]) -> usize {
+        let (r1, c1) = self.chunk_end(r0, c0);
+        let at = |r: usize, c: usize| {
+            Vec2::new(self.x0, self.z0) + Vec2::new(c as f32, r as f32) * self.cell
+        };
+        let (lo, hi) = (at(r0, c0), at(r1, c1));
+        let near = |p: &Vec2| p.clamp(lo, hi).distance(*p) < DETAIL_DISTANCE;
+        if line.iter().any(near) { 1 } else { COARSE }
     }
 
     /// Starting (row, col) of every chunk.
@@ -180,7 +231,11 @@ pub fn spawn_terrain(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     terrain: &Terrain,
+    track: &Track,
 ) {
+    let line: Vec<Vec2> = (0..=(track.length() / 20.0) as usize)
+        .map(|i| track.position(i as f32 * 20.0).xz())
+        .collect();
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 0.95,
@@ -188,7 +243,13 @@ pub fn spawn_terrain(
     });
     for (r, c) in terrain.chunks() {
         commands.spawn((
-            Mesh3d(meshes.add(terrain.chunk_data(r, c).into_mesh())),
+            Mesh3d(
+                meshes.add(
+                    terrain
+                        .chunk_data(r, c, terrain.detail(r, c, &line))
+                        .into_mesh(),
+                ),
+            ),
             MeshMaterial3d(material.clone()),
         ));
     }
@@ -236,12 +297,61 @@ mod tests {
         let t = slope();
         let mut cells = 0;
         for (r, c) in t.chunks() {
-            let m = t.chunk_data(r, c);
+            let m = t.chunk_data(r, c, 1);
             assert_valid(&m, "terrain chunk");
             assert_eq!(m.colors.len(), m.positions.len());
             cells += m.triangle_count() / 2;
         }
         assert_eq!(cells, (t.cols - 1) * (t.rows - 1));
+    }
+
+    fn normal(m: &MeshData, triangle: &[u32; 3]) -> Vec3 {
+        let [p, q, s] = triangle.map(|i| Vec3::from_array(m.positions[i as usize]));
+        (q - p).cross(s - p).normalize()
+    }
+
+    #[test]
+    fn coarse_chunks_have_the_same_outline_and_skirts_facing_out() {
+        let t = slope();
+        for (r, c) in t.chunks() {
+            let (fine, coarse) = (t.chunk_data(r, c, 1), t.chunk_data(r, c, COARSE));
+            // The skirts are lit like the ground, not the way they face.
+            let mut ground = coarse.clone();
+            ground.indices = (coarse.indices.as_chunks::<3>().0.iter())
+                .filter(|t| normal(&coarse, t).y > 0.5)
+                .flatten()
+                .copied()
+                .collect();
+            assert_valid(&ground, "coarse chunk");
+            assert!(coarse.triangle_count() * 5 < fine.triangle_count());
+            let ((a, b), (lo, hi)) = (fine.bounds(), coarse.bounds());
+            assert_eq!((a.xz(), b), (lo.xz(), hi));
+            let middle = (lo + hi) / 2.0;
+            for i in coarse.indices.as_chunks::<3>().0 {
+                let p = Vec3::from_array(coarse.positions[i[0] as usize]);
+                let n = normal(&coarse, i);
+                assert!(
+                    n.y > 0.9 || n.y.abs() < 1e-3 && n.dot(p - middle) > 0.0,
+                    "{n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_chunks_far_from_the_line_are_coarse() {
+        let t = Terrain::new(1001, 1001, 4.0, -2000.0, -2000.0, vec![0.0; 1001 * 1001]);
+        let line: Vec<Vec2> = (0..200)
+            .map(|i| Vec2::new(0.0, -2000.0 + i as f32 * 20.0))
+            .collect();
+        for (r, c) in t.chunks() {
+            let (x0, x1) = (
+                -2000.0 + c as f32 * 4.0,
+                -2000.0 + (c + CHUNK_CELLS) as f32 * 4.0,
+            );
+            let near = x0 < DETAIL_DISTANCE && x1 > -DETAIL_DISTANCE;
+            assert_eq!(t.detail(r, c, &line) == 1, near, "{x0}..{x1}");
+        }
     }
 
     #[test]

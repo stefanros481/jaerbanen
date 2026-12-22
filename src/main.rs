@@ -7,6 +7,7 @@ mod gradient_posts;
 mod hud;
 mod lineside;
 mod mesh_data;
+mod nearby;
 mod oncoming;
 mod passengers;
 mod physics;
@@ -108,7 +109,7 @@ fn setup(
     });
     let (track, second) = match loaded {
         Ok((track, route, terrain, features)) => {
-            terrain::spawn_terrain(&mut commands, &mut meshes, &mut materials, &terrain);
+            terrain::spawn_terrain(&mut commands, &mut meshes, &mut materials, &terrain, &track);
             buildings::spawn_buildings(
                 &mut commands,
                 &mut meshes,

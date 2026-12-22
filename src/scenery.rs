@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use crate::gradient_posts::{PostsData, post_points, posts_data};
 use crate::lineside::{Spot, Surroundings, TREE_SPREAD, tree_hides};
 use crate::mesh_data::{MeshData, hash01};
+use crate::nearby::Nearby;
 use crate::passengers::{Area, exit_data};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Service};
@@ -28,6 +29,9 @@ const LAKE_LIFT: f32 = 0.05;
 /// Platform top above the rail head (m).
 pub const PLATFORM_HEIGHT: f32 = 0.55;
 const PLATFORM_STEP: f32 = 2.0;
+/// Trees further from the line than this are never seen from close by (m). They are drawn
+/// with a few triangles each and merged like the buildings.
+const FAR_TREES: f32 = 700.0;
 /// Trees are modelled 10 m tall and scaled to their height.
 const TREE_MODEL_HEIGHT: f32 = 10.0;
 pub const TREE_KINDS: usize = 3;
@@ -317,6 +321,41 @@ pub fn tree_data(kind: usize) -> MeshData {
             m.fill_color(srgb(0.20, 0.36, 0.12));
         }
     }
+    m
+}
+
+/// A few triangles in the shape and colour of a tree of [`tree_data`], for seeing from afar.
+fn far_tree_data(t: &[f32; 5]) -> MeshData {
+    let [x, z, y, h, kind] = *t;
+    let mut m = MeshData::default();
+    // Radius, lowest, widest and highest point of the crown.
+    let (r, low, wide, colour) = match kind as usize {
+        0 => (2.3, 1.5, 1.5, srgb(0.07, 0.20, 0.08)),
+        1 => (2.9, 2.5, 5.5, srgb(0.16, 0.32, 0.09)),
+        _ => (3.3, 2.8, 6.0, srgb(0.20, 0.36, 0.12)),
+    };
+    let scale = h / TREE_MODEL_HEIGHT;
+    let base = Vec3::new(x, y - 0.2, z);
+    let mut point = |out: Vec3, up: f32, n: Vec3| {
+        m.push_vertex(
+            base + (out + Vec3::Y * up) * scale,
+            n.normalize(),
+            Vec2::ZERO,
+        )
+    };
+    let sides = [Vec3::X, Vec3::NEG_Z, Vec3::NEG_X, Vec3::Z];
+    let ring = sides.map(|d| point(d * r, wide, d + Vec3::Y * 0.4));
+    let top = point(Vec3::ZERO, TREE_MODEL_HEIGHT, Vec3::Y);
+    let bottom = (low < wide).then(|| point(Vec3::ZERO, low, Vec3::NEG_Y));
+    for i in 0..4 {
+        let (a, b) = (ring[i], ring[(i + 1) % 4]);
+        let out = sides[i] + sides[(i + 1) % 4];
+        m.tri(a, b, top, out);
+        if let Some(bottom) = bottom {
+            m.tri(b, a, bottom, out);
+        }
+    }
+    m.fill_color(colour);
     m
 }
 
@@ -615,7 +654,7 @@ pub fn spawn_scenery(
         second: route.second_track.as_ref(),
         platforms: &route.platforms,
         other_platforms: &route.other_platforms,
-        features,
+        near: &Nearby::new(features),
         terrain,
         skyline: &skyline,
     };
@@ -654,7 +693,21 @@ pub fn spawn_scenery(
     let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)
         .map(|k| meshes.add(tree_data(k).into_mesh()))
         .collect();
-    for (i, t) in features.trees.iter().enumerate() {
+    let by_line = |t: &[f32; 5]| {
+        let p = Vec3::new(t[0], 0.0, t[1]);
+        let nearest = track.position(track.nearest(p).0);
+        nearest.xz().distance(p.xz()) < FAR_TREES
+    };
+    let (near, far): (Vec<_>, Vec<_>) =
+        (features.trees.iter().enumerate()).partition(|(_, t)| by_line(t));
+    let key = |t: &[f32; 5]| chunk_key(t[0], t[1]);
+    for chunk in merge_by_chunk(far.into_iter(), key, |_, t| far_tree_data(t)) {
+        commands.spawn((
+            Mesh3d(meshes.add(chunk.into_mesh())),
+            MeshMaterial3d(painted.clone()),
+        ));
+    }
+    for (i, t) in near {
         let [x, z, y, h, kind] = *t;
         let yaw = hash01(i as u32, 5, 9) * std::f32::consts::TAU;
         commands.spawn((
@@ -683,6 +736,22 @@ mod tests {
 
     fn flat() -> Terrain {
         Terrain::new(50, 50, 4.0, -100.0, -100.0, vec![2.0; 2500])
+    }
+
+    #[test]
+    fn far_trees_have_the_size_of_near_ones() {
+        for kind in 0..TREE_KINDS {
+            let far = far_tree_data(&[0.0, 0.0, 0.2, TREE_MODEL_HEIGHT, kind as f32]);
+            assert_valid(&far, "far tree");
+            assert!(far.triangle_count() <= 8);
+            let ((lo, hi), (near_lo, near_hi)) = (far.bounds(), tree_data(kind).bounds());
+            assert!(
+                (hi.y - near_hi.y).abs() < 0.1,
+                "kind {kind}: {hi} {near_hi}"
+            );
+            assert!((hi.x - lo.x) / (near_hi.x - near_lo.x) > 0.8);
+            assert_eq!(far.colors[0], *tree_data(kind).colors.last().unwrap());
+        }
     }
 
     #[test]

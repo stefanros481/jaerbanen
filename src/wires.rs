@@ -436,6 +436,7 @@ mod tests {
     use crate::camera::{anchor, chase_pose};
     use crate::lineside::test_util::with_real;
     use crate::mesh_data::test_util::assert_valid;
+    use crate::nearby::Nearby;
     use crate::route::Features;
     use crate::scenery::{Skyline, place_lineside};
     use crate::signal_masts::masts_data;
@@ -602,7 +603,7 @@ mod tests {
             second: None,
             platforms: &[platform],
             other_platforms: &[],
-            features: &features,
+            near: &Nearby::new(&features),
             terrain: &terrain,
             skyline: &skyline,
         };

@@ -334,7 +334,7 @@ mod tests {
                 second: None,
                 platforms,
                 other_platforms: &[],
-                features: &features,
+                near: &crate::nearby::Nearby::new(&features),
                 terrain: &terrain,
                 skyline: &skyline,
             };

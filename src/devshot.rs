@@ -19,8 +19,11 @@
 //! where the clock of the service puts it.
 //! `TRAIN_SIM_ASPECT` (`stop`, `reduced`, `go` or `dark`) makes all signals show this, with
 //! the matching distant aspect; flashing lamps stay lit.
+//!
+//! `TRAIN_SIM_BENCH=1` with the settings above takes no picture, but prints how long the game
+//! took to start and the mean time per frame without a frame limit.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy::app::{AppExit, PluginGroupBuilder, ScheduleRunnerPlugin};
 use bevy::camera::{ImageRenderTarget, RenderTarget};
@@ -44,6 +47,8 @@ use crate::train::Train;
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
 const SETTLE_FRAMES: u32 = 120;
 const EXIT_AFTER: u32 = 30;
+/// Frames that are timed with `TRAIN_SIM_BENCH`.
+const BENCH_FRAMES: u32 = 600;
 /// Picture size in pixels, at two pixels per UI unit.
 const SIZE: (u32, u32) = (2560, 1440);
 
@@ -98,9 +103,37 @@ fn parse_aspect(s: &str) -> Option<ForcedAspect> {
     Some(ForcedAspect { main, distant })
 }
 
+fn benchmark() -> bool {
+    std::env::var_os("TRAIN_SIM_BENCH").is_some()
+}
+
+/// Prints the times of a start and of a frame, then ends the game.
+fn time_frames(
+    mut frame: Local<u32>,
+    mut times: Local<Option<(Duration, Instant)>>,
+    time: Res<Time<Real>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    *frame += 1;
+    if *frame == 1 {
+        *times = Some((time.startup().elapsed(), Instant::now()));
+    }
+    let Some((start, since)) = &mut *times else {
+        return;
+    };
+    if *frame == SETTLE_FRAMES {
+        *since = Instant::now();
+    }
+    if *frame == SETTLE_FRAMES + BENCH_FRAMES {
+        let ms = since.elapsed().as_secs_f32() * 1000.0 / BENCH_FRAMES as f32;
+        println!("start {:.2} s, frame {ms:.2} ms", start.as_secs_f32());
+        exit.write(AppExit::Success);
+    }
+}
+
 /// True when the game only runs to take a screenshot.
 pub fn requested() -> bool {
-    std::env::var_os("TRAIN_SIM_SHOT").is_some()
+    std::env::var_os("TRAIN_SIM_SHOT").is_some() || benchmark()
 }
 
 /// Bevy's default plugins with the game window, or without any window for a screenshot:
@@ -119,16 +152,22 @@ pub fn default_plugins(window: Window) -> PluginGroupBuilder {
             ..default()
         })
         .disable::<WinitPlugin>()
-        .add(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f32(
-            1.0 / 60.0,
-        )))
+        .add(ScheduleRunnerPlugin::run_loop(if benchmark() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f32(1.0 / 60.0)
+        }))
 }
 
-/// Adds the screenshot system when `TRAIN_SIM_SHOT` is set.
+/// Adds the screenshot system when `TRAIN_SIM_SHOT` is set, or the measurement.
 pub fn plugin(app: &mut App) {
-    let Ok(path) = std::env::var("TRAIN_SIM_SHOT") else {
+    if !requested() {
         return;
-    };
+    }
+    let path = std::env::var("TRAIN_SIM_SHOT").unwrap_or_default();
+    if benchmark() {
+        app.add_systems(Last, time_frames);
+    }
     let env = |k: &str| std::env::var(k).ok();
     if let Some(aspect) = env("TRAIN_SIM_ASPECT").and_then(|v| parse_aspect(&v)) {
         app.insert_resource(aspect);
@@ -253,6 +292,9 @@ fn take_shot(
     controls.throttle = req.throttle.unwrap_or(controls.throttle);
     controls.brake = req.brake.unwrap_or(controls.brake);
     controls.emergency |= req.emergency;
+    if benchmark() {
+        return;
+    }
     if req.frame == SETTLE_FRAMES {
         info!(
             "devshot: head_s {:.1}, camera at {:.1} looking {:.2}",

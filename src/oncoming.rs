@@ -802,7 +802,7 @@ mod tests {
             let mut posts = low(&placed.posts.frame);
             posts.extend(low(&placed.boards.frame));
             let mut walls = Vec::new();
-            for ring in around.features.buildings.iter().map(|b| &b.rings[0]) {
+            for ring in around.near.features.buildings.iter().map(|b| &b.rings[0]) {
                 for (i, a) in ring.iter().enumerate() {
                     let (a, b) = (Vec2::from(*a), Vec2::from(ring[(i + 1) % ring.len()]));
                     let n = a.distance(b).ceil() as usize;
@@ -813,7 +813,7 @@ mod tests {
                 }
             }
             let mut crowns = f32::INFINITY;
-            for t in &around.features.trees {
+            for t in &around.near.features.trees {
                 // Widest part of the models, for their height of 10 m.
                 let spread = [0.26, 0.32, 0.36][t[4] as usize];
                 let p = Vec3::new(t[0], 0.0, t[1]);

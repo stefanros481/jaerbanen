@@ -3,7 +3,8 @@
 
 use bevy::prelude::*;
 
-use crate::route::{Features, Platform, Road};
+use crate::nearby::Nearby;
+use crate::route::{Platform, Road};
 use crate::scenery::Skyline;
 use crate::terrain::Terrain;
 use crate::track::Track;
@@ -11,6 +12,8 @@ use crate::track_mesh::RAIL_TOP;
 
 /// Ground that a post can stand on, relative to the track bed (m).
 const GROUND_RANGE: std::ops::RangeInclusive<f32> = -2.5..=1.2;
+/// More than half the width of the widest road and the radius of the largest tree (m).
+const REACH: f32 = 12.0;
 /// Radius of a tree's crown relative to its height.
 pub const TREE_SPREAD: f32 = 0.36;
 /// Height of the driver's eye above the rails (m).
@@ -35,7 +38,7 @@ pub struct Surroundings<'a> {
     pub platforms: &'a [Platform],
     /// Platforms along the second track.
     pub other_platforms: &'a [Platform],
-    pub features: &'a Features,
+    pub near: &'a Nearby<'a>,
     pub terrain: &'a Terrain,
     pub skyline: &'a Skyline,
 }
@@ -127,7 +130,8 @@ impl Surroundings<'_> {
 
     /// Whether there is a building within `gap` metres of `p`, or a tree or a road at it.
     pub fn is_built_or_grown(&self, p: Vec3, gap: f32) -> bool {
-        self.has_no_room_for_path(p, gap) || self.features.roads.iter().any(|r| on_road(r, p.xz()))
+        self.has_no_room_for_path(p, gap)
+            || (self.near.roads(p.xz(), REACH)).any(|r| on_road(r, p.xz()))
     }
 
     /// The same, but footpaths do not count.
@@ -140,8 +144,8 @@ impl Surroundings<'_> {
         });
         let tree = |t: &[f32; 5]| at.distance(Vec2::new(t[0], t[1])) < TREE_SPREAD * t[3] + 0.5;
         building
-            || self.features.trees.iter().any(tree)
-            || (self.features.roads.iter()).any(|r| r.width > FOOTPATH && on_road(r, at))
+            || self.near.trees(at, REACH).any(tree)
+            || (self.near.roads(at, REACH)).any(|r| r.width > FOOTPATH && on_road(r, at))
     }
 
     /// Driver's eye when the front of the train is at `s`.
@@ -156,7 +160,7 @@ impl Surroundings<'_> {
         let eyes: Vec<Vec3> = eyes.iter().filter(on_line).map(|&s| self.eye(s)).collect();
         let reach = eyes.iter().map(|e| e.distance(target)).fold(0.0, f32::max) + 20.0;
         let near = |t: &&[f32; 5]| target.xz().distance(Vec2::new(t[0], t[1])) < reach;
-        let trees: Vec<_> = self.features.trees.iter().filter(near).collect();
+        let trees: Vec<_> = self.near.trees(target.xz(), reach).filter(near).collect();
         eyes.into_iter()
             .filter(|&eye| {
                 // At least every 5 m, so that no bank is stepped over.
@@ -238,7 +242,7 @@ pub mod test_util {
                 other_platforms: &route.other_platforms,
                 terrain: &Terrain::load(dir).expect("terrain"),
                 skyline: &Skyline::from_buildings(&features.buildings, 2.0),
-                features: &features,
+                near: &Nearby::new(&features),
             },
             &route,
         );
