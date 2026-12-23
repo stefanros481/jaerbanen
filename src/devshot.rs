@@ -24,6 +24,8 @@
 //!
 //! `TRAIN_SIM_BENCH=1` with the settings above takes no picture, but prints how long the game
 //! took to start and the mean time per frame without a frame limit.
+//!
+//! `TRAIN_SIM_SIZE=2880x1864` sets the size of the picture in pixels.
 
 use std::time::{Duration, Instant};
 
@@ -51,7 +53,7 @@ const SETTLE_FRAMES: u32 = 120;
 const EXIT_AFTER: u32 = 30;
 /// Frames that are timed with `TRAIN_SIM_BENCH`.
 const BENCH_FRAMES: u32 = 600;
-/// Picture size in pixels, at two pixels per UI unit.
+/// Picture size in pixels, at two pixels per UI unit, unless `TRAIN_SIM_SIZE` is set.
 const SIZE: (u32, u32) = (2560, 1440);
 
 #[derive(Resource)]
@@ -69,6 +71,7 @@ struct ShotRequest {
     throttle: Option<f32>,
     brake: Option<f32>,
     emergency: bool,
+    size: (u32, u32),
     target: RenderTarget,
     frame: u32,
 }
@@ -103,6 +106,12 @@ fn parse_aspect(s: &str) -> Option<ForcedAspect> {
         _ => return None,
     };
     Some(ForcedAspect { main, distant })
+}
+
+fn parse_size(s: &str) -> Option<(u32, u32)> {
+    let (width, height) = s.split_once('x')?;
+    let size = (width.trim().parse().ok()?, height.trim().parse().ok()?);
+    (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
 fn benchmark() -> bool {
@@ -197,6 +206,7 @@ pub fn plugin(app: &mut App) {
         throttle: env("TRAIN_SIM_THROTTLE").and_then(|v| v.parse().ok()),
         brake: env("TRAIN_SIM_BRAKE").and_then(|v| v.parse().ok()),
         emergency: env("TRAIN_SIM_EMERGENCY").is_some(),
+        size: (env("TRAIN_SIM_SIZE").and_then(|v| parse_size(&v))).unwrap_or(SIZE),
         target: RenderTarget::default(),
         frame: 0,
     })
@@ -259,7 +269,9 @@ fn take_shot(
     req.frame += 1;
     if req.frame == 1 {
         let format = TextureFormat::Rgba8UnormSrgb;
-        let handle = images.add(Image::new_target_texture(SIZE.0, SIZE.1, format, None));
+        let handle = images.add(Image::new_target_texture(
+            req.size.0, req.size.1, format, None,
+        ));
         req.target = RenderTarget::Image(ImageRenderTarget {
             handle,
             scale_factor: 2.0,

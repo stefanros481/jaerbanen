@@ -50,3 +50,14 @@ All three steps are in. Old and new builds were timed in turn on an M4; runs var
 - **The target is missed:** 12 ms at 2560 x 1440 in three of four places, and 60 fps at full screen in the slowest one (about 55 fps).
 - **Shadows are not the cause:** a reach of 150 or 300 m and maps of 2048 saved nothing measurable at chase 1300 m, so they keep 500 m and 4096. The sky's light and the terrain texture have not been timed separately.
 - **Not checked:** shimmer and shadows while the train moves.
+
+## Measured again
+At 2880 x 1864 with nothing else using the graphics card, with `TRAIN_SIM_SIZE`:
+
+| View | 1300 m | 3000 m |
+|---|---|---|
+| Chase | 13.3-13.5 ms (four runs) | 10.9 ms |
+| Cab | 12.4 ms | 10.2 ms |
+
+- **60 fps is reached everywhere,** so nothing was changed. The slower times above could not be repeated, and why they were slower is not known.
+- **No single cause stands out:** without the sky's light, without the ground texture, or with less filtering, chase 1300 m was at most 1 ms faster. That is about as much as runs differ.
