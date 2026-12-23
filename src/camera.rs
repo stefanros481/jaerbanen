@@ -483,6 +483,11 @@ impl CameraRig {
         self.dir
     }
 
+    #[cfg(test)]
+    pub fn face(&mut self, dir: f32) {
+        self.dir = dir;
+    }
+
     /// Turns the view of the driver, for screenshots (radians, right and up).
     pub fn look(&mut self, yaw: f32, pitch: f32) {
         (self.look_yaw, self.look_pitch) = (yaw, pitch);

@@ -11,6 +11,7 @@ use bevy::audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source, V
 use bevy::prelude::*;
 
 use crate::camera::{CameraRig, CameraView, damp_factor, update_camera};
+use crate::conditions::{Conditions, Weather};
 use crate::controls::Controls;
 use crate::oncoming::{self, Oncoming};
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser, V_MAX, curve_speed_limit};
@@ -27,12 +28,16 @@ use crate::train::{
 // Volumes, all relative to `MASTER`. The loops' maxima are chosen so that they never add up
 // to more than the output can take.
 const MASTER: f32 = 0.7;
+/// Rain is as loud wherever the train is; in the cab it drums on the roof.
+const RAIN: f32 = 0.24;
+const RAIN_CAB: f32 = 0.36;
 const HUM: f32 = 0.08;
 const MOTOR: f32 = 0.34;
 const ROLLING: f32 = 0.45;
 const BRAKE: f32 = 0.16;
 const BRAKE_SQUEAL: f32 = 0.07;
 const CURVE_SQUEAL: f32 = 0.14;
+const SLIP: f32 = 0.14;
 /// Rail joints; 0 turns them off, as on welded rail.
 const JOINT: f32 = 0.30;
 const RELEASE: f32 = 0.25;
@@ -201,15 +206,19 @@ pub enum LoopKind {
     Brake,
     BrakeSqueal,
     CurveSqueal,
+    Slip,
+    /// Not made by the train: see [`rain_volume`].
+    Rain,
 }
 
-const LOOPS: [LoopKind; 6] = [
+const LOOPS: [LoopKind; 7] = [
     LoopKind::Hum,
     LoopKind::Motor,
     LoopKind::Rolling,
     LoopKind::Brake,
     LoopKind::BrakeSqueal,
     LoopKind::CurveSqueal,
+    LoopKind::Slip,
 ];
 
 /// Loops of the other train.
@@ -242,6 +251,8 @@ pub struct Heard {
     pub brake: f32,
     /// Speed as a share of the limit of the curve under the leading end.
     pub curve_load: f32,
+    /// The wheels spin or slide.
+    pub slips: bool,
 }
 
 /// Traction and brake as the train gets them, after the interlocks.
@@ -269,10 +280,12 @@ pub fn loop_mix(kind: LoopKind, h: &Heard) -> Mix {
             let band = ((7.0 - v) / 4.0).clamp(0.0, 1.0) * (v / 1.5).min(1.0);
             (BRAKE_SQUEAL * h.brake * band, 0.94 + 0.02 * v.min(7.0))
         }
+        LoopKind::Rain => (0.0, 1.0),
         LoopKind::CurveSqueal => {
             let excess = ((h.curve_load - 1.0) / 0.2).clamp(0.0, 1.0);
             (CURVE_SQUEAL * excess, 0.95 + 0.1 * excess)
         }
+        LoopKind::Slip => (if h.slips { SLIP } else { 0.0 }, 0.9 + 0.3 * fast),
     };
     Mix { volume, pitch }
 }
@@ -340,6 +353,12 @@ pub fn other_mix(kind: LoopKind, h: &OtherHeard) -> Mix {
 pub fn room_for_other(own: f32, other: f32) -> f32 {
     let room = 1.0 / (synth::PEAK * MASTER) - HORN - own;
     (room / other.max(1e-6)).clamp(0.0, 1.0)
+}
+
+/// Volume of the rain next to our own loops and the horn, which drown it at speed.
+pub fn rain_volume(own: f32, in_cab: bool) -> f32 {
+    let full = if in_cab { RAIN_CAB } else { RAIN };
+    full * room_for_other(own, full)
 }
 
 /// Volume of the rush of air when trains meet at this speed (m/s).
@@ -552,7 +571,9 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
         })
     };
     let own = LOOPS.map(|kind| (kind, false));
-    for (kind, other) in own.into_iter().chain(OTHER_LOOPS.map(|kind| (kind, true))) {
+    let others = OTHER_LOOPS.map(|kind| (kind, true));
+    let rain = [(LoopKind::Rain, false)];
+    for (kind, other) in own.into_iter().chain(others).chain(rain) {
         let mut samples = match kind {
             LoopKind::Hum => synth::hum(),
             LoopKind::Motor => synth::motor(),
@@ -560,6 +581,8 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
             LoopKind::Brake => synth::brake(),
             LoopKind::BrakeSqueal => synth::brake_squeal(),
             LoopKind::CurveSqueal => synth::curve_squeal(),
+            LoopKind::Slip => synth::slip(),
+            LoopKind::Rain => synth::rain(),
         };
         if other {
             // Out of step with the same clip of our own train, which would sound hollow.
@@ -611,7 +634,7 @@ fn update_sound(
     (track, train, step): (Res<Track>, Res<Train>, Res<Step>),
     controls: Res<Controls>,
     (service, route): (Option<Res<Service>>, Option<Res<Route>>),
-    signals: Res<Signals>,
+    (signals, conditions): (Res<Signals>, Res<Conditions>),
     (rig, other): (Res<CameraRig>, Option<Res<Oncoming>>),
     shots: Res<Shots>,
     mut settings: ResMut<SoundSettings>,
@@ -636,6 +659,7 @@ fn update_sound(
         traction,
         brake,
         curve_load: speed / curve_speed_limit(radius),
+        slips: step.slips,
     };
 
     let in_cab = rig.view == CameraView::Cab;
@@ -696,8 +720,12 @@ fn update_sound(
     let others = passing.map_or(0.0, |h| {
         OTHER_LOOPS.iter().map(|&k| other_mix(k, &h).volume).sum()
     });
+    let rain = match conditions.weather {
+        Weather::Rain => rain_volume(own * place, in_cab),
+        _ => 0.0,
+    };
     let other_gain = if settings.on {
-        MASTER * room_for_other(own * place, others)
+        MASTER * room_for_other(own * place + rain, others)
     } else {
         0.0
     };
@@ -705,7 +733,13 @@ fn update_sound(
     let ease = damp_factor(EASE_RATE, time.delta_secs());
     let mut has_output = false;
     for (mut sound, sink) in &mut loops {
-        let (want, gain) = if !sound.other {
+        let (want, gain) = if sound.kind == LoopKind::Rain {
+            let mix = Mix {
+                volume: rain,
+                pitch: 1.0,
+            };
+            (mix, if settings.on { MASTER } else { 0.0 })
+        } else if !sound.other {
             (loop_mix(sound.kind, &heard), gain)
         } else if let Some(passing) = &passing {
             (other_mix(sound.kind, passing), other_gain)
@@ -772,6 +806,7 @@ fn update_sound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::physics::Grip;
     use crate::train::{start_head, step_train};
 
     fn volume(kind: LoopKind, h: &Heard) -> f32 {
@@ -863,6 +898,12 @@ mod tests {
         assert_eq!(volume(LoopKind::BrakeSqueal, &h(20.0, 1.0, 0.0)), 0.0);
         assert_eq!(volume(LoopKind::CurveSqueal, &h(20.0, 0.0, 0.99)), 0.0);
         assert!(volume(LoopKind::CurveSqueal, &h(25.0, 0.0, 1.1)) > 0.0);
+        let slipping = Heard {
+            slips: true,
+            ..h(20.0, 1.0, 0.0)
+        };
+        assert!(volume(LoopKind::Slip, &slipping) > 0.0);
+        assert_eq!(volume(LoopKind::Slip, &h(20.0, 1.0, 0.0)), 0.0);
     }
 
     #[test]
@@ -875,6 +916,8 @@ mod tests {
                     traction,
                     brake,
                     curve_load: 2.0,
+                    // At speed the motors are too weak to spin the wheels.
+                    slips: brake > 0.0 || i < 50,
                 };
                 worst = worst.max(LOOPS.iter().map(|&k| volume(k, &h)).sum());
             }
@@ -894,9 +937,11 @@ mod tests {
             .sum();
         for i in 0..=100 {
             let own = worst * i as f32 / 100.0;
-            let both = own + other * room_for_other(own, other);
-            let peak = synth::PEAK * MASTER * (both + HORN.max(RUSH));
-            assert!(peak <= 1.0001, "{peak} with our own at {own}");
+            for rain in [0.0, rain_volume(own, false), rain_volume(own, true)] {
+                let both = own + rain + other * room_for_other(own + rain, other);
+                let peak = synth::PEAK * MASTER * (both + HORN.max(RUSH));
+                assert!(peak <= 1.0001, "{peak} with our own at {own}, rain {rain}");
+            }
         }
         assert!(room_for_other(worst, other) > 0.0);
     }
@@ -1095,6 +1140,7 @@ mod tests {
             ))
             .init_asset::<Clip>()
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Conditions>()
             .init_resource::<Controls>()
             .init_resource::<Signals>()
             .init_resource::<Step>()
@@ -1167,6 +1213,30 @@ mod tests {
 
         app.world_mut().remove_resource::<Oncoming>();
         assert!(settled(&mut app, true).iter().all(|&v| v < 1e-4), "gone");
+    }
+
+    #[test]
+    fn rain_is_heard_only_when_it_rains_and_m_mutes_it() {
+        let mut app = quiet_app();
+        app.world_mut().resource_mut::<Train>().speed = 0.0;
+        let volume = |app: &mut App| {
+            settled(app, false);
+            let world = app.world_mut();
+            let mut loops = world.query::<&SoundLoop>();
+            let mut rain = loops.iter(world).filter(|l| l.kind == LoopKind::Rain);
+            rain.next().unwrap().now.volume
+        };
+        assert_eq!(volume(&mut app), 0.0);
+        app.insert_resource(Conditions::parse(None, Some("rain")));
+        assert!(volume(&mut app) > 0.1);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        assert!(volume(&mut app) < 1e-4);
     }
 
     #[test]
@@ -1281,7 +1351,7 @@ mod tests {
             let mut out = Vec::new();
             for _ in 0..200 {
                 let was = at(train.head_s);
-                let step = step_train(&track, &mut train, &full_throttle(), 0.02);
+                let step = step_train(&track, &mut train, &full_throttle(), Grip::Dry, 0.02);
                 for shot in events(&was, &at(train.head_s), &train, &step) {
                     if let Shot::Buffer(v) = shot {
                         out.push(v);

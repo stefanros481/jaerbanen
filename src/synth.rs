@@ -203,6 +203,19 @@ pub fn rolling() -> Vec<f32> {
     finish(out)
 }
 
+/// Steady rain: a soft hiss, and drops drumming on a roof, which is what is left in the cab.
+pub fn rain() -> Vec<f32> {
+    let mut hiss = Filter::high_pass(1600.0);
+    let mut soft = Filter::low_pass(6500.0);
+    let mut wash = Filter::band_pass(700.0, 0.6);
+    let mut drum = Filter::band_pass(320.0, 2.5);
+    finish(noise_loop(5.0, 0x7a1d_0b5e, |x| {
+        // Now and then a drop that stands out from the others.
+        let drop = if x.abs() > 0.9985 { 22.0 * x } else { 0.0 };
+        0.5 * soft.run(hiss.run(x)) + 0.5 * wash.run(x) + drum.run(drop)
+    }))
+}
+
 /// Air and friction of the brakes.
 pub fn brake() -> Vec<f32> {
     let mut hiss = Filter::high_pass(1800.0);
@@ -241,6 +254,15 @@ pub fn curve_squeal() -> Vec<f32> {
         0xf1a9_6e00,
         4.0,
     )
+}
+
+/// Wheels that spin or slide on wet rails: a harsh rub that judders ten times a second.
+pub fn slip() -> Vec<f32> {
+    let mut rub = Filter::band_pass(620.0, 2.5);
+    let mut scrape = Filter::band_pass(1650.0, 5.0);
+    let mut out = noise_loop(3.0, 0x7a3e_5119, |x| rub.run(x) + 0.7 * scrape.run(x));
+    wobble(&mut out, 30.0, 0.75);
+    finish(out)
 }
 
 /// Adds a dull knock at `start` seconds: a falling low tone and a short burst of noise.
@@ -388,9 +410,11 @@ pub fn all() -> Vec<(String, Vec<f32>, bool)> {
         ("hum", hum(), true),
         ("motor", motor(), true),
         ("rolling", rolling(), true),
+        ("rain", rain(), true),
         ("brake", brake(), true),
         ("brake_squeal", brake_squeal(), true),
         ("curve_squeal", curve_squeal(), true),
+        ("slip", slip(), true),
         ("release", release(), false),
         ("chime", chime(), false),
         ("door", door(), false),
@@ -491,12 +515,13 @@ mod tests {
 
     #[test]
     fn noise_loops_are_equally_loud_across_the_seam() {
-        let clip = rolling();
-        let rms = |s: &[f32]| (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
-        let quarter = samples(CROSSFADE);
-        let seam = rms(&clip[..quarter]);
-        let whole = rms(&clip);
-        assert!((0.6..1.5).contains(&(seam / whole)), "{seam} vs {whole}");
+        for clip in [rolling(), rain()] {
+            let rms = |s: &[f32]| (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
+            let quarter = samples(CROSSFADE);
+            let seam = rms(&clip[..quarter]);
+            let whole = rms(&clip);
+            assert!((0.6..1.5).contains(&(seam / whole)), "{seam} vs {whole}");
+        }
     }
 
     #[test]

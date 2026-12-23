@@ -12,7 +12,9 @@ use bevy::prelude::*;
 use crate::lineside::{SECOND_TRACK_CLEARANCE, Surroundings};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Building, Platform, Road};
-use crate::scenery::{PLATFORM_HEIGHT, beside, inside, platform_posts, srgb};
+use crate::scenery::{
+    LAMP_GAP, PLATFORM_HEIGHT, beside, inside, platform_lamps, platform_posts, srgb,
+};
 use crate::service::{Phase, Service};
 use crate::terrain::Terrain;
 use crate::track::Track;
@@ -108,11 +110,20 @@ pub struct Area {
     /// Posts, poles and marks that people walk around.
     posts: Vec<Vec2>,
     pub exit: Exit,
+    /// Lamps, as (distance along, distance from) the track. They are among the posts too.
+    pub lamps: Vec<Vec2>,
 }
 
 impl Area {
-    /// `things` stand beside the track, `poles` belong to the overhead line.
-    pub fn new(around: &Surroundings, p: &Platform, things: &[Vec3], poles: &[Vec3]) -> Self {
+    /// `things` stand beside the track, `poles` belong to the overhead line, and `sights` are
+    /// the views of the signals to be kept free.
+    pub fn new(
+        around: &Surroundings,
+        p: &Platform,
+        things: &[Vec3],
+        poles: &[Vec3],
+        sights: &[(Vec3, Vec3)],
+    ) -> Self {
         let track = around.track;
         let on_platform = |at: &Vec3| {
             let (s, right) = track.nearest(*at);
@@ -121,8 +132,20 @@ impl Area {
         };
         let mut posts = platform_posts(p, track);
         posts.extend(things.iter().chain(poles).filter_map(on_platform));
+        let exit = place_exit(around, p, poles);
+        // Not in the way out either: the landing, and the ramp or path down from it.
+        let mut keep_off: Vec<_> = (things.iter().chain(poles))
+            .map(|&t| (t, LAMP_GAP))
+            .collect();
+        keep_off.push((exit.way[0], 1.8));
+        for w in exit.way.windows(2).take(3) {
+            keep_off.extend(between(w[0], w[1], 1.0).map(|q| (q, 1.0)));
+        }
+        let lamps = platform_lamps(around, track, p, &keep_off, sights);
+        posts.extend(&lamps);
         Self {
-            exit: place_exit(around, p, poles),
+            exit,
+            lamps,
             platform: p.clone(),
             posts,
         }
@@ -1287,7 +1310,13 @@ pub mod test_util {
                     .iter()
                     .flat_map(|s| s.poles.iter().map(|p| p.base))
                     .collect();
-                let _ = found.set(passenger_areas(around, route, &avoid.things, &poles));
+                let _ = found.set(passenger_areas(
+                    around,
+                    route,
+                    &avoid.things,
+                    &poles,
+                    &avoid.sights,
+                ));
             });
             found.into_inner().unwrap()
         });

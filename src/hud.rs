@@ -4,13 +4,14 @@
 use bevy::prelude::*;
 
 use crate::camera::{CameraRig, CameraView};
+use crate::conditions::{Conditions, TimeOfDay};
 use crate::controls::Controls;
 use crate::physics::Reverser;
 use crate::route::Route;
 use crate::service::{Alignment, Leg, Notice, Phase, Service, clock_text, is_speeding, stars};
 use crate::signals::{DistantAspect, Signals};
 use crate::track::Track;
-use crate::train::{Train, at_buffer_stop};
+use crate::train::{Step, Train, at_buffer_stop};
 
 type StatusFilter = (With<StatusText>, Without<WarningText>, Without<StationText>);
 
@@ -271,6 +272,15 @@ pub fn warning_text(speed: f32, limit: f32) -> (String, Color) {
     (format!("SPEED LIMIT {limit:.0}"), color)
 }
 
+/// Adds that the wheels slip to a warning, on the same line so that the panel keeps its height.
+pub fn with_slip((text, color): (String, Color), slips: bool) -> (String, Color) {
+    match (slips, text.is_empty()) {
+        (false, _) => (text, color),
+        (true, true) => (SLIP_TEXT.to_string(), AMBER),
+        (true, false) => (format!("{text}   {SLIP_TEXT}"), color),
+    }
+}
+
 /// Spells Norwegian letters the bundled font lacks in ASCII (e.g. "Jattavagen").
 /// Leaves out "sentrum", which no other station needs to be told apart by.
 fn ascii_name(name: &str) -> String {
@@ -319,12 +329,12 @@ fn mark_text(d: f32) -> String {
 }
 
 /// Clock, next stop and platform side for the status panel.
-pub fn service_text(service: &Service, train: &Train) -> String {
+pub fn service_text(service: &Service, train: &Train, time: TimeOfDay) -> String {
     let stop = service.stop();
     let name = ascii_name(&stop.name);
-    let time = format!("Time     {}", clock_text(service.clock));
+    let clock = format!("Time     {}", clock_text(time, service.clock));
     if service.phase != Phase::Running {
-        return format!("{time}\nAt       {name}");
+        return format!("{clock}\nAt       {name}");
     }
     let side = match (stop.both_sides, service.platform_side() > 0.0) {
         (true, _) => "BOTH SIDES",
@@ -332,9 +342,9 @@ pub fn service_text(service: &Service, train: &Train) -> String {
         (_, false) => "LEFT",
     };
     format!(
-        "{time}\nNext     {name} {}\nArrive   {}\nPlatform {side}",
+        "{clock}\nNext     {name} {}\nArrive   {}\nPlatform {side}",
         mark_text(service.distance_to_mark(train)),
-        clock_text(stop.arrive),
+        clock_text(time, stop.arrive),
     )
 }
 
@@ -342,6 +352,7 @@ pub fn service_text(service: &Service, train: &Train) -> String {
 pub fn prompt_text(
     service: &Service,
     train: &Train,
+    conditions: Conditions,
     reverser: Reverser,
     wants_to_go: bool,
 ) -> (String, Color) {
@@ -369,7 +380,10 @@ pub fn prompt_text(
             ),
             Notice::BufferTouched => ("TOUCHED THE BUFFER STOP".to_string(), RED),
             Notice::PassedRed => ("PASSED A RED SIGNAL".to_string(), RED),
-            Notice::Delayed => alert(format!("DELAYED - arrive {}", clock_text(stop.arrive))),
+            Notice::Delayed => alert(format!(
+                "DELAYED - arrive {}",
+                clock_text(conditions.time, stop.arrive)
+            )),
         };
     }
     let wrong_gear = reverser.direction() != service.leg.dir();
@@ -383,10 +397,12 @@ pub fn prompt_text(
             let last = service.stops.len() - 1;
             let time = service.stops[last].arrive - service.stops[0].depart;
             info(format!(
-                "< {} - {}, {:.0} min >   Left, Right: choose   Enter: start",
+                "< {} - {}, {:.0} min >   Left, Right: choose   Enter: start\nUp: {}   Down: {}",
                 name(0),
                 name(last),
-                time / 60.0
+                time / 60.0,
+                conditions.time.label(),
+                conditions.weather.label(),
             ))
         }
         Phase::Finished => info(String::new()),
@@ -402,14 +418,17 @@ pub fn prompt_text(
         Phase::Boarding if service.at_terminus() => info("ARRIVED".to_string()),
         Phase::Boarding if wrong_gear => alert(format!(
             "BOARDING   Departs {}   Set the reverser to {gear} (R)",
-            clock_text(stop.depart)
+            clock_text(conditions.time, stop.depart)
         )),
         Phase::Boarding if service.holding > 0 => info(format!(
             "BOARDING   Departs {}   {} getting on or off",
-            clock_text(stop.depart),
+            clock_text(conditions.time, stop.depart),
             service.holding
         )),
-        Phase::Boarding => info(format!("BOARDING   Departs {}", clock_text(stop.depart))),
+        Phase::Boarding => info(format!(
+            "BOARDING   Departs {}",
+            clock_text(conditions.time, stop.depart)
+        )),
         Phase::Ready => info("READY - press Q or E to close doors".to_string()),
         Phase::Running if train.speed != 0.0 => info(String::new()),
         Phase::Running => match service.alignment(train) {
@@ -529,13 +548,20 @@ pub fn update_service_hud(
     service: Option<Res<Service>>,
     train: Res<Train>,
     controls: Res<Controls>,
+    conditions: Res<Conditions>,
     mut texts: Query<(&ServiceText, &mut Text, &mut TextColor, &mut Visibility)>,
 ) {
     let Some(service) = service else { return };
     let wants_to_go = keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]);
     for (kind, mut text, mut color, mut visibility) in &mut texts {
         let (new, tint) = match kind {
-            ServiceText::Prompt => prompt_text(&service, &train, controls.reverser(), wants_to_go),
+            ServiceText::Prompt => prompt_text(
+                &service,
+                &train,
+                *conditions,
+                controls.reverser(),
+                wants_to_go,
+            ),
             ServiceText::Results if service.phase == Phase::Finished => {
                 (results_text(&service), Color::WHITE)
             }
@@ -551,6 +577,7 @@ pub fn update_service_hud(
     }
 }
 
+const SLIP_TEXT: &str = "WHEELS SLIP";
 pub const BUFFER_STOP_TEXT: &str = "BUFFER STOP - use the reverser";
 
 #[allow(clippy::too_many_arguments)]
@@ -562,6 +589,7 @@ pub fn update_hud(
     route: Option<Res<Route>>,
     service: Option<Res<Service>>,
     signals: Option<Res<Signals>>,
+    (conditions, step): (Res<Conditions>, Res<Step>),
     mut status: Single<&mut Text, StatusFilter>,
     mut station: Single<&mut Text, (With<StationText>, Without<WarningText>)>,
     mut warning: Single<(&mut Text, &mut TextColor), With<WarningText>>,
@@ -589,7 +617,7 @@ pub fn update_hud(
         status.0 += &signal_text(signals.ahead(service.leg, &train));
     }
     station.0 = if let Some(service) = &service {
-        service_text(service, &train)
+        service_text(service, &train, conditions.time)
     } else {
         station_text(
             route
@@ -602,7 +630,8 @@ pub fn update_hud(
     let (text, color) = if at_buffer_stop(&track, train.head_s) {
         (BUFFER_STOP_TEXT.to_string(), RED)
     } else {
-        limit.map_or((String::new(), AMBER), |l| warning_text(train.speed, l))
+        let speeding = limit.map_or((String::new(), AMBER), |l| warning_text(train.speed, l));
+        with_slip(speeding, step.slips)
     };
     let (warning_text_component, warning_color) = &mut *warning;
     warning_text_component.0 = text;
@@ -665,6 +694,8 @@ mod tests {
             });
             world.init_resource::<Controls>();
             world.init_resource::<CameraRig>();
+            world.init_resource::<Conditions>();
+            world.init_resource::<Step>();
             world.run_system_once(spawn_hud).unwrap();
             world.run_system_once(update_hud).unwrap();
             let mut status = world.query_filtered::<&Text, With<StatusText>>();
@@ -798,9 +829,9 @@ mod tests {
                     Phase::Failed,
                 ] {
                     s.phase = phase;
-                    let (text, _) = prompt_text(&s, &train, Reverser::Forward, false);
+                    let (text, _) = prompt_text(&s, &train, default(), Reverser::Forward, false);
                     assert!(!text.is_empty() && text.is_ascii(), "{phase:?}: {text}");
-                    assert!(service_text(&s, &train).is_ascii());
+                    assert!(service_text(&s, &train, TimeOfDay::Dusk).is_ascii());
                 }
             }
         }
@@ -812,7 +843,7 @@ mod tests {
                 head_s: s.stop().head_s,
                 speed: 0.0,
             };
-            let prompt = |t: &Train| prompt_text(&s, t, Reverser::Forward, false).0;
+            let prompt = |t: &Train| prompt_text(&s, t, default(), Reverser::Forward, false).0;
             assert!(prompt(&train).starts_with(key));
             train.head_s += 50.0 * leg.dir();
             assert!(
@@ -866,6 +897,8 @@ mod tests {
         world.init_resource::<CameraRig>();
         world.init_resource::<ButtonInput<KeyCode>>();
         world.init_resource::<Signals>();
+        world.init_resource::<Conditions>();
+        world.init_resource::<Step>();
         world.run_system_once(spawn_hud).unwrap();
         world.run_system_once(spawn_service_hud).unwrap();
         world.run_system_once(update_hud).unwrap();
@@ -876,7 +909,8 @@ mod tests {
             .map(|(_, t)| t.0.clone())
             .collect();
         assert!(shown.contains(
-            &"< STAVANGER - MARIERO, 5 min >   Left, Right: choose   Enter: start".to_string()
+            &"< STAVANGER - MARIERO, 5 min >   Left, Right: choose   Enter: start\nUp: DAY   Down: CLEAR"
+                .to_string()
         ));
     }
 
@@ -888,6 +922,20 @@ mod tests {
         assert_eq!(at(44.9).1, AMBER);
         assert_eq!(at(45.1), ("SPEED LIMIT 40".to_string(), RED));
         assert_eq!(at(-45.1).1, RED);
+    }
+
+    #[test]
+    fn slipping_is_shown_beside_a_speed_warning() {
+        let none = || (String::new(), AMBER);
+        assert_eq!(with_slip(none(), false), none());
+        assert_eq!(with_slip(none(), true), ("WHEELS SLIP".to_string(), AMBER));
+        let fast = warning_text(30.0, 100.0);
+        assert_eq!(with_slip(fast.clone(), false), fast);
+        let (text, color) = with_slip(fast, true);
+        assert_eq!(text, "SPEED LIMIT 100   WHEELS SLIP");
+        assert_eq!(color, RED);
+        // No wider than the panel gets with a coming limit.
+        assert!(text.len() < limit_text(100.0, Some((100.0, 900.0))).len());
     }
 
     #[test]
@@ -915,7 +963,7 @@ mod tests {
         };
         s.stops[2].arrive += 50.0;
         s.notice = Some((Notice::Delayed, 1.0));
-        let prompt = |s: &Service| prompt_text(s, &train, Reverser::Forward, false);
+        let prompt = |s: &Service| prompt_text(s, &train, default(), Reverser::Forward, false);
         assert_eq!(prompt(&s).0, "DELAYED - arrive 12:06:05");
         s.notice = Some((Notice::PassedRed, 1.0));
         assert_eq!(prompt(&s), ("PASSED A RED SIGNAL".to_string(), RED));

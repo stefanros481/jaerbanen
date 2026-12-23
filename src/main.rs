@@ -1,25 +1,32 @@
 mod buildings;
 mod cab;
 mod camera;
+mod conditions;
 mod controls;
 mod devshot;
 mod gradient_posts;
+mod ground_textures;
 mod hud;
+mod lamps;
 mod lineside;
 mod mesh_data;
 mod nearby;
 mod oncoming;
 mod passengers;
 mod physics;
+mod rain;
 mod route;
 mod scenery;
 mod service;
+mod shadows;
 mod signal_masts;
 mod signals;
+mod sky;
 mod sound;
 mod speed_boards;
 mod synth;
 mod terrain;
+mod textures;
 #[allow(dead_code)]
 mod track;
 mod track_mesh;
@@ -48,8 +55,16 @@ fn main() {
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
+        .init_resource::<conditions::Conditions>()
         .init_resource::<service::LastDeparture>()
-        .add_plugins((devshot::plugin, sound::plugin))
+        .add_plugins((
+            devshot::plugin,
+            sound::plugin,
+            ground_textures::plugin,
+            shadows::plugin,
+            lamps::plugin,
+            rain::plugin,
+        ))
         .add_systems(
             Startup,
             (
@@ -64,7 +79,9 @@ fn main() {
             (
                 controls::read_keyboard,
                 train::drive_train,
-                service::update_service.run_if(resource_exists::<service::Service>),
+                (conditions::choose, service::update_service)
+                    .chain()
+                    .run_if(resource_exists::<service::Service>),
                 (
                     oncoming::run_oncoming,
                     oncoming::place_oncoming,
@@ -90,6 +107,7 @@ fn main() {
             Update,
             signal_masts::light_lamps.after(service::update_service),
         )
+        .add_systems(Update, sky::repaint.after(conditions::choose))
         .run();
 }
 
@@ -97,7 +115,9 @@ fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ground: ResMut<Assets<ground_textures::GroundMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    conditions: Res<conditions::Conditions>,
 ) {
     let dir = Path::new(route::ASSET_DIR);
     let loaded = route::load_route(dir).and_then(|(track, route)| {
@@ -110,7 +130,14 @@ fn setup(
     });
     let (track, second) = match loaded {
         Ok((track, route, terrain, features)) => {
-            terrain::spawn_terrain(&mut commands, &mut meshes, &mut materials, &terrain, &track);
+            terrain::spawn_terrain(
+                &mut commands,
+                &mut meshes,
+                &mut ground,
+                &mut images,
+                &terrain,
+                &track,
+            );
             buildings::spawn_buildings(
                 &mut commands,
                 &mut meshes,
@@ -123,6 +150,7 @@ fn setup(
                 &mut commands,
                 &mut meshes,
                 &mut materials,
+                &mut images,
                 &features,
                 &route,
                 &track,
@@ -183,40 +211,18 @@ fn setup(
     let train = train::Train { head_s, speed: 0.0 };
     train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 
-    // Low westerly afternoon sun.
-    commands.spawn((
-        DirectionalLight {
-            shadow_maps_enabled: true,
-            illuminance: 9000.0,
-            ..default()
-        },
-        Transform::from_xyz(-60.0, 35.0, 25.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    // Sky light, so that shaded cuttings and walls keep their detail.
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(0.80, 0.88, 1.0),
-        brightness: 900.0,
-        ..default()
-    });
-    // Camera (positioned every frame by `camera::update_camera`). Haze hides the terrain edge.
+    let look = conditions.look();
+    let sky = sky::spawn_sky(&mut commands, &mut images, &look);
+    // Camera (positioned every frame by `camera::update_camera`).
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
             fov: 60.0_f32.to_radians(),
-            far: 8000.0,
+            far: sky::draw_distance(&look),
             ..default()
         }),
-        DistanceFog {
-            color: Color::srgb(0.70, 0.76, 0.82),
-            directional_light_color: Color::srgba(1.0, 0.92, 0.75, 0.4),
-            directional_light_exponent: 20.0,
-            falloff: FogFalloff::Linear {
-                start: 1500.0,
-                end: 4500.0,
-            },
-        },
+        sky,
     ));
-    commands.insert_resource(ClearColor(Color::srgb(0.70, 0.76, 0.82)));
     commands.insert_resource(track);
     commands.insert_resource(train);
 }

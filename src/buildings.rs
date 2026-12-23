@@ -1,15 +1,14 @@
 //! Buildings from the map: walls with a pitched roof, or a flat one with a low edge. The
 //! windows are a repeating texture that is multiplied by the colour of the wall.
 
-use bevy::asset::RenderAssetUsages;
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
+use crate::lamps::{Glow, Switched};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::Building;
 use crate::scenery::{chunk_key, merge_by_chunk, srgb};
 use crate::terrain::Terrain;
+use crate::textures::{Content, repeating_image};
 
 /// How far walls reach below the lowest ground point of a footprint (m).
 const WALL_FOOTING: f32 = 1.0;
@@ -31,8 +30,13 @@ const WINDOW_TOP: f32 = 0.78125;
 const WINDOW_CLEARANCE: f32 = 0.1;
 /// A corner of the tile, which is bare wall: used for everything without windows.
 const BARE: Vec2 = Vec2::ZERO;
-/// Side of the window texture in pixels, a power of two.
+/// Side of one window tile in pixels, a power of two.
 const TILE: usize = 128;
+/// Windows per side of the texture, which repeats after them. Each may be lit or not.
+const TILES: usize = 8;
+/// Share of the windows that are lit when it is dark, and their light at the brightest.
+const LIT_SHARE: f32 = 0.34;
+const WINDOW_LIGHT: LinearRgba = LinearRgba::rgb(0.95, 0.95, 0.95);
 
 const WALL_COLOURS: [(f32, f32, f32); 6] = [
     (0.92, 0.91, 0.87),
@@ -183,7 +187,8 @@ fn windows(b: &Building, w: &Wall, terrain: &Terrain) -> Option<Windows> {
     })
 }
 
-fn push_wall(m: &mut MeshData, w: &Wall, bottom: f32, windows: Option<Windows>) {
+/// `start` is the window of the texture that the wall begins with.
+fn push_wall(m: &mut MeshData, w: &Wall, bottom: f32, windows: Option<Windows>, start: Vec2) {
     let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
     let mut low = bottom;
     if let Some(win) = windows {
@@ -196,7 +201,7 @@ fn push_wall(m: &mut MeshData, w: &Wall, bottom: f32, windows: Option<Windows>) 
             (w.c, win.high, Vec2::new(columns, 0.0)),
             (w.a, win.high, Vec2::ZERO),
         ]
-        .map(|(p, y, uv)| m.push_vertex(at(p, y), w.outward, uv));
+        .map(|(p, y, uv)| m.push_vertex(at(p, y), w.outward, (start + uv) / TILES as f32));
         m.tri(i[0], i[1], i[2], w.outward);
         m.tri(i[0], i[2], i[3], w.outward);
         low = win.high;
@@ -248,8 +253,14 @@ pub fn building_data(b: &Building, seed: u32, terrain: &Terrain) -> MeshData {
 
     let bottom = b.base - WALL_FOOTING;
     let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
-    for w in b.walls() {
-        push_wall(&mut m, &w, bottom, windows(b, &w, terrain));
+    for (i, w) in b.walls().into_iter().enumerate() {
+        let random = |k: u32| {
+            (hash01(seed, i as u32, k) * TILES as f32)
+                .floor()
+                .min(TILES as f32 - 1.0)
+        };
+        let start = Vec2::new(random(11), random(12));
+        push_wall(&mut m, &w, bottom, windows(b, &w, terrain), start);
         if !b.is_pitched() {
             // The inside of the edge around the roof.
             let (low, high) = (b.deck(), b.top());
@@ -263,72 +274,67 @@ pub fn building_data(b: &Building, seed: u32, terrain: &Terrain) -> MeshData {
     m
 }
 
-/// One window on a white wall, in linear light; row 0 is the top.
-fn window_tile() -> Vec<Vec3> {
-    let wall = Vec3::ONE;
-    let frame = Vec3::splat(0.62);
-    let glass = Color::srgb(0.24, 0.29, 0.35).to_linear().to_vec3();
-    let pixel = |x: usize, y: usize| {
-        let across = ((x as f32 + 0.5) / TILE as f32 - 0.5).abs();
-        let up = 1.0 - (y as f32 + 0.5) / TILE as f32;
-        let side = 0.5 - WINDOW_LEFT - across;
-        let edge = side.min(up - WINDOW_BOTTOM).min(WINDOW_TOP - up);
-        // The frame is 2 pixels wide, and so is each half of the bar in the middle.
-        let bar = 2.0 / TILE as f32;
-        match edge {
-            e if e < 0.0 => wall,
-            e if e < bar || across < bar => frame,
-            _ => glass,
-        }
-    };
-    (0..TILE * TILE)
-        .map(|i| pixel(i % TILE, i / TILE))
-        .collect()
+/// What is seen at a place in the tile of one window; row 0 is the top.
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    Wall,
+    Frame,
+    Glass,
 }
 
-/// A square image followed by all its smaller versions down to one pixel, as sRGB bytes.
-/// Each pixel is the average of four in linear light, so that all have the same brightness.
-fn mip_chain(mut pixels: Vec<Vec3>, mut size: usize) -> Vec<u8> {
-    let mut data = Vec::new();
-    loop {
-        for p in &pixels {
-            data.extend(Color::linear_rgb(p.x, p.y, p.z).to_srgba().to_u8_array());
-        }
-        if size == 1 {
-            return data;
-        }
-        let half = size / 2;
-        pixels = (0..half * half)
-            .map(|i| {
-                let k = i / half * 2 * size + i % half * 2;
-                (pixels[k] + pixels[k + 1] + pixels[k + size] + pixels[k + size + 1]) / 4.0
-            })
-            .collect();
-        size = half;
+fn pane(x: usize, y: usize) -> Pane {
+    let across = ((x as f32 + 0.5) / TILE as f32 - 0.5).abs();
+    let up = 1.0 - (y as f32 + 0.5) / TILE as f32;
+    let side = 0.5 - WINDOW_LEFT - across;
+    let edge = side.min(up - WINDOW_BOTTOM).min(WINDOW_TOP - up);
+    // The frame is 2 pixels wide, and so is each half of the bar in the middle.
+    let bar = 2.0 / TILE as f32;
+    match edge {
+        e if e < 0.0 => Pane::Wall,
+        e if e < bar || across < bar => Pane::Frame,
+        _ => Pane::Glass,
     }
 }
 
-/// Bevy makes no smaller versions of generated images, and without them distant walls shimmer.
+/// `TILES` x `TILES` windows in linear light, coloured by pane and number of the window.
+fn window_pixels(colour: impl Fn(Pane, u32) -> Vec3) -> Vec<Vec3> {
+    let side = TILE * TILES;
+    (0..side * side)
+        .map(|i| {
+            let (x, y) = (i % side, i / side);
+            let number = y / TILE * TILES + x / TILE;
+            colour(pane(x % TILE, y % TILE), number as u32)
+        })
+        .collect()
+}
+
+/// Windows on a white wall, all alike.
 fn window_texture() -> Image {
-    let mut image = Image::new_uninit(
-        Extent3d {
-            width: TILE as u32,
-            height: TILE as u32,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.data = Some(mip_chain(window_tile(), TILE));
-    image.texture_descriptor.mip_level_count = TILE.ilog2() + 1;
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        anisotropy_clamp: 8,
-        ..ImageSamplerDescriptor::linear()
+    let glass = Color::srgb(0.24, 0.29, 0.35).to_linear().to_vec3();
+    let pixels = window_pixels(|pane, _| match pane {
+        Pane::Wall => Vec3::ONE,
+        Pane::Frame => Vec3::splat(0.62),
+        Pane::Glass => glass,
     });
-    image
+    repeating_image(pixels, TILE * TILES, Content::Colour)
+}
+
+/// The light behind a window, if it is lit: more or less yellow, some with the curtains drawn.
+fn window_light(number: u32) -> Option<Vec3> {
+    let random = |k: u32| hash01(number, k, 13);
+    (random(0) < LIT_SHARE).then(|| {
+        let warm = Vec3::new(1.0, 0.50, 0.17).lerp(Vec3::new(1.0, 0.76, 0.46), random(1));
+        warm * (0.35 + 0.65 * random(2))
+    })
+}
+
+/// What the windows send out at night.
+fn light_texture() -> Image {
+    let pixels = window_pixels(|pane, number| match pane {
+        Pane::Glass => window_light(number).unwrap_or(Vec3::ZERO),
+        _ => Vec3::ZERO,
+    });
+    repeating_image(pixels, TILE * TILES, Content::Colour)
 }
 
 pub fn building_chunks(buildings: &[Building], terrain: &Terrain) -> Vec<MeshData> {
@@ -352,8 +358,13 @@ pub fn spawn_buildings(
 ) {
     let material = materials.add(StandardMaterial {
         base_color_texture: Some(images.add(window_texture())),
+        emissive_texture: Some(images.add(light_texture())),
         perceptual_roughness: 0.85,
         ..default()
+    });
+    commands.spawn(Switched {
+        material: material.clone(),
+        glow: Glow::Lit(WINDOW_LIGHT),
     });
     for chunk in building_chunks(buildings, terrain) {
         commands.spawn((
@@ -619,7 +630,12 @@ mod tests {
                 continue;
             }
             assert!(!b.windowless, "{i}");
-            assert!(lo == Vec2::ZERO && hi == hi.round() && hi.min_element() >= 1.0);
+            // Whole windows, from any one of the texture on.
+            let (lo, hi) = (lo * TILES as f32, hi * TILES as f32);
+            assert!(lo == lo.round() && hi == hi.round() && lo.min_element() >= 0.0);
+            assert!(lo.max_element() < TILES as f32);
+            let hi = hi - lo;
+            assert!(hi.min_element() >= 1.0);
             let (low, high) = (p(0).min(p(1)).min(p(2)), p(0).max(p(1)).max(p(2)));
             let length = low.xz().distance(high.xz());
             let (wide, tall) = (length / hi.x, (high.y - low.y) / hi.y);
@@ -649,20 +665,21 @@ mod tests {
 
     #[test]
     fn window_texture_has_every_smaller_version() {
+        let side = TILE * TILES;
         let image = window_texture();
         let data = image.data.unwrap();
-        assert_eq!(image.texture_descriptor.mip_level_count, 8);
+        assert_eq!(image.texture_descriptor.mip_level_count, 11);
         let mean = |pixels: &[u8]| {
             let linear = |p: &[u8]| Color::srgb_u8(p[0], p[1], p[2]).to_linear().to_vec3();
             pixels.chunks(4).map(linear).sum::<Vec3>() / (pixels.len() / 4) as f32
         };
-        let full = mean(&data[..TILE * TILE * 4]);
+        let full = mean(&data[..side * side * 4]);
         // Bright enough not to darken the walls much from afar.
         assert!(
             full.min_element() > 0.7 && full.max_element() < 0.95,
             "{full}"
         );
-        let (mut start, mut size) = (0, TILE);
+        let (mut start, mut size) = (0, side);
         while size > 0 {
             let level = &data[start..start + size * size * 4];
             assert!(mean(level).distance(full) < 0.006, "{size}");
@@ -671,6 +688,18 @@ mod tests {
         assert_eq!(start, data.len());
         // The corners of the tile are bare wall.
         assert_eq!(data[..4], [255; 4]);
-        assert_eq!(data[TILE * TILE * 4 - 4..TILE * TILE * 4], [255; 4]);
+        assert_eq!(data[side * side * 4 - 4..side * side * 4], [255; 4]);
+    }
+
+    #[test]
+    fn about_a_third_of_the_windows_are_lit() {
+        let number = (TILES * TILES) as u32;
+        let lit = (0..number).filter(|&i| window_light(i).is_some()).count();
+        assert!((16..=27).contains(&lit), "{lit} of {number}");
+        let data = light_texture().data.unwrap();
+        // No light from the bare wall.
+        assert_eq!(data[..3], [0; 3]);
+        // Warm, never blue.
+        assert!(data.chunks(4).all(|p| p[0] >= p[1] && p[1] >= p[2]));
     }
 }

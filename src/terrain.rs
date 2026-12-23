@@ -5,7 +5,9 @@ use std::path::Path;
 use bevy::prelude::*;
 use serde::Deserialize;
 
+use crate::ground_textures::{GroundMaterial, ground_material};
 use crate::mesh_data::{MeshData, hash01};
+use crate::rain::{Soaks, WET_GROUND};
 use crate::track::Track;
 
 /// Cells per side of one terrain mesh chunk.
@@ -204,7 +206,8 @@ impl Terrain {
     }
 }
 
-/// Linear RGBA ground colour from height (m above sea), the normal's up component and noise.
+/// Linear RGB ground colour from height (m above sea), the normal's up component and noise,
+/// followed by how much of it is grass.
 fn ground_colour(y: f32, up: f32, noise: f32) -> [f32; 4] {
     let mix = |a: [f32; 3], b: [f32; 3], t: f32| {
         let t = t.clamp(0.0, 1.0);
@@ -223,24 +226,23 @@ fn ground_colour(y: f32, up: f32, noise: f32) -> [f32; 4] {
     let mut c = mix(grass, rock, steep * steep);
     c = mix(c, sand, (1.2 - y) / 0.8);
     c = mix(c, seabed, -y / 1.5);
-    [c[0], c[1], c[2], 1.0]
+    let bare = (steep * steep).max(((1.2 - y) / 0.8).clamp(0.0, 1.0));
+    [c[0], c[1], c[2], 1.0 - bare]
 }
 
 pub fn spawn_terrain(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
+    materials: &mut Assets<GroundMaterial>,
+    images: &mut Assets<Image>,
     terrain: &Terrain,
     track: &Track,
 ) {
     let line: Vec<Vec2> = (0..=(track.length() / 20.0) as usize)
         .map(|i| track.position(i as f32 * 20.0).xz())
         .collect();
-    let material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.95,
-        ..default()
-    });
+    let material = materials.add(ground_material(images));
+    commands.spawn(Soaks::new(&material, WET_GROUND));
     for (r, c) in terrain.chunks() {
         commands.spawn((
             Mesh3d(

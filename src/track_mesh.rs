@@ -1,13 +1,12 @@
 //! Procedural railway geometry (ballast, sleepers, rails) swept along a [`Track`].
 //! Units are metres, Y is up.
 
-use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::VisibilityRange;
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-use crate::mesh_data::{MeshData, hash01};
+use crate::ground_textures::{BALLAST_TILE, ballast_material, vary_colours};
+use crate::mesh_data::MeshData;
+use crate::rain::{Soaks, WET_BALLAST, WET_SLEEPERS};
 use crate::track::Track;
 
 pub const GAUGE: f32 = 1.435;
@@ -24,7 +23,6 @@ const SLEEPER_SPACING: f32 = 0.6;
 const RING_STEP: f32 = 2.0;
 /// Sleepers are not drawn further away than this (m): they are too small to tell apart.
 const SLEEPER_RANGE: f32 = 1000.0;
-const TEXTURE_TILE: f32 = 2.0;
 /// Side of the square cells that the track is cut into for drawing (m).
 const PIECE: f32 = 128.0;
 
@@ -51,9 +49,9 @@ fn extrude(profile: &[Vec2], track: &Track, step: f32) -> MeshData {
             let d = (b - a).normalize();
             let n2 = Vec2::new(d.y, -d.x); // outward for CCW profiles
             let normal = r * n2.x + Vec3::Y * n2.y;
-            let v = s / TEXTURE_TILE;
-            mesh.push_vertex(to_world(a), normal, Vec2::new(a.x / TEXTURE_TILE, v));
-            mesh.push_vertex(to_world(b), normal, Vec2::new(b.x / TEXTURE_TILE, v));
+            let v = s / BALLAST_TILE;
+            mesh.push_vertex(to_world(a), normal, Vec2::new(a.x / BALLAST_TILE, v));
+            mesh.push_vertex(to_world(b), normal, Vec2::new(b.x / BALLAST_TILE, v));
         }
     }
 
@@ -86,6 +84,8 @@ pub fn ballast_data(track: &Track) -> MeshData {
             mesh.push_quad(c, track.tangent(s) * sign);
         }
     }
+    mesh.fill_color([1.0; 4]);
+    vary_colours(&mut mesh, 0, 0.15);
     mesh
 }
 
@@ -197,40 +197,6 @@ pub fn sleepers_data(track: &Track) -> (MeshData, usize) {
     (mesh, count)
 }
 
-/// Tileable greyscale noise used as the ballast colour texture.
-fn ballast_texture() -> Image {
-    const SIZE: u32 = 256;
-    const CELL: u32 = 8;
-    let hash = hash01;
-    let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let fine = hash(x, y, 1);
-            let coarse = hash(x / CELL, y / CELL, 2); // wraps cleanly: SIZE % CELL == 0
-            let v = 0.55 + 0.25 * fine + 0.20 * coarse - 0.1;
-            let b = (v.clamp(0.0, 1.0) * 255.0) as u8;
-            data.extend_from_slice(&[b, b, b, 255]);
-        }
-    }
-    let mut image = Image::new(
-        Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..ImageSamplerDescriptor::linear()
-    });
-    image
-}
-
 /// Spawns the given tracks, all of the same materials.
 pub fn spawn_tracks(
     commands: &mut Commands,
@@ -239,12 +205,7 @@ pub fn spawn_tracks(
     images: &mut Assets<Image>,
     tracks: &[&Track],
 ) {
-    let ballast_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.75, 0.73, 0.70),
-        base_color_texture: Some(images.add(ballast_texture())),
-        perceptual_roughness: 0.95,
-        ..default()
-    });
+    let ballast_mat = materials.add(ballast_material(images));
     let sleeper_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.30, 0.20, 0.13),
         perceptual_roughness: 0.9,
@@ -267,6 +228,8 @@ pub fn spawn_tracks(
         perceptual_roughness: 0.6,
         ..default()
     });
+    commands.spawn(Soaks::new(&ballast_mat, WET_BALLAST));
+    commands.spawn(Soaks::new(&sleeper_mat, WET_SLEEPERS));
     for track in tracks {
         for part in sleepers_data(track).0.split(PIECE) {
             commands.spawn((

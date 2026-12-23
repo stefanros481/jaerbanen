@@ -20,7 +20,7 @@ use crate::sound::applied;
 use crate::speed_boards::{DIGIT_HEIGHT, push_number};
 use crate::track::Track;
 use crate::train::{
-    CAB_LENGTH, CAB_ROOF, CAB_WINDOWS, NOSE_BASE, NOSE_RAKE, Train, Vehicle, WINDSCREEN_HALF,
+    CAB_LENGTH, CAB_ROOF, CAB_WINDOWS, NOSE_BASE, NOSE_RAKE, Step, Train, Vehicle, WINDSCREEN_HALF,
     WINDSCREEN_PART, train_length,
 };
 
@@ -51,7 +51,7 @@ const DIAL_KMH: f32 = 120.0;
 const SWEEP: f32 = 125.0 * PI / 180.0;
 
 const LAMP_X: f32 = 0.60;
-const LAMP_STEP: f32 = 0.125;
+const LAMP_STEP: f32 = 0.1;
 
 /// Furthest that a lever leans from upright (radians).
 const LEVER_LEAN: f32 = 35.0 * PI / 180.0;
@@ -87,9 +87,10 @@ pub enum Lamp {
     Doors,
     Emergency,
     Speeding,
+    Slipping,
 }
 
-const LAMPS: [Lamp; 3] = [Lamp::Doors, Lamp::Emergency, Lamp::Speeding];
+const LAMPS: [Lamp; 4] = [Lamp::Doors, Lamp::Emergency, Lamp::Speeding, Lamp::Slipping];
 
 /// Meshes of the digits 0 to 9 for the speed in figures.
 #[derive(Resource)]
@@ -110,6 +111,7 @@ pub struct Reading {
     pub doors_open: bool,
     pub emergency: bool,
     pub speeding: bool,
+    pub slipping: bool,
 }
 
 impl Reading {
@@ -132,6 +134,7 @@ impl Reading {
             doors_open: service.is_some_and(|s| s.doors > 0.0),
             emergency: controls.emergency,
             speeding: limit.is_some_and(|l| is_speeding(train.speed, l)),
+            slipping: false,
         }
     }
 
@@ -140,6 +143,7 @@ impl Reading {
             Lamp::Doors => self.doors_open,
             Lamp::Emergency => self.emergency,
             Lamp::Speeding => self.speeding,
+            Lamp::Slipping => self.slipping,
         }
     }
 
@@ -427,11 +431,11 @@ pub fn dials_data() -> MeshData {
 }
 
 fn lamp_y(i: usize) -> f32 {
-    LAMP_STEP * (1.0 - i as f32)
+    LAMP_STEP * ((LAMPS.len() - 1) as f32 / 2.0 - i as f32)
 }
 
 /// The sign of a lamp around the origin, facing +Z: two door leaves with a gap, an exclamation
-/// mark, and a speed board pointing down.
+/// mark, a speed board pointing down, and a wheel over skid marks.
 fn lamp_data(lamp: Lamp) -> MeshData {
     let mut m = MeshData::default();
     let (z0, z1) = (0.004, 0.007);
@@ -456,6 +460,20 @@ fn lamp_data(lamp: Lamp) -> MeshData {
                 Vec2::new(0.0, -0.04),
             ];
             m.push_prism(&corners, Vec3::X, Vec3::Y, Vec3::Z, z0, z1);
+            AMBER
+        }
+        Lamp::Slipping => {
+            let middle = Vec3::new(0.0, 0.014, (z0 + z1) / 2.0);
+            m.push_cylinder(middle, Vec3::Z, 0.025, z1 - z0, 24);
+            for x in [-0.026, 0.0, 0.026] {
+                let mark = [
+                    Vec2::new(x - 0.014, -0.038),
+                    Vec2::new(x - 0.004, -0.038),
+                    Vec2::new(x + 0.014, -0.018),
+                    Vec2::new(x + 0.004, -0.018),
+                ];
+                m.push_prism(&mark, Vec3::X, Vec3::Y, Vec3::Z, z0, z1);
+            }
             AMBER
         }
     };
@@ -672,6 +690,7 @@ pub fn move_parts(
     controls: Res<Controls>,
     service: Option<Res<Service>>,
     route: Option<Res<Route>>,
+    step: Res<Step>,
     digits: Res<Figures>,
     mut parts: Query<(&Part, &mut Transform, &mut Visibility, &mut Mesh3d)>,
 ) {
@@ -679,7 +698,10 @@ pub fn move_parts(
         return;
     }
     let limit = route.and_then(|r| r.limit_at(&train));
-    let reading = Reading::new(&train, &controls, service.as_deref(), limit);
+    let reading = Reading {
+        slipping: step.slips,
+        ..Reading::new(&train, &controls, service.as_deref(), limit)
+    };
     for (part, mut transform, mut visibility, mut mesh) in &mut parts {
         transform.set_if_neq(part_transform(*part, &reading));
         visibility.set_if_neq(if reading.is_shown(*part) {
@@ -758,6 +780,7 @@ mod tests {
         const {
             assert!(SPEED_RADIUS + SMALL_RADIUS < SMALL_X);
             assert!(SMALL_X + SMALL_RADIUS < LAMP_X - LAMP_STEP / 2.0);
+            assert!(2.0 * LAMP_STEP < PANEL_HALF.y);
             assert!(LAMP_X + LAMP_STEP / 2.0 < PANEL_HALF.x && SPEED_RADIUS < PANEL_HALF.y);
         }
         let room = room_data();
@@ -832,17 +855,22 @@ mod tests {
     #[test]
     fn lamps_light_for_their_own_reason_only() {
         let lit = |r: &Reading| LAMPS.map(|l| r.is_shown(Part::Lamp(l)));
-        assert_eq!(lit(&at_rest()), [false; 3]);
+        assert_eq!(lit(&at_rest()), [false; 4]);
+        let slipping = Reading {
+            slipping: true,
+            ..at_rest()
+        };
+        assert_eq!(lit(&slipping), [false, false, false, true]);
         let fast = Train {
             head_s: 500.0,
             speed: 110.0 / 3.6,
         };
         let mut controls = Controls::default();
         let r = Reading::new(&fast, &controls, None, Some(100.0));
-        assert_eq!(lit(&r), [false, false, true]);
+        assert_eq!(lit(&r), [false, false, true, false]);
         controls.trip_emergency();
         let r = Reading::new(&fast, &controls, None, Some(120.0));
-        assert_eq!(lit(&r), [false, true, false]);
+        assert_eq!(lit(&r), [false, true, false, false]);
         let dir = std::path::Path::new(crate::route::ASSET_DIR);
         let (_, route) = crate::route::load_route(dir).unwrap();
         let service = Service::new(
@@ -856,7 +884,7 @@ mod tests {
             speed: 0.0,
         };
         let r = Reading::new(&stand, &Controls::default(), Some(&service), None);
-        assert_eq!(lit(&r), [true, false, false]);
+        assert_eq!(lit(&r), [true, false, false, false]);
     }
 
     #[test]
