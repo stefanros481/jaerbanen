@@ -243,6 +243,15 @@ pub fn curve_squeal() -> Vec<f32> {
     )
 }
 
+/// Wheels that spin or slide on wet rails: a harsh rub that judders ten times a second.
+pub fn slip() -> Vec<f32> {
+    let mut rub = Filter::band_pass(620.0, 2.5);
+    let mut scrape = Filter::band_pass(1650.0, 5.0);
+    let mut out = noise_loop(3.0, 0x7a3e_5119, |x| rub.run(x) + 0.7 * scrape.run(x));
+    wobble(&mut out, 30.0, 0.75);
+    finish(out)
+}
+
 /// Adds a dull knock at `start` seconds: a falling low tone and a short burst of noise.
 fn knock(out: &mut [f32], start: f32, freq: f32, decay: f32, gain: f32) {
     let mut noise = Noise(0x0dd_ba11);
@@ -391,6 +400,7 @@ pub fn all() -> Vec<(String, Vec<f32>, bool)> {
         ("brake", brake(), true),
         ("brake_squeal", brake_squeal(), true),
         ("curve_squeal", curve_squeal(), true),
+        ("slip", slip(), true),
         ("release", release(), false),
         ("chime", chime(), false),
         ("door", door(), false),

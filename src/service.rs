@@ -794,7 +794,7 @@ mod tests {
     use crate::controls::Inputs;
     use crate::oncoming::{Oncoming, departures};
     use crate::passengers::test_util::real_areas;
-    use crate::physics::Reverser;
+    use crate::physics::{Grip, Reverser, TRACTION_ACCEL, V_MAX, V_MAX_REVERSE, WET_GRIP};
     use crate::route::{ASSET_DIR, load_route};
     use crate::signals::{DistantAspect, MainAspect, SIGNALS, Situation, varying};
     use crate::track::Track;
@@ -1325,6 +1325,8 @@ mod tests {
         skips_paradis: bool,
         /// Leaves the first station this late (s).
         late: f32,
+        /// On wet rails this driver stays below what makes the wheels slip.
+        grip: Grip,
     }
 
     /// Where a careful driver stops in front of a red signal (m).
@@ -1342,6 +1344,7 @@ mod tests {
                 first_halt: HALT,
                 skips_paradis: false,
                 late: 0.0,
+                grip: Grip::Dry,
             }
         }
     }
@@ -1356,6 +1359,7 @@ mod tests {
         waits: Vec<(f32, f32)>,
         /// (clock, head, speed) after every step.
         trace: Vec<(f32, f32, f32)>,
+        slipped: bool,
     }
 
     impl Run {
@@ -1381,6 +1385,7 @@ mod tests {
         let mut waited = 0.0;
         let mut halted = None;
         let mut trace = Vec::new();
+        let mut slipped = false;
         for _ in 0..(2000.0 / dt) as usize {
             if matches!(service.phase, Phase::Finished | Phase::Failed) {
                 break;
@@ -1419,12 +1424,25 @@ mod tests {
                 let slower = 0.95 * next / 3.6;
                 needed = needed.max((v * v - slower * slower) / (2.0 * ahead.max(1.0)));
             }
-            let (throttle, brake) = if needed > 0.5 || v > limit {
+            let (throttle, brake): (f32, f32) = if needed > 0.5 || v > limit {
                 (0.0, needed.clamp(0.2, 1.0))
             } else if v < 0.95 * limit && needed < 0.4 {
                 (1.0, 0.0)
             } else {
                 (0.0, 0.0)
+            };
+            let (throttle, brake) = match driver.grip {
+                Grip::Dry => (throttle, brake),
+                Grip::Wet => {
+                    let top = if leg == Leg::Outbound {
+                        V_MAX
+                    } else {
+                        V_MAX_REVERSE
+                    };
+                    let full = TRACTION_ACCEL * (1.0 - (v / top).min(0.99).powi(2));
+                    let most = 0.98 * WET_GRIP;
+                    (throttle.min(most / full), brake.min(most))
+                }
             };
             // Ease off just before the halt.
             let brake = if v < 0.5 && brake > 0.0 { 0.2 } else { brake };
@@ -1439,7 +1457,8 @@ mod tests {
                     Reverser::Reverse
                 },
             });
-            let step = step_train(&track, &mut train, &input, dt);
+            let step = step_train(&track, &mut train, &input, driver.grip, dt);
+            slipped |= step.slips;
             let at_mark = train.speed == 0.0 && service.distance_to_mark(&train) < 2.0;
             let right = service.platform_side() > 0.0;
             let ready = service.phase == Phase::Ready
@@ -1478,6 +1497,7 @@ mod tests {
             notices,
             waits,
             trace,
+            slipped,
         }
     }
 
@@ -1506,26 +1526,28 @@ mod tests {
         situations.0.iter().filter(held).count()
     }
 
-    fn check_leg(section: Section, leg: Leg) {
+    fn check_leg(section: Section, leg: Leg, grip: Grip) {
         // The combinations do not depend on each other.
         let all = situations(section, leg);
         std::thread::scope(|threads| {
             for part in all.chunks(all.len().div_ceil(4)) {
-                threads.spawn(|| part.iter().for_each(|s| check_run(section, leg, *s)));
+                threads.spawn(|| part.iter().for_each(|s| check_run(section, leg, *s, grip)));
             }
         });
     }
 
-    fn check_run(section: Section, leg: Leg, situations: Situations) {
+    fn check_run(section: Section, leg: Leg, situations: Situations, grip: Grip) {
         let runs = [30.0, 144.0].map(|fps| {
             drive(Driver {
                 section,
+                grip,
                 ..Driver::new(leg, situations, fps)
             })
         });
         for run in &runs {
             let s = &run.service;
             assert_eq!(s.phase, Phase::Finished, "{s:?}");
+            assert!(!run.slipped);
             assert_eq!(s.results.len(), s.stops.len() - 1);
             for r in &s.results {
                 assert!(!r.missed && r.error_m.abs() < 2.0, "{r:?}");
@@ -1553,24 +1575,54 @@ mod tests {
 
     #[test]
     fn complete_outbound_run() {
-        check_leg(Section::Whole, Leg::Outbound);
+        check_leg(Section::Whole, Leg::Outbound, Grip::Dry);
     }
 
     #[test]
     fn complete_return_run() {
-        check_leg(Section::Whole, Leg::Return);
+        check_leg(Section::Whole, Leg::Return, Grip::Dry);
     }
 
     #[test]
     fn complete_runs_north_of_mariero() {
-        check_leg(Section::North, Leg::Outbound);
-        check_leg(Section::North, Leg::Return);
+        check_leg(Section::North, Leg::Outbound, Grip::Dry);
+        check_leg(Section::North, Leg::Return, Grip::Dry);
     }
 
     #[test]
     fn complete_runs_south_of_mariero() {
-        check_leg(Section::South, Leg::Outbound);
-        check_leg(Section::South, Leg::Return);
+        check_leg(Section::South, Leg::Outbound, Grip::Dry);
+        check_leg(Section::South, Leg::Return, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_outbound_run_in_rain_the_whole_line() {
+        check_leg(Section::Whole, Leg::Outbound, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_return_run_in_rain_the_whole_line() {
+        check_leg(Section::Whole, Leg::Return, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_outbound_run_in_rain_north_of_mariero() {
+        check_leg(Section::North, Leg::Outbound, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_return_run_in_rain_north_of_mariero() {
+        check_leg(Section::North, Leg::Return, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_outbound_run_in_rain_south_of_mariero() {
+        check_leg(Section::South, Leg::Outbound, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_return_run_in_rain_south_of_mariero() {
+        check_leg(Section::South, Leg::Return, Grip::Wet);
     }
 
     /// Runs `driver` at both frame rates and checks that the leg could be finished.
@@ -1692,7 +1744,7 @@ mod tests {
                 };
                 controls.update(&keys, dt, train.speed);
                 let drive = service.interlock(controls.drive_input());
-                let step = step_train(&track, &mut train, &drive, dt);
+                let step = step_train(&track, &mut train, &drive, Grip::Dry, dt);
                 furthest = furthest.max(train.head_s);
                 let doors = stood && backing && mark > -10.0;
                 let input = ServiceInput {

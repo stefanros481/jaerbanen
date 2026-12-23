@@ -4,6 +4,7 @@
 
 use bevy::prelude::*;
 
+use crate::physics::Grip;
 use crate::service::{Phase, Service};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,6 +131,14 @@ impl Conditions {
                 Some("fog") => Weather::Fog,
                 _ => Weather::Clear,
             },
+        }
+    }
+
+    /// How the rails hold: only rain makes them slippery.
+    pub fn grip(self) -> Grip {
+        match self.weather {
+            Weather::Rain => Grip::Wet,
+            Weather::Clear | Weather::Fog => Grip::Dry,
         }
     }
 

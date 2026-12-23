@@ -33,6 +33,7 @@ const ROLLING: f32 = 0.45;
 const BRAKE: f32 = 0.16;
 const BRAKE_SQUEAL: f32 = 0.07;
 const CURVE_SQUEAL: f32 = 0.14;
+const SLIP: f32 = 0.14;
 /// Rail joints; 0 turns them off, as on welded rail.
 const JOINT: f32 = 0.30;
 const RELEASE: f32 = 0.25;
@@ -201,15 +202,17 @@ pub enum LoopKind {
     Brake,
     BrakeSqueal,
     CurveSqueal,
+    Slip,
 }
 
-const LOOPS: [LoopKind; 6] = [
+const LOOPS: [LoopKind; 7] = [
     LoopKind::Hum,
     LoopKind::Motor,
     LoopKind::Rolling,
     LoopKind::Brake,
     LoopKind::BrakeSqueal,
     LoopKind::CurveSqueal,
+    LoopKind::Slip,
 ];
 
 /// Loops of the other train.
@@ -242,6 +245,8 @@ pub struct Heard {
     pub brake: f32,
     /// Speed as a share of the limit of the curve under the leading end.
     pub curve_load: f32,
+    /// The wheels spin or slide.
+    pub slips: bool,
 }
 
 /// Traction and brake as the train gets them, after the interlocks.
@@ -273,6 +278,7 @@ pub fn loop_mix(kind: LoopKind, h: &Heard) -> Mix {
             let excess = ((h.curve_load - 1.0) / 0.2).clamp(0.0, 1.0);
             (CURVE_SQUEAL * excess, 0.95 + 0.1 * excess)
         }
+        LoopKind::Slip => (if h.slips { SLIP } else { 0.0 }, 0.9 + 0.3 * fast),
     };
     Mix { volume, pitch }
 }
@@ -560,6 +566,7 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
             LoopKind::Brake => synth::brake(),
             LoopKind::BrakeSqueal => synth::brake_squeal(),
             LoopKind::CurveSqueal => synth::curve_squeal(),
+            LoopKind::Slip => synth::slip(),
         };
         if other {
             // Out of step with the same clip of our own train, which would sound hollow.
@@ -636,6 +643,7 @@ fn update_sound(
         traction,
         brake,
         curve_load: speed / curve_speed_limit(radius),
+        slips: step.slips,
     };
 
     let in_cab = rig.view == CameraView::Cab;
@@ -772,6 +780,7 @@ fn update_sound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::physics::Grip;
     use crate::train::{start_head, step_train};
 
     fn volume(kind: LoopKind, h: &Heard) -> f32 {
@@ -863,6 +872,12 @@ mod tests {
         assert_eq!(volume(LoopKind::BrakeSqueal, &h(20.0, 1.0, 0.0)), 0.0);
         assert_eq!(volume(LoopKind::CurveSqueal, &h(20.0, 0.0, 0.99)), 0.0);
         assert!(volume(LoopKind::CurveSqueal, &h(25.0, 0.0, 1.1)) > 0.0);
+        let slipping = Heard {
+            slips: true,
+            ..h(20.0, 1.0, 0.0)
+        };
+        assert!(volume(LoopKind::Slip, &slipping) > 0.0);
+        assert_eq!(volume(LoopKind::Slip, &h(20.0, 1.0, 0.0)), 0.0);
     }
 
     #[test]
@@ -875,6 +890,8 @@ mod tests {
                     traction,
                     brake,
                     curve_load: 2.0,
+                    // At speed the motors are too weak to spin the wheels.
+                    slips: brake > 0.0 || i < 50,
                 };
                 worst = worst.max(LOOPS.iter().map(|&k| volume(k, &h)).sum());
             }
@@ -1281,7 +1298,7 @@ mod tests {
             let mut out = Vec::new();
             for _ in 0..200 {
                 let was = at(train.head_s);
-                let step = step_train(&track, &mut train, &full_throttle(), 0.02);
+                let step = step_train(&track, &mut train, &full_throttle(), Grip::Dry, 0.02);
                 for shot in events(&was, &at(train.head_s), &train, &step) {
                     if let Shot::Buffer(v) = shot {
                         out.push(v);

@@ -53,6 +53,44 @@ pub struct DriveInput {
     pub reverser: Reverser,
 }
 
+/// How well the wheels hold on to the rails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Grip {
+    /// Enough for whatever the driver asks for.
+    #[default]
+    Dry,
+    Wet,
+}
+
+/// Wet rails pass on this much acceleration, up or down (m/s^2). Beyond it the wheels slip.
+pub const WET_GRIP: f32 = 0.7;
+/// What slipping costs for each bit that is asked for beyond the grip.
+const SLIP_LOSS: f32 = 0.5;
+/// The emergency brake puts sand on wet rails (m/s^2).
+const SANDED_BRAKE: f32 = 0.9;
+
+impl Grip {
+    fn slips(self, wanted: f32) -> bool {
+        self == Grip::Wet && wanted > WET_GRIP
+    }
+
+    /// What is left of the acceleration that traction or the service brake asks for (m/s^2).
+    fn limit(self, wanted: f32) -> f32 {
+        if self.slips(wanted) {
+            WET_GRIP - SLIP_LOSS * (wanted - WET_GRIP)
+        } else {
+            wanted
+        }
+    }
+
+    fn emergency_brake(self) -> f32 {
+        match self {
+            Grip::Dry => EMERGENCY_BRAKE,
+            Grip::Wet => SANDED_BRAKE,
+        }
+    }
+}
+
 fn drag(speed: f32) -> f32 {
     DRAG_BASE + DRAG_QUAD * speed * speed
 }
@@ -63,22 +101,36 @@ pub fn slope_accel(gradient: f32) -> f32 {
     -GRAVITY * SLOPE_EFFECT * gradient
 }
 
+/// Acceleration that the motors ask of the wheels (m/s^2), whichever way they turn.
+fn wanted_traction(speed: f32, input: &DriveInput) -> f32 {
+    let dir = input.reverser.direction();
+    if input.emergency || input.brake > BRAKE_INTERLOCK || dir == 0.0 {
+        return 0.0;
+    }
+    let limit = if dir < 0.0 { V_MAX_REVERSE } else { V_MAX };
+    let x = (speed.abs() / limit).min(1.0);
+    input.throttle.clamp(0.0, 1.0) * TRACTION_ACCEL * (1.0 - x * x)
+}
+
+fn wanted_brake(input: &DriveInput) -> f32 {
+    input.brake.clamp(0.0, 1.0) * SERVICE_BRAKE
+}
+
+/// Whether the wheels spin or slide because the driver asks for more than the rails can take.
+/// The emergency brake does not count: there is nothing to ease off.
+pub fn wheels_slip(speed: f32, input: &DriveInput, grip: Grip) -> bool {
+    let sliding = speed != 0.0 && !input.emergency && grip.slips(wanted_brake(input));
+    sliding || grip.slips(wanted_traction(speed, input))
+}
+
 /// Advances the signed speed along +s (m/s) by `dt` seconds. `slope` is the acceleration
 /// from `slope_accel`.
 /// The speed never passes through zero within a step, and a standing train is held until
 /// traction can move it the way the reverser points.
-pub fn step_speed(speed: f32, input: &DriveInput, slope: f32, dt: f32) -> f32 {
+pub fn step_speed(speed: f32, input: &DriveInput, slope: f32, grip: Grip, dt: f32) -> f32 {
     let dt = dt.clamp(0.0, MAX_DT);
     let dir = input.reverser.direction();
-    let limit = if dir < 0.0 { V_MAX_REVERSE } else { V_MAX };
-    let braking = input.emergency || input.brake > BRAKE_INTERLOCK;
-
-    let traction = if braking || dir == 0.0 {
-        0.0
-    } else {
-        let x = (speed.abs() / limit).min(1.0);
-        dir * input.throttle.clamp(0.0, 1.0) * TRACTION_ACCEL * (1.0 - x * x)
-    };
+    let traction = dir * grip.limit(wanted_traction(speed, input));
     let pull = traction + slope;
     // The holding brake: a slope alone never starts the train, not even the right way.
     if speed == 0.0 && (traction == 0.0 || pull * dir <= 0.0) {
@@ -86,9 +138,9 @@ pub fn step_speed(speed: f32, input: &DriveInput, slope: f32, dt: f32) -> f32 {
     }
 
     let brake = if input.emergency {
-        EMERGENCY_BRAKE
+        grip.emergency_brake()
     } else {
-        input.brake.clamp(0.0, 1.0) * SERVICE_BRAKE
+        grip.limit(wanted_brake(input))
     };
     let resist = (brake + drag(speed.abs())) * dt;
 
@@ -147,7 +199,7 @@ mod tests {
     ) -> (f32, f32, f32) {
         let (mut t, mut d) = (0.0, 0.0);
         while t < max_t && !done(speed) {
-            speed = step_speed(speed, &inp, slope, dt);
+            speed = step_speed(speed, &inp, slope, Grip::Dry, dt);
             d += speed * dt;
             t += dt;
         }
@@ -177,7 +229,7 @@ mod tests {
         let mut v = V_MAX;
         // Rolling resistance is small, so coasting from 120 km/h takes about 20 minutes.
         for _ in 0..(1500 * 60) {
-            let next = step_speed(v, &inp, 0.0, DT);
+            let next = step_speed(v, &inp, 0.0, Grip::Dry, DT);
             assert!(next <= v && next >= 0.0);
             v = next;
         }
@@ -208,7 +260,7 @@ mod tests {
             let inp = input(0.0, 1.0, rev);
             let mut v = start;
             for _ in 0..600 {
-                v = step_speed(v, &inp, 0.0, DT);
+                v = step_speed(v, &inp, 0.0, Grip::Dry, DT);
                 assert!(v * start >= 0.0, "crossed zero: {v}");
             }
             assert_eq!(v, 0.0);
@@ -217,7 +269,7 @@ mod tests {
 
     #[test]
     fn neutral_gives_no_acceleration() {
-        let v = step_speed(0.0, &input(1.0, 0.0, Reverser::Neutral), 0.0, DT);
+        let v = step_speed(0.0, &input(1.0, 0.0, Reverser::Neutral), 0.0, Grip::Dry, DT);
         assert_eq!(v, 0.0);
     }
 
@@ -235,8 +287,8 @@ mod tests {
 
     #[test]
     fn brake_interlock_cuts_traction() {
-        let free = step_speed(5.0, &input(1.0, 0.0, Reverser::Forward), 0.0, DT);
-        let held = step_speed(5.0, &input(1.0, 0.5, Reverser::Forward), 0.0, DT);
+        let free = step_speed(5.0, &input(1.0, 0.0, Reverser::Forward), 0.0, Grip::Dry, DT);
+        let held = step_speed(5.0, &input(1.0, 0.5, Reverser::Forward), 0.0, Grip::Dry, DT);
         assert!(free > 5.0);
         assert!(held < 5.0, "brake applied but speed rose to {held}");
     }
@@ -244,7 +296,13 @@ mod tests {
     #[test]
     fn tiny_throttle_does_not_overcome_standstill_friction() {
         assert_eq!(
-            step_speed(0.0, &input(0.01, 0.0, Reverser::Forward), 0.0, DT),
+            step_speed(
+                0.0,
+                &input(0.01, 0.0, Reverser::Forward),
+                0.0,
+                Grip::Dry,
+                DT
+            ),
             0.0
         );
     }
@@ -264,8 +322,8 @@ mod tests {
     fn dt_is_clamped() {
         let inp = input(1.0, 0.0, Reverser::Forward);
         assert_eq!(
-            step_speed(0.0, &inp, 0.0, 10.0),
-            step_speed(0.0, &inp, 0.0, MAX_DT)
+            step_speed(0.0, &inp, 0.0, Grip::Dry, 10.0),
+            step_speed(0.0, &inp, 0.0, Grip::Dry, MAX_DT)
         );
     }
 
@@ -321,7 +379,7 @@ mod tests {
             for dt in [1.0 / 30.0, 1.0 / 144.0] {
                 let mut v = 0.0;
                 for _ in 0..(10.0 / dt) as usize {
-                    let next = step_speed(v, &input(1.0, 0.0, rev), slope, dt);
+                    let next = step_speed(v, &input(1.0, 0.0, rev), slope, Grip::Dry, dt);
                     assert!(next * rev.direction() > v * rev.direction());
                     v = next;
                 }
@@ -341,7 +399,7 @@ mod tests {
             for dt in [1.0 / 30.0, 1.0 / 144.0] {
                 let mut v = start;
                 for _ in 0..(60.0 / dt) as usize {
-                    v = step_speed(v, &input(0.0, 0.0, rev), slope, dt);
+                    v = step_speed(v, &input(0.0, 0.0, rev), slope, Grip::Dry, dt);
                     assert!(v * start >= 0.0, "rolled back: {v}");
                 }
                 assert_eq!(v, 0.0);
@@ -354,5 +412,131 @@ mod tests {
         let kmh = curve_speed_limit(400.0) * 3.6;
         assert!((kmh - 106.8).abs() < 0.5, "{kmh}");
         assert!(curve_speed_limit(f32::INFINITY).is_infinite());
+    }
+
+    /// Speed after one step, before there was any grip to lose.
+    fn step_without_grip(speed: f32, input: &DriveInput, slope: f32, dt: f32) -> f32 {
+        let dt = dt.clamp(0.0, MAX_DT);
+        let dir = input.reverser.direction();
+        let limit = if dir < 0.0 { V_MAX_REVERSE } else { V_MAX };
+        let braking = input.emergency || input.brake > BRAKE_INTERLOCK;
+        let traction = if braking || dir == 0.0 {
+            0.0
+        } else {
+            let x = (speed.abs() / limit).min(1.0);
+            dir * input.throttle.clamp(0.0, 1.0) * TRACTION_ACCEL * (1.0 - x * x)
+        };
+        let pull = traction + slope;
+        if speed == 0.0 && (traction == 0.0 || pull * dir <= 0.0) {
+            return 0.0;
+        }
+        let brake = if input.emergency {
+            EMERGENCY_BRAKE
+        } else {
+            input.brake.clamp(0.0, 1.0) * SERVICE_BRAKE
+        };
+        let resist = (brake + drag(speed.abs())) * dt;
+        let mut v = speed + pull * dt;
+        if v.abs() <= resist || v * speed < 0.0 {
+            v = 0.0;
+        } else {
+            v -= v.signum() * resist;
+        }
+        v.clamp(-V_MAX_REVERSE, V_MAX)
+    }
+
+    #[test]
+    fn dry_rails_change_nothing() {
+        let shares = [0.0, 0.03, 0.4, 0.7, 0.75, 1.0];
+        for reverser in [Reverser::Forward, Reverser::Neutral, Reverser::Reverse] {
+            for (throttle, brake) in shares.iter().flat_map(|t| shares.map(|b| (*t, b))) {
+                for emergency in [false, true] {
+                    let inp = DriveInput {
+                        throttle,
+                        brake,
+                        emergency,
+                        reverser,
+                    };
+                    for speed in (-22..=33).map(|v| v as f32) {
+                        for slope in [UP, 0.0, DOWN] {
+                            let now = step_speed(speed, &inp, slope, Grip::Dry, DT);
+                            let then = step_without_grip(speed, &inp, slope, DT);
+                            assert_eq!(now.to_bits(), then.to_bits(), "{speed} {inp:?}");
+                            assert!(!wheels_slip(speed, &inp, Grip::Dry));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Time and distance (s, m) from 100 km/h to a stand on wet rails.
+    fn wet_stop(inp: DriveInput, dt: f32) -> (f32, f32) {
+        let (mut v, mut t, mut d) = (100.0 / 3.6, 0.0, 0.0);
+        while v > 0.0 && t < 200.0 {
+            v = step_speed(v, &inp, 0.0, Grip::Wet, dt);
+            d += v * dt;
+            t += dt;
+        }
+        (t, d)
+    }
+
+    #[test]
+    fn on_wet_rails_more_than_the_grip_never_helps() {
+        let start = |throttle: f32| {
+            let inp = input(throttle, 0.0, Reverser::Forward);
+            step_speed(0.0, &inp, 0.0, Grip::Wet, DT)
+        };
+        let brake = |level: f32| wet_stop(input(0.0, level, Reverser::Forward), DT).1;
+        let best = WET_GRIP / TRACTION_ACCEL;
+        let mut last = (start(best), brake(WET_GRIP));
+        for k in 1..=10 {
+            let beyond = |from: f32| from + (1.0 - from) * k as f32 / 10.0;
+            let now = (start(beyond(best)), brake(beyond(WET_GRIP)));
+            assert!(now.0 < last.0 && now.1 > last.1, "{k}: {now:?} {last:?}");
+            last = now;
+        }
+        // Below it, nothing is lost.
+        let gentle = input(0.7, 0.0, Reverser::Forward);
+        assert_eq!(
+            step_speed(5.0, &gentle, 0.0, Grip::Wet, DT),
+            step_speed(5.0, &gentle, 0.0, Grip::Dry, DT)
+        );
+    }
+
+    #[test]
+    fn stopping_on_wet_rails_takes_as_long_as_planned() {
+        let service = |level: f32| input(0.0, level, Reverser::Forward);
+        let mut emergency = service(1.0);
+        emergency.emergency = true;
+        for (inp, range) in [
+            (service(0.7), 510.0..560.0),
+            (service(1.0), 640.0..710.0),
+            (emergency, 400.0..435.0),
+        ] {
+            let [coarse, fine] = [1.0 / 30.0, 1.0 / 144.0].map(|dt| wet_stop(inp, dt).1);
+            assert!(range.contains(&fine), "{inp:?}: {fine} m");
+            assert!((coarse - fine).abs() < 0.02 * fine, "{coarse} vs {fine}");
+        }
+    }
+
+    #[test]
+    fn wheels_slip_only_when_too_much_is_asked_of_them() {
+        let slips = |speed: f32, throttle: f32, brake: f32, reverser| {
+            wheels_slip(speed, &input(throttle, brake, reverser), Grip::Wet)
+        };
+        for (reverser, dir) in [(Reverser::Forward, 1.0), (Reverser::Reverse, -1.0)] {
+            assert!(slips(0.0, 1.0, 0.0, reverser) && !slips(0.0, 0.7, 0.0, reverser));
+            // At speed the motors cannot pull hard enough.
+            assert!(!slips(20.0 * dir, 1.0, 0.0, reverser));
+            assert!(slips(20.0 * dir, 0.0, 1.0, reverser));
+            assert!(!slips(20.0 * dir, 1.0, 0.7, reverser));
+            // Held at a stand, as with open doors.
+            assert!(!slips(0.0, 1.0, 1.0, reverser));
+        }
+        assert!(!slips(0.0, 1.0, 0.0, Reverser::Neutral));
+        let mut emergency = input(1.0, 1.0, Reverser::Forward);
+        emergency.emergency = true;
+        assert!(!wheels_slip(20.0, &emergency, Grip::Wet));
     }
 }
