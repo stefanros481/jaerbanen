@@ -290,6 +290,8 @@ pub struct Service {
     pub clock: f32,
     pub results: Vec<StopResult>,
     pub notice: Option<(Notice, f32)>,
+    /// The leg has gone back to a station, for another try from there.
+    pub went_back: bool,
     /// How many passengers the doors have to stay open for.
     pub holding: usize,
     /// Time since the doors finished opening (s).
@@ -364,6 +366,7 @@ impl Service {
             doors: 1.0,
             results: Vec::new(),
             notice: None,
+            went_back: false,
             holding: 0,
             boarded: 0.0,
             ride: Ride::default(),
@@ -661,6 +664,7 @@ pub fn update_service(
     {
         // The other train follows the clock, and so is back where it was too.
         *service = departure.service.clone();
+        service.went_back = true;
         *signals = departure.signals.clone();
         if let (Some(crowd), Some(before)) = (&mut crowd, &departure.crowd) {
             **crowd = before.clone();
@@ -1241,6 +1245,7 @@ mod tests {
         for _ in 0..2 {
             press(&mut world, &[KeyCode::Backspace]);
             assert_eq!(state(&world), left);
+            assert!(world.resource::<Service>().went_back);
             assert!(!world.resource::<Controls>().emergency);
             assert_eq!(world.resource::<Service>().ride.penalty, 0.0);
             world.resource_mut::<Service>().phase = Phase::Failed;
@@ -1248,6 +1253,7 @@ mod tests {
         press(&mut world, &[KeyCode::ShiftLeft, KeyCode::Backspace]);
         let service = world.resource::<Service>();
         assert_eq!((service.at, service.results.len()), (0, 0));
+        assert!(!service.went_back);
         assert_eq!(world.resource::<Train>().head_s, start_s);
         // Nothing to go back to before the first departure.
         press(&mut world, &[KeyCode::Backspace]);

@@ -66,3 +66,12 @@ On a new branch `feat/pause-results` from `main`. Each one leaves the game playa
 
 ## Not included
 A menu with settings, saving in the middle of a leg, a list of earlier results, dates, names, and sharing results between computers.
+
+## Built: what differs from the plan
+- **One commit instead of three,** as pause, saving and showing share the same lines in `main.rs` and `hud.rs`.
+- **After hitting the buffer stop** Esc pauses too: the leg can still go on from the last station.
+- **The camera stands still** during a pause, also for the mouse.
+- **The start screen says "Esc: quit",** as the line of keys below it now says "Esc pause".
+- **A file that exists but cannot be opened** is left alone, and nothing is saved in that game.
+- **For screenshots:** `TRAIN_SIM_BEST=431` makes up a best result, which is never saved.
+- **Not checked by hand:** sound stopping and going on, switching windows, and a result coming back after a restart of the real game. The last two are covered by tests.

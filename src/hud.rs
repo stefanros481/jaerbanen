@@ -3,6 +3,7 @@
 
 use bevy::prelude::*;
 
+use crate::best::{BestResults, Outcome, most_points};
 use crate::camera::{CameraRig, CameraView};
 use crate::conditions::{Conditions, TimeOfDay};
 use crate::controls::Controls;
@@ -43,9 +44,9 @@ const CAB_PROMPT_TOP: f32 = 92.0;
 /// Right of the driving panel at its widest, with a coming limit.
 const CAB_PROMPT_LEFT: f32 = 476.0;
 /// Scrolling does nothing there.
-const CAB_KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera\nMouse drag look   H horn   M sound   Esc quit";
+const CAB_KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera\nMouse drag look   H horn   M sound   Esc pause";
 
-const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   H horn   M sound   Esc quit";
+const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   H horn   M sound   Esc pause";
 
 /// Texts at the bottom that make room for the desk in the cab view.
 #[derive(Component, Clone, Copy, PartialEq, Debug)]
@@ -397,7 +398,7 @@ pub fn prompt_text(
             let last = service.stops.len() - 1;
             let time = service.stops[last].arrive - service.stops[0].depart;
             info(format!(
-                "< {} - {}, {:.0} min >   Left, Right: choose   Enter: start\nUp: {}   Down: {}",
+                "< {} - {}, {:.0} min >   Left, Right: choose   Enter: start\nUp: {}   Down: {}   Esc: quit",
                 name(0),
                 name(last),
                 time / 60.0,
@@ -450,8 +451,41 @@ pub fn prompt_text(
     }
 }
 
+/// "462 / 500 [***]" for some points.
+fn points_text(points: u32, max: u32) -> String {
+    let n = stars(points, max);
+    format!("{points} / {max} [{}{}]", "*".repeat(n), "-".repeat(3 - n))
+}
+
+/// The best results so far of the run and the weather that are chosen.
+fn best_text(service: &Service, conditions: Conditions, results: &BestResults) -> String {
+    let max = most_points(service);
+    let best = |leg| {
+        results
+            .get(service.section, leg, conditions.weather, max)
+            .map_or("none yet".to_string(), |p| points_text(p, max))
+    };
+    format!(
+        "Best: {}   Return: {}",
+        best(Leg::Outbound),
+        best(Leg::Return)
+    )
+}
+
+fn outcome_text(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::NewBest { was, saved } => format!(
+            "NEW BEST{}{}",
+            was.map_or(String::new(), |p| format!(", was {p}")),
+            if saved { "" } else { " (not saved)" }
+        ),
+        Outcome::Kept(best) => format!("Best {best}"),
+        Outcome::NotCounted => "Not counted: went back to a station".to_string(),
+    }
+}
+
 /// Score table at the end of a leg.
-pub fn results_text(service: &Service) -> String {
+pub fn results_text(service: &Service, outcome: Option<Outcome>) -> String {
     let mut out = format!(
         "{} - RUN COMPLETE\n\n{:<14}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
         ascii_name(&service.stop().name).to_uppercase(),
@@ -483,11 +517,10 @@ pub fn results_text(service: &Service) -> String {
         );
     }
     let (points, max) = service.total();
-    let n = stars(points, max);
+    let outcome = outcome.map_or(String::new(), |o| format!("   {}", outcome_text(o)));
     out += &format!(
-        "\nTOTAL {points} / {max}   [{}{}]\n\nEnter: {} run   Backspace: last stop again\nShift+Backspace: whole run again   Esc: quit",
-        "*".repeat(n),
-        "-".repeat(3 - n),
+        "\nTOTAL {}{outcome}\n\nEnter: {} run   Backspace: last stop again\nShift+Backspace: whole run again   Esc: quit",
+        points_text(points, max),
         match service.leg {
             Leg::Outbound => "return",
             Leg::Return => "outbound",
@@ -549,12 +582,19 @@ pub fn update_service_hud(
     train: Res<Train>,
     controls: Res<Controls>,
     conditions: Res<Conditions>,
+    best: Res<BestResults>,
     mut texts: Query<(&ServiceText, &mut Text, &mut TextColor, &mut Visibility)>,
 ) {
     let Some(service) = service else { return };
     let wants_to_go = keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]);
     for (kind, mut text, mut color, mut visibility) in &mut texts {
         let (new, tint) = match kind {
+            ServiceText::Prompt if service.phase == Phase::Briefing => {
+                let (text, tint) =
+                    prompt_text(&service, &train, *conditions, controls.reverser(), false);
+                let best = best_text(&service, *conditions, &best);
+                (format!("{text}\n{best}"), tint)
+            }
             ServiceText::Prompt => prompt_text(
                 &service,
                 &train,
@@ -563,7 +603,7 @@ pub fn update_service_hud(
                 wants_to_go,
             ),
             ServiceText::Results if service.phase == Phase::Finished => {
-                (results_text(&service), Color::WHITE)
+                (results_text(&service, best.outcome), Color::WHITE)
             }
             ServiceText::Results => (String::new(), Color::WHITE),
         };
@@ -871,13 +911,40 @@ mod tests {
                 },
             });
         }
-        let text = results_text(&s);
+        let text = results_text(&s, None);
         assert!(
-            text.is_ascii() && text.contains("TOTAL 58 / 200   [---]"),
+            text.is_ascii() && text.contains("TOTAL 58 / 200 [---]"),
             "{text}"
         );
         let widths: Vec<usize> = text.lines().skip(2).take(3).map(str::len).collect();
         assert!(widths.iter().all(|w| *w == widths[0]), "{text}");
+        for (outcome, wanted) in [
+            (
+                Outcome::NewBest {
+                    was: Some(431),
+                    saved: true,
+                },
+                "[---]   NEW BEST, was 431\n",
+            ),
+            (
+                Outcome::NewBest {
+                    was: None,
+                    saved: false,
+                },
+                "[---]   NEW BEST (not saved)\n",
+            ),
+            (Outcome::Kept(480), "[---]   Best 480\n"),
+            (
+                Outcome::NotCounted,
+                "[---]   Not counted: went back to a station\n",
+            ),
+        ] {
+            let with = results_text(&s, Some(outcome));
+            assert!(with.is_ascii() && with.contains(wanted), "{with}");
+            // No higher and no wider than without it.
+            assert_eq!(with.lines().count(), text.lines().count());
+            assert!(with.lines().all(|l| l.len() <= widths[0]), "{with}");
+        }
     }
 
     #[test]
@@ -897,6 +964,7 @@ mod tests {
         world.init_resource::<CameraRig>();
         world.init_resource::<ButtonInput<KeyCode>>();
         world.init_resource::<Signals>();
+        world.insert_resource(BestResults::sample(150));
         world.init_resource::<Conditions>();
         world.init_resource::<Step>();
         world.run_system_once(spawn_hud).unwrap();
@@ -909,7 +977,7 @@ mod tests {
             .map(|(_, t)| t.0.clone())
             .collect();
         assert!(shown.contains(
-            &"< STAVANGER - MARIERO, 5 min >   Left, Right: choose   Enter: start\nUp: DAY   Down: CLEAR"
+            &"< STAVANGER - MARIERO, 5 min >   Left, Right: choose   Enter: start\nUp: DAY   Down: CLEAR   Esc: quit\nBest: 150 / 200 [**-]   Return: 150 / 200 [**-]"
                 .to_string()
         ));
     }
