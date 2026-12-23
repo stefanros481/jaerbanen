@@ -6,6 +6,7 @@ use std::f32::consts::PI;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
+use crate::lamps::{beacon, headlight};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::{Platform, Route, STATION_MATCH};
 use crate::service::{Leg, Section, Service};
@@ -435,57 +436,101 @@ pub fn spawn_oncoming(
     oncoming: &Oncoming,
 ) {
     let vehicles = spawn_vehicles(commands, meshes, materials, &LIVERY);
-    // Unlit and without haze, like the signal lamps.
-    let mut glow = |r: f32, g: f32, b: f32| {
-        materials.add(StandardMaterial {
-            base_color: Color::linear_rgb(r, g, b),
-            unlit: true,
-            fog_enabled: false,
-            ..default()
-        })
-    };
-    let (white, red) = (glow(3.0, 2.8, 2.3), glow(1.1, 0.0, 0.0));
+    // The locomotive leads while the player is on the way out, the last carriage on the way
+    // back.
+    for end in spawn_end_lights(commands, meshes, materials, &vehicles) {
+        let leads = if end.loco { Leg::Outbound } else { Leg::Return };
+        for (id, leg) in [(end.white, leads), (end.red, leads.other())] {
+            commands
+                .entity(id)
+                .insert((EndLight { leg }, Visibility::Hidden));
+        }
+        commands.entity(end.vehicle).with_children(|vehicle| {
+            // A turned holder, so that the beam points out of this end.
+            vehicle
+                .spawn((
+                    EndLight { leg: leads },
+                    BeamHolder,
+                    Transform::from_rotation(end.turn),
+                    Visibility::Hidden,
+                ))
+                .with_child(headlight(end.half));
+        });
+    }
+    for SpawnedVehicle { id, vehicle, .. } in vehicles {
+        commands.entity(id).insert((
+            OncomingVehicle(vehicle),
+            pose(track, oncoming.front_s, &vehicle),
+        ));
+    }
+}
+
+/// Marks what carries the beam of the other train, which has no lens of its own.
+#[derive(Component)]
+struct BeamHolder;
+
+/// The lights at one end of a train.
+pub struct EndLights {
+    /// This is the end with the locomotive.
+    pub loco: bool,
+    pub vehicle: Entity,
+    pub white: Entity,
+    pub red: Entity,
+    /// From the vehicle to its outer end: that is towards -Z when turned like this, `half` away.
+    pub turn: Quat,
+    pub half: f32,
+}
+
+/// Adds headlights and rear lights to both ends of a train, all of them shown.
+pub fn spawn_end_lights(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    vehicles: &[SpawnedVehicle],
+) -> Vec<EndLights> {
+    let white = beacon(commands, materials, LinearRgba::rgb(3.0, 2.8, 2.3));
+    let red = beacon(commands, materials, LinearRgba::rgb(1.1, 0.0, 0.0));
     let dark = materials.add(StandardMaterial {
         base_color: Color::srgb(0.04, 0.05, 0.07),
         perceptual_roughness: 0.4,
         ..default()
     });
     let last = vehicles.len() - 1;
-    for (i, SpawnedVehicle { id, vehicle, .. }) in vehicles.into_iter().enumerate() {
-        commands.entity(id).insert((
-            OncomingVehicle(vehicle),
-            pose(track, oncoming.front_s, &vehicle),
-        ));
-        let half = vehicle.length / 2.0;
-        // The locomotive leads while the player is on the way out, the last carriage on the
-        // way back.
-        let (leads, out) = if i == 0 {
-            (Leg::Outbound, 0.0)
-        } else if i == last {
-            (Leg::Return, PI)
-        } else {
-            continue;
-        };
-        let top = top_light(vehicle.length);
-        commands.entity(id).with_child((
-            Mesh3d(meshes.add(lamp_box_data(top).into_mesh())),
-            MeshMaterial3d(dark.clone()),
-            Transform::from_rotation(Quat::from_rotation_y(out)),
-        ));
-        for (data, material, leg) in [
-            (headlights_data(half, top), &white, leads),
-            (rear_lights_data(half), &red, leads.other()),
-        ] {
-            commands.entity(id).with_child((
-                EndLight { leg },
-                Mesh3d(meshes.add(data.into_mesh())),
-                MeshMaterial3d(material.clone()),
-                NotShadowCaster,
-                Transform::from_rotation(Quat::from_rotation_y(out)),
-                Visibility::Hidden,
+    [(0, 0.0), (last, PI)]
+        .map(|(i, out)| {
+            let SpawnedVehicle { id, vehicle, .. } = &vehicles[i];
+            let turn = Quat::from_rotation_y(out);
+            let half = vehicle.length / 2.0;
+            let top = top_light(vehicle.length);
+            commands.entity(*id).with_child((
+                Mesh3d(meshes.add(lamp_box_data(top).into_mesh())),
+                MeshMaterial3d(dark.clone()),
+                Transform::from_rotation(turn),
             ));
-        }
-    }
+            let [white, red] = [
+                (headlights_data(half, top), &white),
+                (rear_lights_data(half), &red),
+            ]
+            .map(|(data, material)| {
+                let light = (
+                    Mesh3d(meshes.add(data.into_mesh())),
+                    MeshMaterial3d(material.clone()),
+                    NotShadowCaster,
+                    Transform::from_rotation(turn),
+                    Visibility::Inherited,
+                );
+                commands.spawn((light, ChildOf(*id))).id()
+            });
+            EndLights {
+                loco: i == 0,
+                vehicle: *id,
+                white,
+                red,
+                turn,
+                half,
+            }
+        })
+        .into()
 }
 
 /// Puts the vehicles of the other train on its track.
@@ -862,7 +907,7 @@ mod tests {
                 platforms.iter().partition(|p| above(p) > 0.7);
             let low_width = [locomotive_data(), carriage_data()]
                 .iter()
-                .flat_map(|d| d.all().map(|m| m.positions.clone()))
+                .flat_map(|d| d.all().into_iter().map(|m| m.positions.clone()))
                 .flatten()
                 .filter(|p| p[1] < 0.7)
                 .map(|p| p[0].abs())

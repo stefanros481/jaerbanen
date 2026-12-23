@@ -8,7 +8,9 @@ use bevy::prelude::*;
 
 use crate::conditions::Conditions;
 use crate::controls::Controls;
+use crate::lamps::{Glow, Switched, TRAIN_WINDOWS};
 use crate::mesh_data::MeshData;
+use crate::oncoming::spawn_end_lights;
 use crate::physics::{DriveInput, Grip, MAX_DT, slope_accel, step_speed, wheels_slip};
 use crate::service::Service;
 use crate::track::Track;
@@ -29,19 +31,29 @@ pub const LOCO_BOGIE_HALF: f32 = 6.0;
 pub const CARRIAGE_LENGTH: f32 = 24.0;
 pub const CARRIAGE_BOGIE_HALF: f32 = 8.5;
 
-/// One mesh per material so each vehicle needs only four draw calls.
+/// One mesh per material so each vehicle needs only a few draw calls.
 #[derive(Default, Debug)]
 pub struct VehicleData {
     pub paint: MeshData,
     pub accent: MeshData,
     pub dark: MeshData,
     pub steel: MeshData,
+    /// Of the passengers, lit when it is dark. The locomotive has none.
+    pub windows: MeshData,
 }
 
 impl VehicleData {
     #[cfg(test)]
-    pub fn all(&self) -> [&MeshData; 4] {
-        [&self.paint, &self.accent, &self.dark, &self.steel]
+    pub fn all(&self) -> Vec<&MeshData> {
+        let all = [
+            &self.paint,
+            &self.accent,
+            &self.dark,
+            &self.steel,
+            &self.windows,
+        ];
+        let there = |m: &&MeshData| !m.positions.is_empty();
+        all.into_iter().filter(there).collect()
     }
 
     #[cfg(test)]
@@ -389,7 +401,7 @@ fn car_data(trailer: bool) -> VehicleData {
     for side in [-1.0_f32, 1.0] {
         let x = side * (half_w + 0.01);
         for z in window_zs(trailer) {
-            d.dark.push_aabb(
+            d.windows.push_aabb(
                 Vec3::new(x - 0.01, 2.0, z - WINDOW_HALF),
                 Vec3::new(x + 0.01, 3.0, z + WINDOW_HALF),
             );
@@ -556,10 +568,17 @@ pub fn spawn_vehicles(
     let dark = paint(Color::srgb(0.04, 0.05, 0.07), 0.2, 0.2);
     let steel = paint(Color::srgb(0.40, 0.41, 0.43), 0.9, 0.4);
 
+    let windows = paint(Color::srgb(0.04, 0.05, 0.07), 0.2, 0.2);
+    commands.spawn(Switched {
+        material: windows.clone(),
+        glow: Glow::Lit(TRAIN_WINDOWS),
+    });
+
     let leaf_paint = paint(Color::WHITE, 0.1, 0.5); // coloured per vertex
 
     let mut add = |d: MeshData| meshes.add(d.into_mesh());
     let leaf_mesh = add(door_leaf_data(livery.doors));
+    let [car_windows, trailer_windows] = [carriage_data(), trailer_data()].map(|d| add(d.windows));
     let mut add_all = |d: VehicleData| [d.paint, d.accent, d.dark, d.steel].map(&mut add);
     let loco_handles = add_all(locomotive_data());
     let car_handles = add_all(carriage_data());
@@ -586,8 +605,14 @@ pub fn spawn_vehicles(
                     parent.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.clone())));
                 }
                 if i == 0 {
-                    return; // no passenger doors on the locomotive
+                    return; // no passengers in the locomotive
                 }
+                let glass = if trailer {
+                    &trailer_windows
+                } else {
+                    &car_windows
+                };
+                parent.spawn((Mesh3d(glass.clone()), MeshMaterial3d(windows.clone())));
                 for side in [-1.0, 1.0] {
                     for closed_z in door_zs(trailer) {
                         let leaf = DoorLeaf { side, closed_z };
@@ -618,7 +643,14 @@ pub fn spawn_train(
     track: &Track,
     train: &Train,
 ) {
-    for spawned in spawn_vehicles(commands, meshes, materials, &OWN_LIVERY) {
+    let vehicles = spawn_vehicles(commands, meshes, materials, &OWN_LIVERY);
+    for end in spawn_end_lights(commands, meshes, materials, &vehicles) {
+        let leads = if end.loco { 1.0 } else { -1.0 };
+        for (id, dir) in [(end.white, leads), (end.red, -leads)] {
+            commands.entity(id).insert(OwnEndLight { dir });
+        }
+    }
+    for spawned in vehicles {
         let vehicle = spawned.vehicle;
         let (pos, rot) = vehicle_pose(
             track,
@@ -633,6 +665,12 @@ pub fn spawn_train(
             commands.entity(door).insert(leaf);
         }
     }
+}
+
+/// Lights at an end of the player's train, on when it goes in direction `dir`.
+#[derive(Component)]
+pub struct OwnEndLight {
+    pub dir: f32,
 }
 
 /// Closest the front of the locomotive and the tail may get to the ends of an open line.

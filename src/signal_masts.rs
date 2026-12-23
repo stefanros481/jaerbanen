@@ -6,6 +6,7 @@
 
 use bevy::prelude::*;
 
+use crate::lamps::beacon;
 use crate::lineside::{Spot, Surroundings, View};
 use crate::mesh_data::MeshData;
 use crate::scenery::srgb;
@@ -326,17 +327,10 @@ pub struct LampMaterials {
 }
 
 impl LampMaterials {
-    fn new(materials: &mut Assets<StandardMaterial>) -> Self {
-        // Unlit and without haze: a light is as bright in the shade and far away. Not much
-        // above 1, as the tone mapping bleaches brighter colours.
-        let mut glow = |r: f32, g: f32, b: f32| {
-            materials.add(StandardMaterial {
-                base_color: Color::linear_rgb(r, g, b),
-                unlit: true,
-                fog_enabled: false,
-                ..default()
-            })
-        };
+    fn new(commands: &mut Commands, materials: &mut Assets<StandardMaterial>) -> Self {
+        // Not much above 1, as the tone mapping bleaches brighter colours.
+        let mut glow =
+            |r: f32, g: f32, b: f32| beacon(commands, materials, LinearRgba::rgb(r, g, b));
         Self {
             red: glow(1.1, 0.0, 0.0),
             yellow: glow(1.5, 0.75, 0.0),
@@ -368,7 +362,7 @@ pub fn spawn_lamps(
     masts: &[(Mast, Spot)],
 ) {
     let lens = meshes.add(lens_data().into_mesh());
-    let lamp_materials = LampMaterials::new(materials);
+    let lamp_materials = LampMaterials::new(commands, materials);
     for (mast, spot) in masts {
         let view = spot.view(around.track);
         for (lamp, height) in mast.lamps() {
@@ -615,7 +609,8 @@ mod tests {
     fn lamp_app() -> App {
         let mut app = App::new();
         let mut materials = Assets::<StandardMaterial>::default();
-        let lamp_materials = LampMaterials::new(&mut materials);
+        let lamp_materials = LampMaterials::new(&mut app.world_mut().commands(), &mut materials);
+        app.world_mut().flush();
         for (lamp, _) in masts().iter().flat_map(Mast::lamps) {
             let dark = MeshMaterial3d(lamp_materials.dark.clone());
             app.world_mut().spawn((lamp, dark));
