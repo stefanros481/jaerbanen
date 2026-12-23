@@ -9,6 +9,7 @@ use crate::gradient_posts::{PostsData, post_points, posts_data};
 use crate::ground_textures::{
     ASPHALT_TILE, PAVING_TILE, PLAIN, asphalt_material, paving_material, vary_colours,
 };
+use crate::lamps::{Glow, Switched, lamp_head_glow, lamp_head_material, platform_light};
 use crate::lineside::{Spot, Surroundings, TREE_SPREAD, tree_hides};
 use crate::mesh_data::{MeshData, hash01};
 use crate::nearby::Nearby;
@@ -162,6 +163,109 @@ pub fn platform_posts(p: &Platform, track: &Track) -> Vec<Vec2> {
         .flat_map(|ds| [front, back].map(|out| Vec2::new(mid + ds, out)));
     let name = NAME_POSTS.iter().map(|ds| Vec2::new(mid + ds, front));
     shelter.chain(name).collect()
+}
+
+/// Distance between the lamps on a platform, and how far one may stand from its place (m).
+const LAMP_SPACING: f32 = 26.0;
+const LAMP_SHIFT: i32 = 9;
+/// How far from the edge of the platform the posts stand (m): behind the people who pass.
+const LAMP_OUT: f32 = 4.9;
+/// Height of the lamps above the platform, and how far they reach out towards the track (m).
+const LAMP_HEIGHT: f32 = 3.4;
+const LAMP_ARM: f32 = 0.9;
+/// Free space around a lamp post, from other posts (m).
+pub const LAMP_GAP: f32 = 1.0;
+/// Closest that a post may come to the middle of either track (m).
+const LAMP_TRACK_GAP: f32 = 3.0;
+
+/// Where the lamps of a platform stand, as (distance along, distance from) its `track`. They
+/// leave the shelter free, and keep off everything in `things`, (place, distance), and off
+/// `sights`, the lines from the drivers' eyes to the signals.
+pub fn platform_lamps(
+    around: &Surroundings,
+    track: &Track,
+    p: &Platform,
+    things: &[(Vec3, f32)],
+    sights: &[(Vec3, Vec3)],
+) -> Vec<Vec2> {
+    let (s0, s1) = (p.s0.max(0.0), p.s1.min(track.length()));
+    let mid = (s0 + s1) / 2.0;
+    let out = (p.inner + LAMP_OUT).min(p.outer - 0.2);
+    let posts = platform_posts(p, track);
+    let is_free = |s: f32| {
+        let foot = beside(track, p.side, s, out, RAIL_TOP + PLATFORM_HEIGHT);
+        let arm = beside(track, p.side, s, out - LAMP_ARM / 2.0, 0.0);
+        (s0 + 1.0..s1 - 1.0).contains(&s)
+            && (s - mid).abs() > 5.5
+            && posts.iter().all(|q| q.distance(Vec2::new(s, out)) > 1.2)
+            && things
+                .iter()
+                .all(|(q, gap)| q.xz().distance(foot.xz()) > *gap)
+            && std::iter::once(around.track)
+                .chain(around.second)
+                .all(|t| t.position(t.nearest(foot).0).xz().distance(foot.xz()) > LAMP_TRACK_GAP)
+            && !around.is_built_or_grown(foot, 0.5)
+            && sights.iter().all(|&(a, b)| {
+                let along = b.xz() - a.xz();
+                // Where the view passes a point: how far beside it, and how high.
+                let pass = |p: Vec3| {
+                    let u = (p.xz() - a.xz()).dot(along) / along.length_squared().max(1e-6);
+                    let q = a.lerp(b, u.clamp(0.0, 1.0));
+                    (q.xz().distance(p.xz()), q.y - foot.y - LAMP_HEIGHT)
+                };
+                let ((post, over), (arm, level)) = (pass(foot), pass(arm));
+                (post > 0.25 || over > 0.25) && (arm > LAMP_ARM / 2.0 + 0.2 || level.abs() > 0.3)
+            })
+    };
+    let count = ((s1 - s0) / LAMP_SPACING).round().max(1.0);
+    let step = (s1 - s0) / count;
+    (0..count as usize)
+        .filter_map(|i| {
+            let place = s0 + step * (i as f32 + 0.5);
+            // As near to its place as there is room.
+            (0..=LAMP_SHIFT)
+                .flat_map(|d| [d as f32, -d as f32])
+                .map(|d| place + d)
+                .find(|&s| is_free(s))
+        })
+        .map(|s| Vec2::new(s, out))
+        .collect()
+}
+
+/// The lamps of a platform: posts with their arms, glowing heads, and where the light is.
+#[derive(Default, Debug)]
+pub struct LampsData {
+    pub posts: MeshData,
+    pub heads: MeshData,
+    pub lights: Vec<Vec3>,
+}
+
+pub fn lamps_data(p: &Platform, track: &Track, places: &[Vec2]) -> LampsData {
+    let mut m = LampsData::default();
+    for &Vec2 { x: s, y: out } in places {
+        let lift = RAIL_TOP + PLATFORM_HEIGHT;
+        let at = |out: f32, up: f32| beside(track, p.side, s, out, lift + up);
+        let t = track.tangent(s);
+        let axes = [
+            track.right(s),
+            Vec3::Y,
+            Vec3::new(t.x, 0.0, t.z).normalize(),
+        ];
+        m.posts
+            .push_beam(at(out, 0.0), at(out, LAMP_HEIGHT), 0.12, 0.12);
+        m.posts.push_beam(
+            at(out, LAMP_HEIGHT),
+            at(out - LAMP_ARM, LAMP_HEIGHT),
+            0.08,
+            0.08,
+        );
+        let head = at(out - LAMP_ARM + 0.2, LAMP_HEIGHT - 0.07);
+        m.heads
+            .push_oriented_box(head, axes, Vec3::new(0.3, 0.04, 0.14));
+        m.lights.push(head - Vec3::Y * 0.15);
+    }
+    m.posts.fill_color(srgb(0.20, 0.30, 0.45));
+    m
 }
 
 /// Platform slab beside the track, with a shelter and a blank name board at mid-length.
@@ -564,11 +668,26 @@ pub fn passenger_areas(
     route: &Route,
     things: &[Vec3],
     poles: &[Vec3],
+    sights: &[(Vec3, Vec3)],
 ) -> Vec<Area> {
     let fits = |p: &&Platform| p.s1 - p.s0 >= train_length();
     let platforms = route.platforms.iter().filter(fits);
     platforms
-        .map(|p| Area::new(around, p, things, poles))
+        .map(|p| Area::new(around, p, things, poles, sights))
+        .collect()
+}
+
+/// The lamps on the platforms of the second track.
+pub fn other_lamps(around: &Surroundings, avoid: &Avoid, poles: &[Vec3]) -> Vec<Vec<Vec2>> {
+    let Some(second) = around.second else {
+        return Vec::new();
+    };
+    let things: Vec<_> = (avoid.things.iter().chain(poles))
+        .map(|&t| (t, LAMP_GAP))
+        .collect();
+    let platforms = around.other_platforms.iter();
+    platforms
+        .map(|p| platform_lamps(around, second, p, &things, &avoid.sights))
         .collect()
 }
 
@@ -638,6 +757,10 @@ pub fn spawn_scenery(
         unlit: true,
         ..default()
     });
+    commands.spawn(Switched {
+        material: reflective.clone(),
+        glow: Glow::Sign,
+    });
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
         commands.spawn((
             Mesh3d(meshes.add(m.into_mesh())),
@@ -705,8 +828,42 @@ pub fn spawn_scenery(
     spawn(masts_mesh.edges, &reflective);
     spawn_lamps(commands, meshes, materials, &around, &placed.masts);
     let poles = spawn_wires(commands, meshes, &painted, &around, &placed.avoid);
-    let areas = passenger_areas(&around, route, &placed.avoid.things, &poles);
+    let areas = passenger_areas(
+        &around,
+        route,
+        &placed.avoid.things,
+        &poles,
+        &placed.avoid.sights,
+    );
+    let other = other_lamps(&around, &placed.avoid, &poles);
+    let ours = areas.iter().map(|a| (&a.platform, track, &a.lamps));
+    let theirs = around.other_platforms.iter().zip(&other);
+    let theirs = around
+        .second
+        .into_iter()
+        .flat_map(|second| theirs.clone().map(move |(p, lamps)| (p, second, lamps)));
+    let head_mat = materials.add(lamp_head_material());
+    commands.spawn(Switched {
+        material: head_mat.clone(),
+        glow: lamp_head_glow(),
+    });
     let mut keep_off = poles;
+    for (platform, track, places) in ours.chain(theirs) {
+        if places.is_empty() {
+            continue;
+        }
+        let lamps = lamps_data(platform, track, places);
+        for (mesh, material) in [(lamps.posts, &painted), (lamps.heads, &head_mat)] {
+            commands.spawn((
+                Mesh3d(meshes.add(mesh.into_mesh())),
+                MeshMaterial3d(material.clone()),
+            ));
+        }
+        for at in lamps.lights {
+            commands.spawn((platform_light(), Transform::from_translation(at)));
+            keep_off.push(at);
+        }
+    }
     for area in &areas {
         let exit = exit_data(&area.platform, &area.exit, track, terrain);
         if !exit.positions.is_empty() {
@@ -878,5 +1035,55 @@ mod tests {
                 "kind {k}"
             );
         }
+    }
+
+    #[test]
+    fn real_platform_lamps_stand_clear_of_everything() {
+        use crate::lineside::test_util::with_real;
+        with_real(|around, route| {
+            let placed = place_lineside(around, route);
+            let poles: Vec<Vec3> = crate::wires::supports(around, &placed.avoid)
+                .iter()
+                .flat_map(|s| s.poles.iter().map(|p| p.base))
+                .collect();
+            let areas = passenger_areas(
+                around,
+                route,
+                &placed.avoid.things,
+                &poles,
+                &placed.avoid.sights,
+            );
+            assert_eq!(areas.len(), route.platforms.len());
+            let second = around.second.unwrap();
+            let other = other_lamps(around, &placed.avoid, &poles);
+            let all = areas
+                .iter()
+                .map(|a| (&a.platform, around.track, &a.lamps))
+                .chain((around.other_platforms.iter().zip(&other)).map(|(p, l)| (p, second, l)));
+            let mut total = 0;
+            for (p, track, places) in all {
+                assert!((4..=10).contains(&places.len()), "{p:?}: {}", places.len());
+                total += places.len();
+                let data = lamps_data(p, track, places);
+                assert_valid(&data.posts, "lamp posts");
+                assert_valid(&data.heads, "lamp heads");
+                // Farther out than any train, which is 1.5 m wide on each side.
+                for v in data.posts.positions.iter().chain(&data.heads.positions) {
+                    let v = Vec3::from_array(*v);
+                    for t in [around.track, second] {
+                        let away = t.position(t.nearest(v).0).xz().distance(v.xz());
+                        assert!(away > 2.0, "{away} m from a track: {v}");
+                    }
+                }
+                for &(a, b) in &placed.avoid.sights {
+                    assert!(!data.posts.crosses(a, b), "a lamp of {p:?} hides a signal");
+                }
+                for at in &data.lights {
+                    let near = poles.iter().map(|q| q.xz().distance(at.xz()));
+                    assert!(near.fold(f32::INFINITY, f32::min) > 0.2, "{p:?}: in a pole");
+                }
+            }
+            println!("{total} platform lamps");
+        });
     }
 }
