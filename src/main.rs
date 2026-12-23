@@ -1,17 +1,20 @@
 mod buildings;
 mod cab;
 mod camera;
+mod conditions;
 mod controls;
 mod devshot;
 mod gradient_posts;
 mod ground_textures;
 mod hud;
+mod lamps;
 mod lineside;
 mod mesh_data;
 mod nearby;
 mod oncoming;
 mod passengers;
 mod physics;
+mod rain;
 mod route;
 mod scenery;
 mod service;
@@ -52,12 +55,15 @@ fn main() {
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
+        .init_resource::<conditions::Conditions>()
         .init_resource::<service::LastDeparture>()
         .add_plugins((
             devshot::plugin,
             sound::plugin,
             ground_textures::plugin,
             shadows::plugin,
+            lamps::plugin,
+            rain::plugin,
         ))
         .add_systems(
             Startup,
@@ -73,7 +79,9 @@ fn main() {
             (
                 controls::read_keyboard,
                 train::drive_train,
-                service::update_service.run_if(resource_exists::<service::Service>),
+                (conditions::choose, service::update_service)
+                    .chain()
+                    .run_if(resource_exists::<service::Service>),
                 (
                     oncoming::run_oncoming,
                     oncoming::place_oncoming,
@@ -99,6 +107,7 @@ fn main() {
             Update,
             signal_masts::light_lamps.after(service::update_service),
         )
+        .add_systems(Update, sky::repaint.after(conditions::choose))
         .run();
 }
 
@@ -108,6 +117,7 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut ground: ResMut<Assets<ground_textures::GroundMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    conditions: Res<conditions::Conditions>,
 ) {
     let dir = Path::new(route::ASSET_DIR);
     let loaded = route::load_route(dir).and_then(|(track, route)| {
@@ -201,13 +211,14 @@ fn setup(
     let train = train::Train { head_s, speed: 0.0 };
     train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 
-    let sky = sky::spawn_sky(&mut commands, &mut images);
+    let look = conditions.look();
+    let sky = sky::spawn_sky(&mut commands, &mut images, &look);
     // Camera (positioned every frame by `camera::update_camera`).
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
             fov: 60.0_f32.to_radians(),
-            far: 8000.0,
+            far: sky::draw_distance(&look),
             ..default()
         }),
         sky,

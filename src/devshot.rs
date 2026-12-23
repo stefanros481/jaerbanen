@@ -20,6 +20,9 @@
 //! `TRAIN_SIM_ASPECT` (`stop`, `reduced`, `go` or `dark`) makes all signals show this, with
 //! the matching distant aspect; flashing lamps stay lit.
 //!
+//! `TRAIN_SIM_TIME` (`day`, `dusk`, `night`) and `TRAIN_SIM_WEATHER` (`clear`, `rain`, `fog`)
+//! set the conditions.
+//!
 //! `TRAIN_SIM_STATE=start` shows the choice of run before the start.
 //!
 //! `TRAIN_SIM_BENCH=1` with the settings above takes no picture, but prints how long the game
@@ -38,6 +41,7 @@ use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 
 use crate::camera::{CameraRig, CameraView};
+use crate::conditions::Conditions;
 use crate::controls::{self, Controls};
 use crate::oncoming::{self, Pinned};
 use crate::passengers::Ahead;
@@ -186,6 +190,10 @@ pub fn plugin(app: &mut App) {
     if let Some(time) = env("TRAIN_SIM_BOARDING").and_then(|v| v.parse().ok()) {
         app.insert_resource(Ahead(time));
     }
+    app.insert_resource(Conditions::parse(
+        env("TRAIN_SIM_TIME").as_deref(),
+        env("TRAIN_SIM_WEATHER").as_deref(),
+    ));
     app.insert_resource(ShotRequest {
         path,
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),

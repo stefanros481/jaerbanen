@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use bevy::prelude::*;
 
 use crate::camera::CameraRig;
+use crate::conditions::TimeOfDay;
 use crate::controls::Controls;
 use crate::oncoming::Timetable;
 use crate::passengers::Crowd;
@@ -16,9 +17,8 @@ use crate::signals::{Signals, Situations};
 use crate::track::Track;
 use crate::train::{Step, Train, start_head, train_length};
 
-/// Clock time (s after midnight) that timetable times count from: 12:00:00.
-const CLOCK_ZERO: f32 = 12.0 * 3600.0;
-/// (arrive, depart) at every station from Stavanger to Sandnes, seconds after `CLOCK_ZERO`.
+/// (arrive, depart) at every station from Stavanger to Sandnes, seconds after the
+/// full hour at which the clock of the chosen time of day starts.
 const OUTBOUND_TIMES: [(f32, f32); 6] = [
     (0.0, 0.0),
     (125.0, 150.0),
@@ -286,7 +286,7 @@ pub struct Service {
     pub doors: f32,
     /// Side of the open doors: +1 right of increasing `s`, -1 left.
     pub door_side: f32,
-    /// Seconds after 12:00:00.
+    /// Seconds after 12:00:00, or the hour of another time of day.
     pub clock: f32,
     pub results: Vec<StopResult>,
     pub notice: Option<(Notice, f32)>,
@@ -781,8 +781,8 @@ pub fn stars(points: u32, max: u32) -> usize {
 }
 
 /// Service clock as `12:01:40`.
-pub fn clock_text(clock: f32) -> String {
-    let t = (CLOCK_ZERO + clock).max(0.0) as u32;
+pub fn clock_text(time: TimeOfDay, clock: f32) -> String {
+    let t = (time.clock_zero() + clock).max(0.0) as u32;
     format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
 }
 
@@ -1099,8 +1099,8 @@ mod tests {
             [3, 2, 1]
         );
         assert_eq!((stars(59, 200), stars(0, 0)), (0, 0));
-        assert_eq!(clock_text(-20.0), "11:59:40");
-        assert_eq!(clock_text(100.5), "12:01:40");
+        assert_eq!(clock_text(TimeOfDay::Day, -20.0), "11:59:40");
+        assert_eq!(clock_text(TimeOfDay::Night, 100.5), "22:01:40");
     }
 
     #[test]

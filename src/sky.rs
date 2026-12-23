@@ -1,8 +1,8 @@
 //! Sun, sky with clouds, haze and the light that the sky casts on everything.
 //!
-//! The sky is painted once at the start into cube maps: a sharp one that is seen, and small
-//! blurred ones that light the scene and are reflected by metal, paint and water. None of it
-//! costs anything to update per frame.
+//! The sky is painted into cube maps, once for each choice of [`Conditions`]: a sharp one that is
+//! seen, and small blurred ones that light the scene and are reflected by metal, paint and water.
+//! None of it costs anything to update per frame. A new choice is painted in the background.
 //!
 //! Bevy sends meshes and their haze through the tone mapping, but not the sky behind them. So
 //! the sky is tone mapped here, by the same curve, and far hills fade into it without an edge.
@@ -18,30 +18,19 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
 };
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 
+use crate::conditions::{CLEAR_REACH, Conditions, Look};
 use crate::mesh_data::hash01;
 
-/// Towards the sun: low in the west, in the afternoon.
-const TO_SUN: Vec3 = Vec3::new(-60.0, 35.0, 25.0);
-const SUN_COLOUR: Color = Color::srgb(1.0, 0.91, 0.76);
-const SUN_ILLUMINANCE: f32 = 10_500.0;
 /// Strength of the light from the sky, 1 being what the painted sky would give.
 const SKY_LIGHT: f32 = 1.0;
-
-// Colours of the sky as linear light, in units where 1 is a white wall in full light.
-const HAZE: Vec3 = Vec3::new(0.78, 0.92, 1.08);
-const ZENITH: Vec3 = Vec3::new(0.12, 0.33, 0.80);
-/// Extra light in the haze towards the sun, and how narrow it is.
-const GLOW: Vec3 = Vec3::new(0.55, 0.40, 0.20);
+/// How narrow the glow towards the sun is.
 const GLOW_EXPONENT: f32 = 6.0;
-const CLOUD_LIT: Vec3 = Vec3::new(1.75, 1.68, 1.55);
-const CLOUD_SHADE: Vec3 = Vec3::new(0.70, 0.78, 0.90);
-/// What the ground sends back up, for the underside of things.
-const GROUND: Vec3 = Vec3::new(0.23, 0.23, 0.19);
-
-/// Where the haze starts, and where it hides everything, before the edge of the terrain (m).
-const HAZE_START: f32 = 700.0;
-pub const HAZE_END: f32 = 4500.0;
+/// The terrain ends beyond this (m).
+pub const HAZE_END: f32 = CLEAR_REACH;
+/// Nothing is drawn this far beyond where the haze hides everything (m).
+const BEYOND_HAZE: f32 = 50.0;
 
 /// Side of each face of the visible sky, and of the one that is reflected, in pixels.
 const SKY_SIZE: usize = 1024;
@@ -162,38 +151,66 @@ fn layered_noise(mut p: Vec2, layers: u32) -> f32 {
 }
 
 /// How thick the clouds are at a place on their layer, from 0 to 1.
-fn cloud(p: Vec2) -> f32 {
-    smoothstep(0.50, 0.74, layered_noise(p, 6))
+fn cloud(look: &Look, p: Vec2) -> f32 {
+    let (from, to) = look.cloud_from;
+    if from >= 1.0 {
+        return 0.0;
+    }
+    smoothstep(from, to, layered_noise(p, 6))
+}
+
+/// Stars per unit of direction: about a quarter of a degree apart at the closest.
+const STAR_CELLS: f32 = 200.0;
+const STAR_SHARE: f32 = 0.0035;
+
+/// Light of the star in a direction, mostly none.
+fn star(dir: Vec3) -> f32 {
+    let p = dir * STAR_CELLS;
+    let cell = p.floor();
+    let key = |k: u32| {
+        hash01(
+            cell.x as i32 as u32,
+            cell.y as i32 as u32,
+            (cell.z as i32 as u32).wrapping_mul(31).wrapping_add(k),
+        )
+    };
+    if key(7) > STAR_SHARE || p.distance(cell + 0.5) > 0.45 {
+        return 0.0;
+    }
+    0.12 + 0.9 * key(8).powi(4)
 }
 
 /// Colour of the haze in a direction. Must match what Bevy makes of [`haze`].
-fn haze_colour(dir: Vec3) -> Vec3 {
-    let towards = dir.dot(TO_SUN.normalize()).max(0.0);
-    HAZE + GLOW * towards.powf(GLOW_EXPONENT)
+fn haze_colour(look: &Look, dir: Vec3) -> Vec3 {
+    let towards = dir.dot(look.to_sun.normalize()).max(0.0);
+    look.haze + look.glow * towards.powf(GLOW_EXPONENT)
 }
 
 /// Linear light from the sky. Below the horizon there is only haze.
-fn sky_colour(dir: Vec3) -> Vec3 {
-    let haze = haze_colour(dir);
+fn sky_colour(look: &Look, dir: Vec3) -> Vec3 {
+    let haze = haze_colour(look, dir);
     if dir.y <= 0.0 {
         return haze;
     }
     // Hills reach a few degrees above the horizon, so the sky behind them is still haze.
-    let clear = 1.0 - (-(dir.y * 2.6).powf(1.4)).exp();
-    let to_sun = TO_SUN.normalize();
+    let clear = 1.0 - (-(dir.y * look.clearing).powf(1.4)).exp();
+    let to_sun = look.to_sun.normalize();
     let near_sun = dir.dot(to_sun).max(0.0);
-    let glow = GLOW * (near_sun.powf(GLOW_EXPONENT) * 0.5 + near_sun.powf(60.0));
-    let mut sky = haze.lerp(ZENITH + glow, clear);
-    sky += Vec3::new(9.0, 8.2, 6.5) * smoothstep(0.99985, 0.99996, near_sun);
+    let glow = look.glow * (near_sun.powf(GLOW_EXPONENT) * 0.5 + near_sun.powf(60.0));
+    let mut sky = haze.lerp(look.zenith + glow, clear);
+    if look.stars > 0.0 {
+        sky += Vec3::splat(look.stars * star(dir) * clear);
+    }
+    sky += look.disc * smoothstep(0.99985, 0.99996, near_sun);
 
     // The layer curves down to the horizon, where the clouds sink into the haze.
     let at = dir.xz() / (dir.y + 0.12) * 1.5;
-    let thick = cloud(at);
+    let thick = cloud(look, at);
     if thick > 0.0 {
         // Lit where there is less cloud on the side of the sun.
-        let sunward = cloud(at + to_sun.xz().normalize() * 0.22);
+        let sunward = cloud(look, at + to_sun.xz().normalize() * 0.22);
         let lit = (0.75 + 0.6 * (thick - sunward) - 0.35 * thick).clamp(0.0, 1.0);
-        let colour = CLOUD_SHADE.lerp(CLOUD_LIT, lit) + GLOW * near_sun.powf(12.0);
+        let colour = look.cloud_shade.lerp(look.cloud_lit, lit) + look.glow * near_sun.powf(12.0);
         sky = sky.lerp(colour, thick * 0.92 * smoothstep(0.03, 0.22, dir.y));
     }
     sky
@@ -256,12 +273,12 @@ fn cube_image(levels: &[Cube]) -> Image {
 }
 
 /// The sky as rougher and rougher surfaces reflect it, from a mirror to fully matt.
-fn reflections() -> Vec<Cube> {
+fn reflections(look: &Look) -> Vec<Cube> {
     let mirror = Cube::paint(REFLECTED_SIZE, |d| {
         // The sun is left out: it is a light of its own.
-        sky_colour(d)
+        sky_colour(look, d)
             .min(Vec3::splat(2.0))
-            .lerp(GROUND, smoothstep(0.02, -0.06, d.y))
+            .lerp(look.ground, smoothstep(0.02, -0.06, d.y))
     });
     let count = REFLECTED_SIZE.ilog2() as usize;
     let mut sizes = vec![mirror];
@@ -286,59 +303,144 @@ fn reflections() -> Vec<Cube> {
 }
 
 /// Haze that makes [`haze_colour`] when Bevy adds the light of the sun to it.
-fn haze(exposure: f32) -> DistanceFog {
-    let sun = SUN_COLOUR.to_linear().to_vec3() * SUN_ILLUMINANCE * exposure;
+fn haze(look: &Look, exposure: f32) -> DistanceFog {
+    let sun = look.sun_colour.to_linear().to_vec3() * look.illuminance * exposure;
     let linear = |c: Vec3| Color::linear_rgb(c.x, c.y, c.z);
     DistanceFog {
-        color: linear(HAZE),
-        directional_light_color: linear(GLOW / sun),
+        color: linear(look.haze),
+        directional_light_color: linear(look.glow / sun),
         directional_light_exponent: GLOW_EXPONENT,
         falloff: FogFalloff::Linear {
-            start: HAZE_START,
-            end: HAZE_END,
+            start: look.haze_start,
+            end: look.reach,
         },
     }
 }
 
-/// Spawns the sun and returns what the camera needs to show the sky and be lit by it.
-pub fn spawn_sky(commands: &mut Commands, images: &mut Assets<Image>) -> impl Bundle + use<> {
-    commands.spawn((
+/// The cube maps of one sky.
+pub struct Painted {
+    visible: Image,
+    diffuse: Image,
+    reflected: Image,
+}
+
+fn paint(look: &Look) -> Painted {
+    let reflected = reflections(look);
+    let diffuse = reflected[2].blurred(DIFFUSE_SIZE, |cos| cos);
+    let visible = Cube::paint(SKY_SIZE, |d| tone_map(sky_colour(look, d)));
+    Painted {
+        visible: cube_image(&[visible]),
+        diffuse: cube_image(&[diffuse]),
+        reflected: cube_image(&reflected),
+    }
+}
+
+fn sun(look: &Look) -> (DirectionalLight, Transform) {
+    (
         DirectionalLight {
-            shadow_maps_enabled: true,
-            color: SUN_COLOUR,
-            illuminance: SUN_ILLUMINANCE,
+            shadow_maps_enabled: look.shadows,
+            color: look.sun_colour,
+            illuminance: look.illuminance,
             ..default()
         },
-        Transform::from_translation(TO_SUN).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    // The sky map lights everything, from the right side.
-    commands.insert_resource(GlobalAmbientLight::NONE);
+        Transform::from_translation(look.to_sun).looking_at(Vec3::ZERO, Vec3::Y),
+    )
+}
 
-    let reflected = reflections();
-    let diffuse = reflected[2].blurred(DIFFUSE_SIZE, |cos| cos);
-    let visible = Cube::paint(SKY_SIZE, |d| tone_map(sky_colour(d)));
+/// What the camera needs to show the sky and be lit by it.
+fn seen(look: &Look, painted: Painted, images: &mut Assets<Image>) -> impl Bundle + use<> {
     let exposure = Exposure::default();
     (
         exposure,
         Tonemapping::SomewhatBoringDisplayTransform,
-        haze(exposure.exposure()),
+        haze(look, exposure.exposure()),
         Skybox {
-            image: Some(images.add(cube_image(&[visible]))),
+            image: Some(images.add(painted.visible)),
             brightness: 1.0 / exposure.exposure(),
             ..default()
         },
         EnvironmentMapLight {
-            diffuse_map: images.add(cube_image(&[diffuse])),
-            specular_map: images.add(cube_image(&reflected)),
+            diffuse_map: images.add(painted.diffuse),
+            specular_map: images.add(painted.reflected),
             intensity: SKY_LIGHT / exposure.exposure(),
             ..default()
         },
     )
 }
 
+/// How far the camera has to draw (m).
+pub fn draw_distance(look: &Look) -> f32 {
+    look.reach + BEYOND_HAZE
+}
+
+/// Spawns the sun and returns what the camera needs to show the sky and be lit by it.
+pub fn spawn_sky(
+    commands: &mut Commands,
+    images: &mut Assets<Image>,
+    look: &Look,
+) -> impl Bundle + use<> {
+    commands.spawn(sun(look));
+    // The sky map lights everything, from the right side.
+    commands.insert_resource(GlobalAmbientLight::NONE);
+    seen(look, paint(look), images)
+}
+
+/// Paints the sky anew in the background when the conditions change, and then swaps the sky, its
+/// light and the haze in one frame. A newer choice replaces one that is not ready yet.
+pub fn repaint(
+    mut commands: Commands,
+    conditions: Res<Conditions>,
+    mut shown: Local<Option<Conditions>>,
+    mut painting: Local<Option<(Conditions, Task<Painted>)>>,
+    mut images: ResMut<Assets<Image>>,
+    mut camera: Single<(Entity, &mut Projection), With<Camera3d>>,
+    suns: Query<Entity, With<DirectionalLight>>,
+) {
+    // The first sky was painted at the start.
+    let now = *shown.get_or_insert(*conditions);
+    let wanted = painting.as_ref().map_or(now, |p| p.0);
+    if wanted != *conditions {
+        let look = conditions.look();
+        *painting = (now != *conditions).then(|| {
+            let task = AsyncComputeTaskPool::get().spawn(async move { paint(&look) });
+            (*conditions, task)
+        });
+    }
+    let Some((ready, task)) = &mut *painting else {
+        return;
+    };
+    let Some(painted) = block_on(poll_once(task)) else {
+        return;
+    };
+    let look = ready.look();
+    *shown = Some(*ready);
+    *painting = None;
+    let (camera, projection) = &mut *camera;
+    commands
+        .entity(*camera)
+        .insert(seen(&look, painted, &mut images));
+    if let Projection::Perspective(p) = &mut **projection {
+        p.far = draw_distance(&look);
+    }
+    for id in &suns {
+        commands.entity(id).insert(sun(&look));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Directions, and the colours that were there before there was any other weather.
+    const DAY_SKY: [([f32; 3], [f32; 3]); 7] = [
+        ([0.3, 0.9, 0.1], [0.5921613, 0.71887815, 1.0001948]),
+        ([-0.5, 0.5, 0.4], [0.58052194, 0.68809414, 0.97876096]),
+        ([0.7, 0.15, -0.6], [0.6248067, 0.7793013, 1.0130078]),
+        ([-0.86, 0.51, 0.36], [10.042879, 9.229324, 7.645825]),
+        ([0.1, 0.4, -0.9], [0.34604838, 0.5320736, 0.8958993]),
+        ([-0.9, 0.05, 0.3], [1.0276108, 1.0934924, 1.1676446]),
+        ([0.4, -0.2, 0.8], [0.78, 0.92, 1.08]),
+    ];
 
     fn unpack(p: u32) -> Vec3 {
         let part = |shift: u32| (p >> shift & 511) as f32;
@@ -381,23 +483,43 @@ mod tests {
 
     #[test]
     fn sky_meets_the_haze_at_the_horizon() {
-        for k in 0..36 {
-            let (sin, cos) = (k as f32 * PI / 18.0).sin_cos();
-            let at = |up: f32| Vec3::new(sin, up, cos).normalize();
-            let gap = tone_map(sky_colour(at(0.02))) - tone_map(haze_colour(at(-0.01)));
-            assert!(gap.abs().max_element() < 0.03, "{k}: {gap}");
+        for c in Conditions::all() {
+            let look = c.look();
+            for k in 0..36 {
+                let (sin, cos) = (k as f32 * PI / 18.0).sin_cos();
+                let at = |up: f32| Vec3::new(sin, up, cos).normalize();
+                let sky = tone_map(sky_colour(&look, at(0.02)));
+                let gap = sky - tone_map(haze_colour(&look, at(-0.01)));
+                assert!(gap.abs().max_element() < 0.03, "{c:?} {k}: {gap}");
+            }
         }
     }
 
     #[test]
     fn haze_adds_up_with_the_light_of_the_sun() {
         let exposure = Exposure::default().exposure();
-        let fog = haze(exposure);
-        // As in `fog.wesl`, looking straight at the sun.
-        let sun = SUN_COLOUR.to_linear().to_vec3() * SUN_ILLUMINANCE * exposure;
-        let seen = fog.color.to_linear().to_vec3()
-            + sun * fog.directional_light_color.to_linear().to_vec3();
-        assert!(seen.distance(haze_colour(TO_SUN.normalize())) < 1e-4);
+        for c in Conditions::all() {
+            let look = c.look();
+            let fog = haze(&look, exposure);
+            // As in `fog.wesl`, looking straight at the sun.
+            let sun = look.sun_colour.to_linear().to_vec3() * look.illuminance * exposure;
+            let seen = fog.color.to_linear().to_vec3()
+                + sun * fog.directional_light_color.to_linear().to_vec3();
+            let wanted = haze_colour(&look, look.to_sun.normalize());
+            assert!(seen.distance(wanted) < 1e-4, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_clear_day_looks_as_it_always_did() {
+        let look = Conditions::default().look();
+        for (dir, colour) in DAY_SKY {
+            let now = sky_colour(&look, Vec3::from_array(dir).normalize());
+            assert!(
+                now.distance(Vec3::from_array(colour)) < 1e-4,
+                "{dir:?}: {now:?}"
+            );
+        }
     }
 
     #[test]
@@ -420,20 +542,72 @@ mod tests {
 
     #[test]
     fn light_from_above_is_brighter_than_from_below() {
-        let levels = reflections();
-        let sizes: Vec<_> = levels.iter().map(|c| c.size).collect();
-        assert_eq!(sizes, [64, 32, 16, 8, 4, 2, 1]);
-        let light = levels[2].blurred(1, |cos| cos).pixels;
-        assert!(light[2].element_sum() > 1.5 * light[3].element_sum());
-        assert!(light.iter().all(|c| c.is_finite()));
+        for c in Conditions::all() {
+            let levels = reflections(&c.look());
+            let sizes: Vec<_> = levels.iter().map(|c| c.size).collect();
+            assert_eq!(sizes, [64, 32, 16, 8, 4, 2, 1]);
+            let light = levels[2].blurred(1, |cos| cos).pixels;
+            let (above, below) = (light[2].element_sum(), light[3].element_sum());
+            assert!(above > 1.5 * below, "{c:?}: {above} {below}");
+            assert!(light.iter().all(|c| c.is_finite()));
+        }
     }
 
     #[test]
     fn clouds_leave_blue_sky_between_them() {
+        let look = Conditions::default().look();
         let all = 10_000;
         let clear = (0..all)
-            .filter(|i| cloud(Vec2::new((i % 100) as f32, (i / 100) as f32) * 0.21) == 0.0)
+            .filter(|i| cloud(&look, Vec2::new((i % 100) as f32, (i / 100) as f32) * 0.21) == 0.0)
             .count();
         assert!((all / 4..all * 9 / 10).contains(&clear), "{clear} clear");
+    }
+
+    #[test]
+    fn stars_are_few_but_there() {
+        let sky = Cube::paint(128, |d| Vec3::splat(star(d)));
+        let lit = sky.pixels.iter().filter(|p| p.x > 0.0).count();
+        assert!((20..1000).contains(&lit), "{lit}");
+    }
+
+    #[test]
+    fn the_last_of_several_choices_is_shown() {
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin::default())
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Conditions>()
+            .add_systems(Update, repaint);
+        let camera = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Projection::Perspective(PerspectiveProjection::default()),
+            ))
+            .id();
+        let light = app
+            .world_mut()
+            .spawn(sun(&Conditions::default().look()))
+            .id();
+        app.update();
+        assert!(app.world().get::<Skybox>(camera).is_none(), "painted twice");
+        let wanted = Conditions::parse(Some("night"), Some("fog"));
+        for c in [Conditions::parse(Some("dusk"), None), wanted] {
+            app.insert_resource(c);
+            app.update();
+        }
+        let since = std::time::Instant::now();
+        while app.world().get::<Skybox>(camera).is_none() && since.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.update();
+        }
+        let look = wanted.look();
+        let world = app.world();
+        assert!(world.get::<EnvironmentMapLight>(camera).is_some());
+        let light = world.get::<DirectionalLight>(light).unwrap();
+        assert_eq!(light.illuminance, look.illuminance);
+        let Some(Projection::Perspective(p)) = world.get::<Projection>(camera) else {
+            panic!("no projection")
+        };
+        assert_eq!(p.far, draw_distance(&look));
     }
 }
