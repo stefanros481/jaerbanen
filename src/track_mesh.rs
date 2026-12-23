@@ -6,6 +6,7 @@ use bevy::prelude::*;
 
 use crate::ground_textures::{BALLAST_TILE, ballast_material, vary_colours};
 use crate::mesh_data::MeshData;
+use crate::rain::{Soaks, WET_BALLAST, WET_SLEEPERS};
 use crate::track::Track;
 
 pub const GAUGE: f32 = 1.435;
@@ -227,6 +228,8 @@ pub fn spawn_tracks(
         perceptual_roughness: 0.6,
         ..default()
     });
+    commands.spawn(Soaks::new(&ballast_mat, WET_BALLAST));
+    commands.spawn(Soaks::new(&sleeper_mat, WET_SLEEPERS));
     for track in tracks {
         for part in sleepers_data(track).0.split(PIECE) {
             commands.spawn((

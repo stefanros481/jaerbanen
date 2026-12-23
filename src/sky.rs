@@ -217,7 +217,7 @@ fn sky_colour(look: &Look, dir: Vec3) -> Vec3 {
 }
 
 /// Bevy's `SomewhatBoringDisplayTransform`, as in `tonemapping.wesl`.
-fn tone_map(c: Vec3) -> Vec3 {
+pub fn tone_map(c: Vec3) -> Vec3 {
     let curve = |v: f32| 1.0 - (-v).exp();
     let luma = c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
     let blue = c.dot(Vec3::new(-0.1146, -0.3854, 0.5));
