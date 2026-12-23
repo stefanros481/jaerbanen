@@ -14,6 +14,7 @@ use crate::camera::{CameraRig, CameraView, damp_factor, update_camera};
 use crate::conditions::{Conditions, Weather};
 use crate::controls::Controls;
 use crate::oncoming::{self, Oncoming};
+use crate::pause;
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser, V_MAX, curve_speed_limit};
 use crate::route::Route;
 use crate::service::{Phase, Service, is_speeding};
@@ -557,7 +558,10 @@ pub fn plugin(app: &mut App) {
     }
     app.add_audio_source::<Clip>()
         .add_systems(Startup, setup_sound)
-        .add_systems(Update, update_sound.after(update_camera));
+        .add_systems(
+            Update,
+            update_sound.after(update_camera).run_if(pause::is_running),
+        );
 }
 
 fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {

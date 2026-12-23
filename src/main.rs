@@ -1,3 +1,4 @@
+mod best;
 mod buildings;
 mod cab;
 mod camera;
@@ -13,6 +14,7 @@ mod mesh_data;
 mod nearby;
 mod oncoming;
 mod passengers;
+mod pause;
 mod physics;
 mod rain;
 mod route;
@@ -64,6 +66,8 @@ fn main() {
             shadows::plugin,
             lamps::plugin,
             rain::plugin,
+            pause::plugin,
+            best::plugin,
         ))
         .add_systems(
             Startup,
@@ -74,41 +78,48 @@ fn main() {
                 hud::spawn_service_hud,
             ),
         )
-        .add_systems(
-            Update,
-            (
-                controls::read_keyboard,
-                train::drive_train,
-                (conditions::choose, service::update_service)
-                    .chain()
-                    .run_if(resource_exists::<service::Service>),
-                (
-                    oncoming::run_oncoming,
-                    oncoming::place_oncoming,
-                    oncoming::light_ends,
-                )
-                    .chain()
-                    .run_if(resource_exists::<oncoming::Timetable>),
-                (passengers::run_crowd, passengers::place_figures)
-                    .chain()
-                    .run_if(resource_exists::<passengers::Crowd>),
-                train::animate_doors.run_if(resource_exists::<service::Service>),
-                train::place_vehicles,
-                camera::read_camera_input,
-                camera::update_camera,
-                (cab::place_cab, cab::move_parts),
-                hud::arrange_hud,
-                hud::update_hud,
-                hud::update_service_hud,
-            )
-                .chain(),
-        )
+        .add_plugins(play)
         .add_systems(
             Update,
             signal_masts::light_lamps.after(service::update_service),
         )
         .add_systems(Update, sky::repaint.after(conditions::choose))
         .run();
+}
+
+/// The game itself, step by step. It stands still during a pause.
+fn play(app: &mut App) {
+    app.add_systems(Update, pause::read_pause).add_systems(
+        Update,
+        (
+            controls::read_keyboard,
+            train::drive_train,
+            (conditions::choose, service::update_service)
+                .chain()
+                .run_if(resource_exists::<service::Service>),
+            (
+                oncoming::run_oncoming,
+                oncoming::place_oncoming,
+                oncoming::light_ends,
+            )
+                .chain()
+                .run_if(resource_exists::<oncoming::Timetable>),
+            (passengers::run_crowd, passengers::place_figures)
+                .chain()
+                .run_if(resource_exists::<passengers::Crowd>),
+            train::animate_doors.run_if(resource_exists::<service::Service>),
+            train::place_vehicles,
+            camera::read_camera_input,
+            camera::update_camera,
+            (cab::place_cab, cab::move_parts),
+            hud::arrange_hud,
+            hud::update_hud,
+            hud::update_service_hud,
+        )
+            .chain()
+            .after(pause::read_pause)
+            .run_if(pause::is_running),
+    );
 }
 
 fn setup(
@@ -225,4 +236,230 @@ fn setup(
     ));
     commands.insert_resource(track);
     commands.insert_resource(train);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+    use bevy::time::TimeUpdateStrategy;
+    use bevy::window::WindowFocused;
+
+    use super::*;
+    use crate::pause::Paused;
+    use crate::service::{Leg, Phase, Section, Service};
+    use crate::train::Train;
+
+    /// The game without a window or landscape, on the way from Stavanger to Mariero.
+    fn game() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .add_message::<WindowFocused>()
+            .init_resource::<controls::Controls>()
+            .init_resource::<camera::CameraRig>()
+            .init_resource::<train::Step>()
+            .init_resource::<signals::Signals>()
+            .init_resource::<conditions::Conditions>()
+            .init_resource::<service::LastDeparture>()
+            .init_resource::<best::BestResults>()
+            .add_plugins((play, pause::plugin))
+            .add_systems(
+                Startup,
+                (cab::spawn_cab, hud::spawn_hud, hud::spawn_service_hud),
+            );
+        let (track, route) = route::load_route(Path::new(route::ASSET_DIR)).unwrap();
+        let mut service = Service::new(&route, Section::North, Leg::Outbound).unwrap();
+        let timetable = oncoming::Timetable::new(&route, &track, service.section).unwrap();
+        let areas = passengers::test_util::real_areas();
+        let crowd = passengers::Crowd::new(areas, &service, &track, 4);
+        app.world_mut()
+            .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+                let wardrobe = passengers::Wardrobe::new(&mut meshes, &mut materials);
+                world.insert_resource(wardrobe);
+            });
+        (service.phase, service.doors, service.at) = (Phase::Running, 0.0, 1);
+        app.insert_resource(timetable.at(&service))
+            .insert_resource(timetable)
+            .insert_resource(crowd)
+            .insert_resource(service)
+            .insert_resource(Train {
+                head_s: 700.0,
+                speed: 15.0,
+            })
+            .insert_resource(track)
+            .insert_resource(route);
+        app.world_mut().spawn(Camera3d::default());
+        app.update();
+        app
+    }
+
+    /// One frame with these keys newly pressed.
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        let mut input = ButtonInput::default();
+        keys.iter().for_each(|k| input.press(*k));
+        app.insert_resource(input);
+        app.update();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+    }
+
+    /// Everything that could change, as text.
+    fn state(app: &App) -> String {
+        let world = app.world();
+        let people = &world.resource::<passengers::Crowd>().people;
+        let people: Vec<_> = people.iter().map(|p| (p.id, p.pos)).collect();
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {people:?}",
+            world.resource::<Train>(),
+            world.resource::<Service>(),
+            world.resource::<controls::Controls>(),
+            world.resource::<signals::Signals>(),
+            world.resource::<oncoming::Oncoming>(),
+            world.resource::<conditions::Conditions>(),
+        )
+    }
+
+    fn paused(app: &App) -> bool {
+        app.world().resource::<Paused>().0
+    }
+
+    #[test]
+    fn nothing_happens_during_a_pause() {
+        let mut app = game();
+        press(&mut app, &[KeyCode::KeyW]);
+        let before = state(&app);
+        app.update();
+        assert_ne!(state(&app), before, "it did not move to begin with");
+        let before = state(&app);
+        press(&mut app, &[KeyCode::Escape]);
+        assert!(paused(&app));
+        let keys = [
+            KeyCode::KeyW,
+            KeyCode::KeyS,
+            KeyCode::Space,
+            KeyCode::KeyB,
+            KeyCode::KeyR,
+            KeyCode::KeyE,
+            KeyCode::KeyC,
+            KeyCode::KeyH,
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+        ];
+        for i in 0..625 {
+            press(&mut app, &[keys[i % keys.len()]]);
+        }
+        assert!(paused(&app) && app.should_exit().is_none());
+        assert_eq!(state(&app), before);
+        press(&mut app, &[KeyCode::Enter]);
+        app.update();
+        assert!(!paused(&app));
+        assert_ne!(state(&app), before);
+    }
+
+    #[test]
+    fn pauses_do_not_change_the_drive() {
+        let drive = |pause_every: usize| {
+            let mut app = game();
+            for i in 1..=600 {
+                if i % pause_every == 0 {
+                    press(&mut app, &[KeyCode::Escape]);
+                    (0..7).for_each(|_| app.update());
+                    // No time passes in the frame that ends the pause.
+                    press(&mut app, &[KeyCode::Escape]);
+                }
+                press(
+                    &mut app,
+                    if i < 300 {
+                        &[KeyCode::KeyW]
+                    } else {
+                        &[KeyCode::Space]
+                    },
+                );
+            }
+            let service = app.world().resource::<Service>();
+            let train = app.world().resource::<Train>();
+            (train.head_s, train.speed, service.clock)
+        };
+        assert_eq!(drive(usize::MAX), drive(97));
+    }
+
+    #[test]
+    fn esc_quits_only_where_nothing_is_lost() {
+        for phase in [Phase::Briefing, Phase::Finished] {
+            let mut app = game();
+            app.world_mut().resource_mut::<Service>().phase = phase;
+            press(&mut app, &[KeyCode::Escape]);
+            assert!(!paused(&app) && app.should_exit().is_some(), "{phase:?}");
+        }
+        for phase in [Phase::Boarding, Phase::Running, Phase::Failed] {
+            let mut app = game();
+            app.world_mut().resource_mut::<Service>().phase = phase;
+            press(&mut app, &[KeyCode::Escape]);
+            assert!(paused(&app) && app.should_exit().is_none(), "{phase:?}");
+            press(&mut app, &[KeyCode::KeyQ]);
+            assert!(app.should_exit().is_some(), "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn leaving_the_window_pauses_a_leg() {
+        let focus = |app: &mut App, focused| {
+            let window = Entity::PLACEHOLDER;
+            app.world_mut()
+                .write_message(WindowFocused { window, focused });
+            app.update();
+        };
+        let mut app = game();
+        focus(&mut app, false);
+        assert!(paused(&app));
+        // Coming back does not start it.
+        focus(&mut app, true);
+        assert!(paused(&app));
+        let mut app = game();
+        app.world_mut().resource_mut::<Service>().phase = Phase::Briefing;
+        focus(&mut app, false);
+        assert!(!paused(&app) && app.should_exit().is_none());
+    }
+
+    #[test]
+    fn backspace_ends_the_pause_and_works_as_usual() {
+        let mut app = game();
+        // Leaving Paradis, to have a station to go back to.
+        let mark = app.world().resource::<Service>().stops[1].head_s;
+        app.insert_resource(Train {
+            head_s: mark,
+            speed: 0.0,
+        });
+        app.world_mut().resource_mut::<Service>().phase = Phase::Closing;
+        app.update();
+        app.insert_resource(Train {
+            head_s: 2000.0,
+            speed: 20.0,
+        });
+        app.update();
+        press(&mut app, &[KeyCode::Escape]);
+        press(&mut app, &[KeyCode::Backspace]);
+        let at = |app: &App| {
+            let service = app.world().resource::<Service>();
+            let head_s = app.world().resource::<Train>().head_s;
+            (head_s, service.phase, service.went_back)
+        };
+        assert!(!paused(&app));
+        assert_eq!(at(&app), (mark, Phase::Running, true));
+        press(&mut app, &[KeyCode::Escape]);
+        press(&mut app, &[KeyCode::ShiftLeft, KeyCode::Backspace]);
+        assert!(!paused(&app));
+        assert_eq!(at(&app), (train::start_head(), Phase::Briefing, false));
+    }
 }

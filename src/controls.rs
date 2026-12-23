@@ -1,7 +1,6 @@
 //! Driver controls: throttle lever, brake, emergency brake and reverser.
 //! `Controls::update` is pure so the lever behaviour is unit tested without a window.
 
-use bevy::app::AppExit;
 use bevy::prelude::*;
 
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser};
@@ -111,17 +110,13 @@ impl Controls {
     }
 }
 
-/// Maps keys to `Inputs`: W/Up and S/Down throttle, Space brake, B emergency, R reverser, Esc quit.
+/// Maps keys to `Inputs`: W/Up and S/Down throttle, Space brake, B emergency, R reverser.
 pub fn read_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     train: Res<Train>,
     mut controls: ResMut<Controls>,
-    mut exit: MessageWriter<AppExit>,
 ) {
-    if keys.just_pressed(KeyCode::Escape) {
-        exit.write(AppExit::Success);
-    }
     let input = Inputs {
         throttle_up: keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]),
         throttle_down: keys.any_pressed([KeyCode::KeyS, KeyCode::ArrowDown]),

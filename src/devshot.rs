@@ -23,7 +23,8 @@
 //! `TRAIN_SIM_TIME` (`day`, `dusk`, `night`) and `TRAIN_SIM_WEATHER` (`clear`, `rain`, `fog`)
 //! set the conditions.
 //!
-//! `TRAIN_SIM_STATE=start` shows the choice of run before the start.
+//! `TRAIN_SIM_STATE=start` shows the choice of run before the start, and `paused` a pause under
+//! way. `TRAIN_SIM_BEST=431` makes this the best result of every run; none is read or saved.
 //!
 //! `TRAIN_SIM_BENCH=1` with the settings above takes no picture, but prints how long the game
 //! took to start and the mean time per frame without a frame limit.
@@ -40,11 +41,13 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 
+use crate::best::BestResults;
 use crate::camera::{CameraRig, CameraView};
 use crate::conditions::Conditions;
 use crate::controls::{self, Controls};
 use crate::oncoming::{self, Pinned};
 use crate::passengers::Ahead;
+use crate::pause::Paused;
 use crate::route::Route;
 use crate::service::{Leg, Phase, Service, StopResult, score};
 use crate::signal_masts::ForcedAspect;
@@ -194,6 +197,9 @@ pub fn plugin(app: &mut App) {
         env("TRAIN_SIM_TIME").as_deref(),
         env("TRAIN_SIM_WEATHER").as_deref(),
     ));
+    if let Some(points) = env("TRAIN_SIM_BEST").and_then(|v| v.parse().ok()) {
+        app.insert_resource(BestResults::sample(points));
+    }
     app.insert_resource(ShotRequest {
         path,
         head_s: env("TRAIN_SIM_HEAD_S").and_then(|v| v.parse().ok()),
@@ -324,6 +330,9 @@ fn take_shot(
     controls.emergency |= req.emergency;
     if benchmark() {
         return;
+    }
+    if req.frame == SETTLE_FRAMES - 5 && req.state.as_deref() == Some("paused") {
+        commands.insert_resource(Paused(true));
     }
     if req.frame == SETTLE_FRAMES {
         info!(
