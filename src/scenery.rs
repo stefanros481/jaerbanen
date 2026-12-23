@@ -13,6 +13,7 @@ use crate::lineside::{Spot, Surroundings, TREE_SPREAD, tree_hides};
 use crate::mesh_data::{MeshData, hash01};
 use crate::nearby::Nearby;
 use crate::passengers::{Area, exit_data};
+use crate::rain::{Soaks, WET_ASPHALT, WET_PAVING};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Section, Service};
 use crate::signal_masts::{Mast, masts_data, placed_masts, sight_lines, spawn_lamps};
@@ -638,6 +639,8 @@ pub fn spawn_scenery(
         unlit: true,
         ..default()
     });
+    commands.spawn(Soaks::new(&road_mat, WET_ASPHALT));
+    commands.spawn(Soaks::new(&paving_mat, WET_PAVING));
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
         commands.spawn((
             Mesh3d(meshes.add(m.into_mesh())),
