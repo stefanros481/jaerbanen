@@ -105,3 +105,22 @@ Agents commit only to their own branches. Nothing is pushed or merged to `main`.
 
 ## Not included
 Snow, thunder, wind, changes during a run, drops and wipers on the windscreen, umbrellas, street lamps, car traffic, and saved scores or pause.
+
+## Built: results and what differs from the plan
+Frame times at 2880 x 1864 on an M4, chase 1300 m with the lamps of Paradis in view, one run each. The target was 16 ms.
+
+| | Clear | Rain | Fog |
+|---|---|---|---|
+| Day | 13.2 ms | 10.4 ms | 9.6 ms |
+| Dusk | 13.7 ms | 11.1 ms | 10.2 ms |
+| Night | 10.0 ms | 11.0 ms | 10.3 ms |
+
+- **The frame rate needed no fix:** see `plan-image-quality.md`.
+- **Choosing is a system of its own** (`conditions::choose`), so restarts and the return leg never touch the conditions.
+- **Slipping** is not reported for the emergency brake, as there is nothing to ease off. The cab got a fourth lamp for it.
+- **The timetable holds in rain:** the automated driver, which stays below the grip, is less than 10 s late everywhere.
+- **84 platform lamps on 11 platforms.** They stand 3.4 m high, as taller ones hid a signal at Mariero. Those over 350 m away only glow.
+- **The beam of the headlights** is on at dusk and night only. The lamps themselves are always lit.
+- **Rain keeps 3.6 m from the driver's eye,** instead of following the shape of the cab. It also falls under shelters.
+- **The sound of rain gives way** when the train is loud, as the output would overload otherwise.
+- **Not checked:** how rain and slipping sound, how rain looks in motion, and how holding the brake near 70% feels.
