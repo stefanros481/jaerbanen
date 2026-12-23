@@ -6,9 +6,10 @@
 
 use bevy::prelude::*;
 
+use crate::conditions::Conditions;
 use crate::controls::Controls;
 use crate::mesh_data::MeshData;
-use crate::physics::{DriveInput, MAX_DT, slope_accel, step_speed};
+use crate::physics::{DriveInput, Grip, MAX_DT, slope_accel, step_speed, wheels_slip};
 use crate::service::Service;
 use crate::track::Track;
 use crate::track_mesh::{GAUGE, RAIL_TOP};
@@ -681,13 +682,21 @@ pub struct Step {
     pub stopped: bool,
     /// Speed of an impact with a buffer stop (m/s), only in the step it happens.
     pub buffer_speed: Option<f32>,
+    /// The wheels spin or slide: the driver asks for more than the rails can take.
+    pub slips: bool,
 }
 
 /// Advances the train by `dt` seconds.
-pub fn step_train(track: &Track, train: &mut Train, input: &DriveInput, dt: f32) -> Step {
+pub fn step_train(
+    track: &Track,
+    train: &mut Train,
+    input: &DriveInput,
+    grip: Grip,
+    dt: f32,
+) -> Step {
     let dt = dt.clamp(0.0, MAX_DT);
     let before = train.speed;
-    let driven = step_speed(before, input, slope_accel(train.gradient(track)), dt);
+    let driven = step_speed(before, input, slope_accel(train.gradient(track)), grip, dt);
     let (head_s, speed) = advance(track, train.head_s, driven, dt);
     // Pushing against a buffer the train already stands at is not another impact.
     let hit = speed != driven && head_s != train.head_s;
@@ -701,6 +710,7 @@ pub fn step_train(track: &Track, train: &mut Train, input: &DriveInput, dt: f32)
         },
         stopped: before != 0.0 && driven == 0.0,
         buffer_speed: hit.then_some(driven.abs()),
+        slips: wheels_slip(before, input, grip),
     }
 }
 
@@ -710,12 +720,19 @@ pub fn drive_train(
     track: Res<Track>,
     controls: Res<Controls>,
     service: Option<Res<Service>>,
+    conditions: Res<Conditions>,
     mut train: ResMut<Train>,
     mut step: ResMut<Step>,
 ) {
     let input = controls.drive_input();
     let input = service.map_or(input, |s| s.interlock(input));
-    *step = step_train(&track, &mut train, &input, time.delta_secs());
+    *step = step_train(
+        &track,
+        &mut train,
+        &input,
+        conditions.grip(),
+        time.delta_secs(),
+    );
 }
 
 pub fn place_vehicles(
@@ -774,13 +791,16 @@ mod tests {
             reverser: Reverser::Forward,
         };
         let steps: Vec<Step> = (0..200)
-            .map(|_| step_train(&track, &mut train, &input, 0.02))
+            .map(|_| step_train(&track, &mut train, &input, Grip::Dry, 0.02))
             .collect();
         let hits: Vec<f32> = steps.iter().filter_map(|s| s.buffer_speed).collect();
         assert_eq!(hits.len(), 1);
         assert!(hits[0] > 5.0 && hits[0] < 6.0);
         assert!(steps.iter().all(|s| s.decel <= 0.0 && !s.stopped));
-        assert_eq!(step_train(&track, &mut train, &input, 0.0).decel, 0.0);
+        assert_eq!(
+            step_train(&track, &mut train, &input, Grip::Dry, 0.0).decel,
+            0.0
+        );
     }
 
     fn real_track() -> Track {
@@ -852,7 +872,7 @@ mod tests {
                     reverser,
                 };
                 let stops = (0..(90.0 / dt) as usize)
-                    .filter(|_| step_train(&track, &mut train, &input, dt).stopped)
+                    .filter(|_| step_train(&track, &mut train, &input, Grip::Dry, dt).stopped)
                     .count();
                 assert_eq!((stops, train.speed), (1, 0.0));
             }
@@ -874,7 +894,7 @@ mod tests {
             };
             let (mut v, mut t) = (speed, 0.0);
             while v != 0.0 && t < 60.0 {
-                v = step_speed(v, &input, slope, 0.02);
+                v = step_speed(v, &input, slope, Grip::Dry, 0.02);
                 t += 0.02;
             }
             assert_eq!(v, 0.0);
@@ -888,7 +908,13 @@ mod tests {
         let [(up_s, _), (down_s, _)] = steepest(&track);
         // Down towards Mariero, and with the carriages leading down towards Paradis.
         for (head_s, dir) in [(down_s, 1.0), (up_s, -1.0)] {
-            for fps in [30.0, 60.0, 144.0] {
+            for (fps, grip) in [
+                (30.0, Grip::Dry),
+                (60.0, Grip::Dry),
+                (144.0, Grip::Dry),
+                (30.0, Grip::Wet),
+                (144.0, Grip::Wet),
+            ] {
                 // Many speeds, as the last step before the stand differs for each.
                 for i in 0..100 {
                     let speed = dir * (3.0 + 0.037 * i as f32);
@@ -901,7 +927,7 @@ mod tests {
                     for _ in 0..(15.0 * fps) as usize {
                         controls.update(&inputs, 1.0 / fps, train.speed);
                         inputs.emergency_pressed = false;
-                        step_train(&track, &mut train, &controls.drive_input(), 1.0 / fps);
+                        step_train(&track, &mut train, &controls.drive_input(), grip, 1.0 / fps);
                     }
                     let slope = slope_accel(train.gradient(&track));
                     assert!(slope * dir > 0.05, "not a descent");
