@@ -216,6 +216,15 @@ pub fn rain() -> Vec<f32> {
     }))
 }
 
+/// The rubber of the wiper on the glass: low, as little else is left of it in the cab.
+pub fn wiper() -> Vec<f32> {
+    let mut rub = Filter::band_pass(420.0, 1.2);
+    let mut low = Filter::band_pass(170.0, 0.9);
+    finish(noise_loop(3.0, 0x3c91_a7d5, |x| {
+        0.8 * rub.run(x) + 0.5 * low.run(x)
+    }))
+}
+
 /// Air and friction of the brakes.
 pub fn brake() -> Vec<f32> {
     let mut hiss = Filter::high_pass(1800.0);
@@ -411,6 +420,7 @@ pub fn all() -> Vec<(String, Vec<f32>, bool)> {
         ("motor", motor(), true),
         ("rolling", rolling(), true),
         ("rain", rain(), true),
+        ("wiper", wiper(), true),
         ("brake", brake(), true),
         ("brake_squeal", brake_squeal(), true),
         ("curve_squeal", curve_squeal(), true),
@@ -515,7 +525,7 @@ mod tests {
 
     #[test]
     fn noise_loops_are_equally_loud_across_the_seam() {
-        for clip in [rolling(), rain()] {
+        for clip in [rolling(), rain(), wiper()] {
             let rms = |s: &[f32]| (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
             let quarter = samples(CROSSFADE);
             let seam = rms(&clip[..quarter]);
