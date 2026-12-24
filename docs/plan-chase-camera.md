@@ -1,7 +1,7 @@
 # Plan: Camera system (chase, cab, trackside, orbit)
 
 ## Context
-Milestone 1 is nearly complete: `main` (commit `56269e3`) has the track, the train and the drivable physics/controls/HUD. The camera is still the temporary `follow_camera` in `src/main.rs` that rides alongside the locomotive at a fixed offset. Goal: replace it with a proper camera system.
+Milestone 1 is nearly complete: `main` (commit `277e346`) has the track, the train and the drivable physics/controls/HUD. The camera is still the temporary `follow_camera` in `src/main.rs` that rides alongside the locomotive at a fixed offset. Goal: replace it with a proper camera system.
 
 User choices: **all four views** cycled with **C** (chase, cab, trackside fly-by, free orbit); **smooth follow with a little lag**; **mouse look + scroll zoom** (chase and cab look around and spring back on release; orbit is persistent).
 

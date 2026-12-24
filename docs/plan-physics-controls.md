@@ -1,7 +1,7 @@
 # Plan: Arcade physics, keyboard controls, minimal HUD, curve warning
 
 ## Context
-Next step of Milestone 1 (see `docs/plan-m1-train-sim.md`). `main` (commit `998d58c`) has the track, the procedural train (loco + 4 carriages) and `vehicle_pose` placement. The train currently creeps at a hard-coded 8 m/s (`advance_train` in `src/train.rs`) and the camera rides alongside (`follow_camera` in `src/main.rs`). Goal: **drive the train with the keyboard** with believable arcade dynamics, see speed/throttle on a small HUD, and get a warning when going too fast for a bend.
+Next step of Milestone 1 (see `docs/plan-m1-train-sim.md`). `main` (commit `653ef43`) has the track, the procedural train (loco + 4 carriages) and `vehicle_pose` placement. The train currently creeps at a hard-coded 8 m/s (`advance_train` in `src/train.rs`) and the camera rides alongside (`follow_camera` in `src/main.rs`). Goal: **drive the train with the keyboard** with believable arcade dynamics, see speed/throttle on a small HUD, and get a warning when going too fast for a bend.
 
 User choices: notched throttle + brake controls; regional train, 120 km/h top speed; extras = minimal text HUD + curve speed warning (warning only, no derailment); keep the temporary follow camera; **scale the demo loop up 3x** so 120 km/h and the curve limit are compatible.
 
