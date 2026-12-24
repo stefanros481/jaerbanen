@@ -50,8 +50,8 @@ const RETURN_TIMES: [(f32, f32); 11] = [
 /// A leg starts this long before its first departure (s).
 const LEAD_IN: f32 = 20.0;
 /// Added to all of [`RETURN_TIMES`] (s), so that every return leg starts after its outbound leg
-/// has arrived.
-const RETURN_LATER: f32 = 1800.0;
+/// has arrived, even ten minutes late.
+const RETURN_LATER: f32 = 2400.0;
 
 /// When the trains are at the stations, by index along the line.
 #[derive(Clone, Copy)]
@@ -1219,7 +1219,7 @@ mod tests {
                 here.map(|i| hold_delay(*i)).fold(0.0, f32::max)
             };
             let held: f32 = parts(section).map(most).sum();
-            let arrived = out.stops[out.stops.len() - 1].arrive + held.max(150.0);
+            let arrived = out.stops[out.stops.len() - 1].arrive + held + 600.0;
             assert!(
                 back.clock > arrived,
                 "{section:?}: {} {arrived}",
@@ -1822,7 +1822,7 @@ mod tests {
             let right = service.platform_side() > 0.0;
             let ready = service.phase == Phase::Ready
                 && (service.at > 0 || service.clock >= service.stop().depart + driver.late);
-            let doors = ready || at_mark && !skips;
+            let doors = ready || at_mark && !skips && service.phase == Phase::Running;
             let input = ServiceInput {
                 left: doors && !right,
                 right: doors && right,
