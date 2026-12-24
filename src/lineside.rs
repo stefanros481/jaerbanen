@@ -16,6 +16,13 @@ const GROUND_RANGE: std::ops::RangeInclusive<f32> = -2.5..=1.2;
 const REACH: f32 = 12.0;
 /// Radius of a tree's crown relative to its height.
 pub const TREE_SPREAD: f32 = 0.36;
+
+/// Where the crown of a tree starts, as a share of its height. Below it the trunk is too thin to
+/// hide anything. The branches of conifers (kind 0) hang almost to the ground.
+pub fn crown_start(kind: usize) -> f32 {
+    if kind == 0 { 0.035 } else { 0.15 }
+}
+
 /// Height of the driver's eye above the rails (m).
 const EYE_HEIGHT: f32 = 3.0;
 
@@ -98,13 +105,13 @@ const FOOTPATH: f32 = 2.5;
 
 /// Whether a tree (as in [`Features::trees`]) hides `b` from `a`.
 pub fn tree_hides(t: &[f32; 5], a: Vec3, b: Vec3) -> bool {
-    let [x, z, y, h, _] = *t;
+    let [x, z, y, h, kind] = *t;
     let (from, to) = (a.xz(), b.xz());
     let d = to - from;
     let u = ((Vec2::new(x, z) - from).dot(d) / d.length_squared()).clamp(0.0, 1.0);
     let p = a.lerp(b, u);
-    // The trunk under the crown is too thin to matter.
-    p.xz().distance(Vec2::new(x, z)) < TREE_SPREAD * h && (0.15 * h..h).contains(&(p.y - y))
+    let crown = crown_start(kind as usize) * h..h;
+    p.xz().distance(Vec2::new(x, z)) < TREE_SPREAD * h && crown.contains(&(p.y - y))
 }
 
 impl Surroundings<'_> {
@@ -278,6 +285,28 @@ pub mod test_util {
             let out = (Vec3::from_array(*v) - centre).dot(right) * spot.side;
             assert!(out > 2.5, "{out} m from the centreline: {spot:?}");
             assert_off_second_track(around, Vec3::from_array(*v));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_branches_of_conifers_hide_what_is_behind_them() {
+        // Past a tree 16 m tall, at `up` above its foot.
+        let hides = |kind: f32, up: f32| {
+            let line = |x: f32| Vec3::new(x, 5.0 + up, 1.0);
+            tree_hides(&[0.0, 0.0, 5.0, 16.0, kind], line(-30.0), line(30.0))
+        };
+        for up in [1.0, 2.0, 2.3] {
+            assert!(hides(0.0, up), "{up}");
+            assert!(!hides(1.0, up) && !hides(2.0, up), "{up}");
+        }
+        for kind in [0.0, 1.0, 2.0] {
+            assert!(hides(kind, 8.0));
+            assert!(!hides(kind, 0.3) && !hides(kind, 16.5));
         }
     }
 }

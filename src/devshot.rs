@@ -41,7 +41,7 @@ use bevy::app::{AppExit, PluginGroupBuilder, ScheduleRunnerPlugin};
 use bevy::camera::{ImageRenderTarget, RenderTarget};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
-use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 
@@ -63,7 +63,8 @@ use crate::wipers::{Setting, Wipers};
 
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
 const SETTLE_FRAMES: u32 = 120;
-const EXIT_AFTER: u32 = 30;
+/// Gives up if there is no picture this many frames after it was asked for.
+const GIVE_UP_AFTER: u32 = 1800;
 /// Frames that are timed with `TRAIN_SIM_BENCH`.
 const BENCH_FRAMES: u32 = 600;
 /// Picture size in pixels, at two pixels per UI unit, unless `TRAIN_SIM_SIZE` is set.
@@ -360,9 +361,15 @@ fn take_shot(
         // `Screenshot::image` would assume a scale factor of 1 and so miss this target.
         commands
             .spawn(Screenshot(req.target.clone()))
-            .observe(save_to_disk(req.path.clone()));
+            .observe(save_to_disk(req.path.clone()))
+            .observe(
+                |_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+                    exit.write(AppExit::Success);
+                },
+            );
     }
-    if req.frame == SETTLE_FRAMES + EXIT_AFTER {
-        exit.write(AppExit::Success);
+    if req.frame == SETTLE_FRAMES + GIVE_UP_AFTER {
+        error!("devshot: no picture");
+        exit.write(AppExit::error());
     }
 }

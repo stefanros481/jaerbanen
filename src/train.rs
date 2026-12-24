@@ -38,6 +38,8 @@ pub struct VehicleData {
     pub accent: MeshData,
     pub dark: MeshData,
     pub steel: MeshData,
+    /// Of the cabs.
+    pub glass: MeshData,
     /// Of the passengers, lit when it is dark. The locomotive has none.
     pub windows: MeshData,
 }
@@ -50,6 +52,7 @@ impl VehicleData {
             &self.accent,
             &self.dark,
             &self.steel,
+            &self.glass,
             &self.windows,
         ];
         let there = |m: &&MeshData| !m.positions.is_empty();
@@ -154,7 +157,7 @@ fn push_cab_outside(d: &mut VehicleData, half_l: f32, half_w: f32, end: f32) {
     }
     let mid = (lo + hi) * 0.5 + out * 0.03;
     let to3 = |p: Vec2| Vec3::new(0.0, p.y, p.x);
-    d.dark.push_oriented_box(
+    d.glass.push_oriented_box(
         to3(mid),
         [Vec3::X, to3(along), to3(out)],
         Vec3::new(WINDSCREEN_HALF, (hi - lo).length() * WINDSCREEN_PART, 0.03),
@@ -163,7 +166,7 @@ fn push_cab_outside(d: &mut VehicleData, half_l: f32, half_w: f32, end: f32) {
         let x = side * (half_w + 0.01);
         for window in CAB_WINDOWS {
             let profile = window.map(|p| Vec2::new(end * (half_l - p.x), p.y));
-            d.dark
+            d.glass
                 .push_prism(&profile, Vec3::Z, Vec3::Y, Vec3::X, x - 0.01, x + 0.01);
         }
         d.accent.push_aabb(
@@ -546,6 +549,16 @@ pub struct SpawnedVehicle {
     leaves: Vec<(Entity, DoorLeaf)>,
 }
 
+/// Dark behind, and smooth enough to reflect the sky.
+fn glass_material() -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::srgb(0.035, 0.045, 0.06),
+        perceptual_roughness: 0.07,
+        reflectance: 0.9,
+        ..default()
+    }
+}
+
 /// Spawns the vehicles of a train at the origin, from the locomotive back, with closed doors.
 pub fn spawn_vehicles(
     commands: &mut Commands,
@@ -553,6 +566,9 @@ pub fn spawn_vehicles(
     materials: &mut Assets<StandardMaterial>,
     livery: &Livery,
 ) -> Vec<SpawnedVehicle> {
+    // The windows get their own, as they are lit when it is dark.
+    let glass = materials.add(glass_material());
+    let windows = materials.add(glass_material());
     let mut paint = |c: Color, metallic: f32, rough: f32| {
         materials.add(StandardMaterial {
             base_color: c,
@@ -568,7 +584,6 @@ pub fn spawn_vehicles(
     let dark = paint(Color::srgb(0.04, 0.05, 0.07), 0.2, 0.2);
     let steel = paint(Color::srgb(0.40, 0.41, 0.43), 0.9, 0.4);
 
-    let windows = paint(Color::srgb(0.04, 0.05, 0.07), 0.2, 0.2);
     commands.spawn(Switched {
         material: windows.clone(),
         glow: Glow::Lit(TRAIN_WINDOWS),
@@ -579,7 +594,7 @@ pub fn spawn_vehicles(
     let mut add = |d: MeshData| meshes.add(d.into_mesh());
     let leaf_mesh = add(door_leaf_data(livery.doors));
     let [car_windows, trailer_windows] = [carriage_data(), trailer_data()].map(|d| add(d.windows));
-    let mut add_all = |d: VehicleData| [d.paint, d.accent, d.dark, d.steel].map(&mut add);
+    let mut add_all = |d: VehicleData| [d.paint, d.accent, d.dark, d.steel, d.glass].map(&mut add);
     let loco_handles = add_all(locomotive_data());
     let car_handles = add_all(carriage_data());
     let trailer_handles = add_all(trailer_data());
@@ -588,31 +603,37 @@ pub fn spawn_vehicles(
     for (i, vehicle) in consist_vehicles().into_iter().enumerate() {
         let trailer = i == CARRIAGES;
         let (handles, mats) = if i == 0 {
-            (&loco_handles, [&loco_paint, &loco_accent, &dark, &steel])
+            (
+                &loco_handles,
+                [&loco_paint, &loco_accent, &dark, &steel, &glass],
+            )
         } else {
             let handles = if trailer {
                 &trailer_handles
             } else {
                 &car_handles
             };
-            (handles, [&car_paint, &car_accent, &dark, &steel])
+            (handles, [&car_paint, &car_accent, &dark, &steel, &glass])
         };
+        let has_cab = i == 0 || trailer;
         let mut leaves = Vec::new();
         let id = commands
             .spawn((Transform::default(), Visibility::default()))
             .with_children(|parent| {
-                for (h, m) in handles.iter().zip(mats) {
+                // Vehicles without a cab have no such glass.
+                let parts = handles.iter().zip(mats).take(if has_cab { 5 } else { 4 });
+                for (h, m) in parts {
                     parent.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.clone())));
                 }
                 if i == 0 {
                     return; // no passengers in the locomotive
                 }
-                let glass = if trailer {
+                let car_glass = if trailer {
                     &trailer_windows
                 } else {
                     &car_windows
                 };
-                parent.spawn((Mesh3d(glass.clone()), MeshMaterial3d(windows.clone())));
+                parent.spawn((Mesh3d(car_glass.clone()), MeshMaterial3d(windows.clone())));
                 for side in [-1.0, 1.0] {
                     for closed_z in door_zs(trailer) {
                         let leaf = DoorLeaf { side, closed_z };
