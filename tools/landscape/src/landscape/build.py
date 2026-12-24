@@ -32,6 +32,8 @@ NEAR = 600.0  # buildings and roads within this distance of the line
 CTRL_STEP = 19.995340112151844  # the step that the line to Sandnes got
 SMOOTH = 10  # points of 2 m to each side
 BEYOND_END = 350.0
+# Between Ganddal and Øksnavadporten the map has two small kinks that the track does not have.
+KINKS = (21560.0, 21800.0)
 MAX_GRADE = 0.025
 PROFILE_WINDOW = 200.0
 DIP_WIDTH, DIP_DEPTH = 400.0, 1.5
@@ -105,6 +107,8 @@ def build() -> None:
     raw = np.array([frame.to_local(*coords[n]) for n, _ in path])
     fine = route.smooth(route.resample(raw, 2.0), SMOOTH)
     ctrl = route.steps(fine, CTRL_STEP)
+    s2 = route.chainage(route.catmull_rom_open(ctrl))
+    ctrl = route.even_out(ctrl, s2[:: route.SAMPLES_PER_SEGMENT], KINKS)
     dense = route.catmull_rom_open(ctrl)
     s2 = route.chainage(dense)
 

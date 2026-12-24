@@ -125,3 +125,21 @@ def test_ground_meets_the_track_away_from_bridges():
         if st["kind"] == "bridge":
             off[(s > st["s0"] - 30) & (s < st["s1"] + 30)] = 0
     assert off.max() < 0.5, s[off.argmax()]
+
+
+def test_curves_after_sandnes_are_comfortable_at_the_limit():
+    # As in src/route.rs, with the acceleration and the points 5 m apart from src/physics.rs
+    # and src/track.rs.
+    track, line, s = _track()
+    at = lambda x: np.stack([np.interp(x, s, line[:, k]) for k in range(3)], axis=1)
+    length = lambda v: np.linalg.norm(v, axis=1)
+    end = max(p["s1"] for p in track["platforms"])
+    for limit in track["speed_limits"]:
+        x = np.arange(max(limit["s0"], build.FIRST_END), min(limit["s1"], end), 1.0)
+        if not len(x):
+            continue
+        a, b, c = at(x - 5), at(x), at(x + 5)
+        area = np.maximum(length(np.cross(b - a, c - a)) / 2, 1e-6)
+        radius = length(b - a) * length(c - b) * length(c - a) / (4 * area)
+        comfort = np.sqrt(2.2 * radius) * 3.6
+        assert comfort.min() > limit["kmh"] - 4, x[comfort.argmin()]

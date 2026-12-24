@@ -220,3 +220,19 @@ def test_a_platform_grows_away_from_a_bridge():
     assert out["s1"] - out["s0"] == 130
     # Bridges on both sides: nothing helps, so about the middle after all.
     assert route.lengthen(p, 130.0, [(80.0, 95.0), (190.0, 220.0)])["s0"] == 78.5
+
+
+def test_even_out_takes_a_kink_away_and_leaves_the_rest():
+    # A curve of 600 m radius with one point 15 cm off.
+    a = np.arange(40) * 20 / 600
+    curve = 600 * np.stack([np.cos(a), np.sin(a)], axis=1)
+    kinked = curve.copy()
+    kinked[20] *= 1 - 0.15 / 600
+    s = route.chainage(kinked)
+    out = route.even_out(kinked, s, (300.0, 500.0))
+    inside = (s >= 300) & (s <= 500)
+    assert (out[~inside] == kinked[~inside]).all()
+    assert np.linalg.norm(out - kinked, axis=1).max() < 0.15
+    bend = lambda p: np.linalg.norm(np.diff(p, 2, axis=0), axis=1).max()
+    even = bend(curve)
+    assert bend(out) - even < 0.4 * (bend(kinked) - even)
