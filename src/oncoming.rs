@@ -22,10 +22,13 @@ const STOP_TIME: f32 = 25.0;
 const NORTH_DEPARTURES: [[f32; 3]; 2] = [[-700.0, -470.0, -410.0], [-120.0, 30.0, 180.0]];
 const SOUTH_DEPARTURES: [[f32; 3]; 2] = [[-400.0, 230.0, 420.0], [-650.0, -480.0, 200.0]];
 const WHOLE_DEPARTURES: [[f32; 3]; 2] = [[0.0, -470.0, 650.0], [-620.0, -470.0, 180.0]];
-/// Closest that the tracks may be, middle to middle, where the other train runs (m).
-const TRACKS_APART: f32 = 3.7;
+/// Still to be chosen, when these runs have a timetable.
+const FAR_DEPARTURES: [[f32; 3]; 2] = [[0.0; 3]; 2];
+const FULL_DEPARTURES: [[f32; 3]; 2] = [[0.0; 3]; 2];
 /// Which of them the first leg of the game gets: a fast meeting on the open line.
 const FIRST_DEPARTURE: usize = 1;
+/// Closest that the tracks may be, middle to middle, where the other train runs (m).
+const TRACKS_APART: f32 = 3.7;
 
 /// Where the other train is. Missing when the route has no second track.
 ///
@@ -68,6 +71,8 @@ pub fn departures(section: Section, leg: Leg) -> [f32; 3] {
         Section::North => NORTH_DEPARTURES,
         Section::South => SOUTH_DEPARTURES,
         Section::Whole => WHOLE_DEPARTURES,
+        Section::Far => FAR_DEPARTURES,
+        Section::Full => FULL_DEPARTURES,
     };
     both[usize::from(leg == Leg::Return)]
 }

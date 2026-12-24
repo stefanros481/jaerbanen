@@ -198,9 +198,7 @@ fn setup(
                 &terrain,
             );
             // Without the timetable's stations the line can still be driven freely.
-            if let Some(service) =
-                service::Service::new(&route, settings.section(), service::Leg::Outbound)
-            {
+            if let Some(service) = service::Service::first(&route, settings.section()) {
                 let at_start = train::Train {
                     head_s: service.stop().head_s,
                     speed: 0.0,
@@ -463,11 +461,8 @@ mod tests {
     #[test]
     fn every_run_starts_at_a_station_of_its_own_with_its_signals_untouched() {
         let (track, route) = route::load_route(Path::new(route::ASSET_DIR)).unwrap();
-        for (section, station) in [
-            (Section::North, 0),
-            (Section::South, 2),
-            (Section::Whole, 0),
-        ] {
+        for section in Section::offered(&route) {
+            let station = *section.stations().start();
             let service = Service::new(&route, section, Leg::Outbound).unwrap();
             let train = Train {
                 head_s: service.stop().head_s,

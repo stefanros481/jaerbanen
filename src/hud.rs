@@ -28,14 +28,23 @@ pub struct WarningText;
 #[derive(Component)]
 pub struct StationText;
 
+/// The panel with speed, levers and next stop.
+#[derive(Component)]
+pub struct DrivingPanel;
+
 const ATTRIBUTION: &str =
     "Map data (c) OpenStreetMap contributors (ODbL), terrain (c) Kartverket (CC BY 4.0)";
 /// Within this distance of a station the HUD says "At" instead of "Next".
 const AT_STATION: f32 = 60.0;
 
-/// Just below the driving panel at its tallest while the results are shown (UI pixels): eight
-/// status, two station and one warning line.
-const RESULTS_TOP: f32 = 352.0;
+/// The results stand this far above the bottom, clear of the key hint (UI pixels). With ten
+/// stops they are too high for the driving panel, which is hidden meanwhile.
+const RESULTS_BOTTOM: f32 = 64.0;
+const RESULTS_FONT: f32 = 20.0;
+/// Space around the texts of the service, across and up (UI pixels).
+const SERVICE_PADDING: Vec2 = Vec2::new(16.0, 10.0);
+/// Letters for a station in the results: "Oksnavadporten" and some room.
+const NAME_WIDTH: usize = 16;
 
 /// In the cab view the desk fills the bottom of the picture, so the key hint and the prompt are
 /// at the top, right of the driving panel (UI pixels).
@@ -132,6 +141,7 @@ pub fn spawn_hud(mut commands: Commands) {
     ));
     commands
         .spawn((
+            DrivingPanel,
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(16.0),
@@ -487,7 +497,7 @@ fn outcome_text(outcome: Outcome) -> String {
 /// Score table at the end of a leg.
 pub fn results_text(service: &Service, outcome: Option<Outcome>) -> String {
     let mut out = format!(
-        "{} - RUN COMPLETE\n\n{:<14}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
+        "{} - RUN COMPLETE\n\n{:<NAME_WIDTH$}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
         ascii_name(&service.stop().name).to_uppercase(),
         "",
         "Stop",
@@ -501,12 +511,12 @@ pub fn results_text(service: &Service, outcome: Option<Outcome>) -> String {
     for r in &service.results {
         let name = ascii_name(&r.name);
         if r.missed {
-            out += &format!("{name:<14}{:>8}{:>50}\n", "MISSED", 0);
+            out += &format!("{name:<NAME_WIDTH$}{:>8}{:>50}\n", "MISSED", 0);
             continue;
         }
         let p = &r.points;
         out += &format!(
-            "{name:<14}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
+            "{name:<NAME_WIDTH$}{:>8}{:>10}{:>8}{:>8}{:>8}{:>9}{:>7}\n",
             format!("{:+.1} m", r.error_m),
             format!("{:.0}/40", p.accuracy),
             format!("{:.0}/30", p.smoothness),
@@ -552,7 +562,7 @@ pub fn spawn_service_hud(mut commands: Commands) {
             row.spawn((
                 marker,
                 Node {
-                    padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
+                    padding: UiRect::axes(Val::Px(SERVICE_PADDING.x), Val::Px(SERVICE_PADDING.y)),
                     ..default()
                 },
                 BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
@@ -569,13 +579,14 @@ pub fn spawn_service_hud(mut commands: Commands) {
     panel(
         ServiceText::Results,
         Node {
-            top: Val::Px(RESULTS_TOP),
+            bottom: Val::Px(RESULTS_BOTTOM),
             ..default()
         },
-        20.0,
+        RESULTS_FONT,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_service_hud(
     keys: Res<ButtonInput<KeyCode>>,
     service: Option<Res<Service>>,
@@ -584,8 +595,16 @@ pub fn update_service_hud(
     conditions: Res<Conditions>,
     best: Res<BestResults>,
     mut texts: Query<(&ServiceText, &mut Text, &mut TextColor, &mut Visibility)>,
+    mut panel: Query<&mut Visibility, (With<DrivingPanel>, Without<ServiceText>)>,
 ) {
     let Some(service) = service else { return };
+    for mut visibility in &mut panel {
+        visibility.set_if_neq(if service.phase == Phase::Finished {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        });
+    }
     let wants_to_go = keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]);
     for (kind, mut text, mut color, mut visibility) in &mut texts {
         let (new, tint) = match kind {
@@ -681,7 +700,8 @@ pub fn update_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::Section;
+    use crate::service::test_util::{FAR_STATIONS, long_service};
+    use crate::service::{Section, StopResult, score};
 
     #[test]
     fn bar_fills_proportionally_and_clamps() {
@@ -944,6 +964,154 @@ mod tests {
             // No higher and no wider than without it.
             assert_eq!(with.lines().count(), text.lines().count());
             assert!(with.lines().all(|l| l.len() <= widths[0]), "{with}");
+        }
+    }
+
+    /// Width of a letter as a share of the font size: all are equally wide.
+    const LETTER: f32 = 0.6;
+    /// Height of a line as a share of the font size.
+    const LINE: f32 = 1.2;
+    /// The window as it starts (UI pixels).
+    const WINDOW: Vec2 = Vec2::new(1280.0, 720.0);
+
+    fn letters(text: &str) -> usize {
+        text.lines().map(str::len).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn results_of_ten_stops_fit_in_the_window() {
+        for leg in [Leg::Outbound, Leg::Return] {
+            let mut s = long_service(Section::Full, leg);
+            s.at = 10;
+            for (i, stop) in s.stops[1..].iter().enumerate() {
+                let missed = i == 3;
+                // As wide as the numbers get.
+                s.results.push(StopResult {
+                    name: stop.name.clone(),
+                    missed,
+                    error_m: -64.9,
+                    late: 1234.0,
+                    points: if missed {
+                        default()
+                    } else {
+                        score(0.0, Some(0.3), 0.0, 30.0)
+                    },
+                });
+            }
+            let was = Some(1000);
+            let outcome = Outcome::NewBest { was, saved: false };
+            for outcome in [None, Some(outcome), Some(Outcome::NotCounted)] {
+                let text = results_text(&s, outcome);
+                assert!(text.is_ascii(), "{text}");
+                let rows: Vec<&str> = text.lines().skip(2).take(11).collect();
+                assert!(rows.iter().all(|r| r.len() == rows[0].len()), "{text}");
+                // Every name is whole, with a gap after it.
+                for (row, stop) in rows[1..].iter().zip(&s.stops[1..]) {
+                    let name = ascii_name(&stop.name);
+                    assert!(row.starts_with(&format!("{name}  ")), "{row}");
+                }
+                assert_eq!(letters(&text), rows[0].len(), "{text}");
+                let size = Vec2::new(
+                    letters(&text) as f32 * LETTER,
+                    text.lines().count() as f32 * LINE,
+                ) * RESULTS_FONT
+                    + 2.0 * SERVICE_PADDING;
+                assert!(size.x < WINDOW.x - 32.0, "{size}");
+                // Below the key hint of the cab view as well.
+                let top = WINDOW.y - RESULTS_BOTTOM - size.y;
+                assert!(top > CAB_PROMPT_TOP, "{size}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_stations_have_names_that_the_font_can_show() {
+        let names = FAR_STATIONS.map(ascii_name);
+        let want = ["Skeiane", "Ganddal", "Oksnavadporten", "Klepp", "Bryne"];
+        assert_eq!(names, want);
+        assert!(names.iter().all(|n| n.len() < NAME_WIDTH));
+    }
+
+    #[test]
+    fn long_names_leave_room_for_the_prompt_in_the_cab() {
+        // The panel begins 16 from the left and has 12 around its text, in letters of 22.
+        let panel = |text: &str| 16.0 + 24.0 + letters(text) as f32 * LETTER * 22.0;
+        for leg in [Leg::Outbound, Leg::Return] {
+            let mut s = long_service(Section::Full, leg);
+            s.phase = Phase::Running;
+            for at in 1..=10 {
+                s.at = at;
+                let mark = s.stop().head_s;
+                let missed = Some((Notice::Missed(at - 1), 1.0));
+                for notice in [None, Some((Notice::WrongSide, 1.0)), missed] {
+                    s.notice = notice;
+                    // Short of, at and past the mark, and far away.
+                    for off in [-1500.0, -64.0, 0.0, 64.0, 99.9, 150.0] {
+                        let train = Train {
+                            head_s: mark + off,
+                            speed: 0.0,
+                        };
+                        let status = service_text(&s, &train, TimeOfDay::Day);
+                        let prompt = prompt_text(&s, &train, default(), Reverser::Forward, false).0;
+                        assert!(status.is_ascii() && prompt.is_ascii());
+                        let wide = letters(&prompt) as f32 * LETTER * 24.0;
+                        let left = WINDOW.x - 12.0 - 2.0 * SERVICE_PADDING.x - wide;
+                        assert!(panel(&status) < left, "{status}\n{prompt}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_screen_names_every_run_and_its_length() {
+        for (section, want) in [
+            (Section::North, "< STAVANGER - MARIERO, 6 min >"),
+            (Section::South, "< MARIERO - SANDNES, 10 min >"),
+            (Section::Far, "< SANDNES - BRYNE, 16 min >"),
+            (Section::Whole, "< STAVANGER - SANDNES, 16 min >"),
+            (Section::Full, "< STAVANGER - BRYNE, 33 min >"),
+        ] {
+            let s = long_service(section, Leg::Outbound);
+            let train = Train {
+                head_s: s.stop().head_s,
+                speed: 0.0,
+            };
+            let text = prompt_text(&s, &train, default(), Reverser::Forward, false).0;
+            assert!(text.starts_with(want), "{text}");
+            let best = best_text(&s, default(), &BestResults::sample(1000));
+            let max = most_points(&s);
+            let points = format!("{max} / {max} [***]");
+            assert_eq!(best, format!("Best: {points}   Return: {points}"));
+            let wide = letters(&text).max(letters(&best)) as f32 * LETTER * 24.0;
+            assert!(wide + 2.0 * SERVICE_PADDING.x < WINDOW.x, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_driving_panel_makes_room_for_the_results() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(real_service(Leg::Outbound));
+        world.insert_resource(Train {
+            head_s: 130.5,
+            speed: 0.0,
+        });
+        world.init_resource::<Controls>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<BestResults>();
+        world.init_resource::<Conditions>();
+        world.run_system_once(spawn_hud).unwrap();
+        world.run_system_once(spawn_service_hud).unwrap();
+        for (phase, want) in [
+            (Phase::Finished, Visibility::Hidden),
+            (Phase::Boarding, Visibility::Inherited),
+            (Phase::Failed, Visibility::Inherited),
+        ] {
+            world.resource_mut::<Service>().phase = phase;
+            world.run_system_once(update_service_hud).unwrap();
+            let mut panel = world.query_filtered::<&Visibility, With<DrivingPanel>>();
+            assert_eq!(*panel.single(&world).unwrap(), want, "{phase:?}");
         }
     }
 
