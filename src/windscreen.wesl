@@ -31,10 +31,21 @@ const STAY: vec2<f32> = vec2(6.0, 11.0);
 // How far a drop bends the view, as a share of the height of the picture.
 const BEND: f32 = 0.16;
 
+// Stirs all bits of a number: the last step of MurmurHash3, which is in the public domain.
+fn stir(number: u32) -> u32 {
+    var h = number;
+    h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+    return h ^ (h >> 16u);
+}
+
+// Three random numbers from 0 to 1 for a place given in whole or half steps.
 fn hash(p: vec3<f32>) -> vec3<f32> {
-    var q = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    q += dot(q, q.yxz + 33.33);
-    return fract((q.xxy + q.yxx) * q.zyx);
+    let steps = bitcast<vec3<u32>>(vec3<i32>(floor(p * 2.0)));
+    let a = stir(steps.x + stir(steps.y + stir(steps.z + 1u)));
+    let b = stir(a + 1u);
+    let c = stir(b + 1u);
+    return vec3<f32>(vec3(a, b, c) >> vec3(8u)) / 16777216.0;
 }
 
 // Time since the glass was wiped at this place.
