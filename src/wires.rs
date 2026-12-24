@@ -518,7 +518,7 @@ pub fn spawn_wires(
 mod tests {
     use super::*;
     use crate::camera::{anchor, chase_pose};
-    use crate::lineside::test_util::{JOIN, short_second_track, with_long_and_short};
+    use crate::lineside::test_util::with_real;
     use crate::mesh_data::test_util::assert_valid;
     use crate::nearby::Nearby;
     use crate::route::Features;
@@ -528,7 +528,7 @@ mod tests {
     use crate::train::{Train, head_limits};
 
     fn with_line(check: impl Fn(&Surroundings, &Avoid, &[Support])) {
-        with_long_and_short(|around, route| {
+        with_real(|around, route| {
             let avoid = place_lineside(around, route).avoid;
             let line = supports(around, &avoid);
             assert!(!line.is_empty(), "no way to place the poles");
@@ -569,20 +569,22 @@ mod tests {
 
     #[test]
     fn beyond_the_second_track_the_wires_go_on_over_ours_alone() {
-        let (track, route) = short_second_track(JOIN);
-        let second = route.second_track.as_ref().unwrap();
         with_line(|around, _, line| {
-            if around.second.unwrap().length() > second.length() + 1.0 {
-                assert!(line.iter().all(|s| s.contact[1].is_some()));
-                return;
-            }
+            let track = around.track;
+            let second = around.second.unwrap();
+            let join = track.nearest(second.position(second.length())).0;
             let both = line.iter().filter(|s| s.contact[1].is_some()).count();
             // One end, and no poles for a track that is not there.
             assert!(line[..both].iter().all(|s| s.contact[1].is_some()));
             assert!(line[both..].iter().all(|s| s.poles.len() == 1));
             assert!(line.len() > both + 80, "{both} of {}", line.len());
             let last = line[both - 1].contact[0].unwrap().0;
-            assert!((JOIN - 10.0..=JOIN).contains(&last), "{last}");
+            assert!((join - 10.0..=join).contains(&last), "{last}");
+            // All the way to Bryne, with no longer span than anywhere else.
+            assert!(track.length() > 29_600.0);
+            let ours = held(line, 0);
+            assert!(ours[ours.len() - 1].0 > track.length() - END_GAP);
+            assert!(ours.windows(2).all(|w| w[1].0 - w[0].0 < 57.0));
             for support in &line[both..] {
                 let (s, _) = support.contact[0].unwrap();
                 let away = track.position(s).xz().distance(support.poles[0].base.xz());
@@ -631,7 +633,7 @@ mod tests {
 
     #[test]
     fn real_signals_stay_in_view_past_the_poles_and_wires() {
-        with_long_and_short(|around, route| {
+        with_real(|around, route| {
             let placed = place_lineside(around, route);
             let data = wires_data(around, &supports(around, &placed.avoid));
             let mut overhead = MeshData::default();

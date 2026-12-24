@@ -17,14 +17,15 @@ use crate::train::{Livery, SpawnedVehicle, Vehicle, spawn_vehicles, train_length
 const ACCELERATION: f32 = 0.6;
 /// How long it stands at the stations between (s).
 const STOP_TIME: f32 = 25.0;
-/// When it departs, in seconds after the player's own scheduled departure. Below zero it is
-/// under way when the leg starts.
-const NORTH_DEPARTURES: [[f32; 3]; 2] = [[-700.0, -470.0, -410.0], [-120.0, 30.0, 180.0]];
-const SOUTH_DEPARTURES: [[f32; 3]; 2] = [[-400.0, 230.0, 420.0], [-650.0, -480.0, 200.0]];
-const WHOLE_DEPARTURES: [[f32; 3]; 2] = [[0.0, -470.0, 650.0], [-620.0, -470.0, 180.0]];
-/// Still to be chosen, when these runs have a timetable.
-const FAR_DEPARTURES: [[f32; 3]; 2] = [[0.0; 3]; 2];
-const FULL_DEPARTURES: [[f32; 3]; 2] = [[0.0; 3]; 2];
+/// When it departs from Skeiane, or from Stavanger while the player is on the way back, in
+/// seconds after the player's own scheduled departure. Below zero it is under way when the leg
+/// starts.
+const NORTH_DEPARTURES: [[f32; 3]; 2] = [[-795.0, -565.0, -505.0], [-120.0, 30.0, 180.0]];
+const SOUTH_DEPARTURES: [[f32; 3]; 2] = [[-495.0, 135.0, 325.0], [-650.0, -480.0, 200.0]];
+const WHOLE_DEPARTURES: [[f32; 3]; 2] = [[-95.0, -565.0, 555.0], [-620.0, -470.0, 180.0]];
+/// It stands at Skeiane, the only place it shares with the player, while the player passes.
+const FAR_DEPARTURES: [[f32; 3]; 2] = [[150.0, 300.0, 450.0], [-1000.0, -500.0, -260.0]];
+const FULL_DEPARTURES: [[f32; 3]; 2] = [[-150.0, -565.0, 555.0], [350.0, 760.0, 1400.0]];
 /// Which of them the first leg of the game gets: a fast meeting on the open line.
 const FIRST_DEPARTURE: usize = 1;
 /// Closest that the tracks may be, middle to middle, where the other train runs (m).
@@ -340,7 +341,7 @@ impl Timetable {
             Leg::Outbound => &self.runs[0],
             Leg::Return => &self.runs[1],
         };
-        let mut train = run.at(service.clock - service.stops[0].depart - self.departure);
+        let mut train = run.at(service.since(service.stops[0].depart) - self.departure);
         if !service.clock_runs() {
             train.speed = 0.0;
         }
@@ -357,13 +358,20 @@ pub struct Pinned {
 }
 
 impl Pinned {
-    /// Standing with its leading end beside the place `s` on our line.
+    /// Standing with its leading end beside the place `s` on our line, or as far that way as
+    /// there is room for it before its track joins ours.
     pub fn new(second: &Track, ours: &Track, s: f32, leg: Leg) -> Self {
         let lead = second.nearest(ours.position(s)).0;
-        let front_s = match leg {
+        let wanted = match leg {
             Leg::Outbound => lead,
             Leg::Return => lead - train_length(),
         };
+        let room = |back: &f32| stands_clear(ours, second, *back);
+        let front_s = (0..second.length() as usize)
+            .map(|back| wanted - back as f32)
+            .take_while(|front_s| *front_s > 0.0)
+            .find(room)
+            .unwrap_or(0.0);
         Self {
             oncoming: Oncoming {
                 front_s,
@@ -639,10 +647,10 @@ mod tests {
         // Where our limit changes, found from the other side.
         let low_until = route.speed_limits[0].s1;
         for run in &timetable.runs {
-            assert!((850.0..890.0).contains(&duration(run)), "{}", duration(run));
+            assert!((945.0..985.0).contains(&duration(run)), "{}", duration(run));
             let mut before = run.at(-10.0);
             let mut fastest = [0.0_f32; 2];
-            for i in 0..(900.0 / DT) as usize {
+            for i in 0..(1000.0 / DT) as usize {
                 let now = run.at(i as f32 * DT);
                 let jump = now.front_s - before.front_s - (now.speed + before.speed) / 2.0 * DT;
                 assert!(i == 0 || jump.abs() < 0.01, "{before:?} {now:?}");
@@ -675,7 +683,8 @@ mod tests {
             let stands: Vec<usize> = (0..run.pieces.len() - 1)
                 .filter(|&i| run.pieces[i].speed == 0.0 && run.pieces[i].accel == 0.0)
                 .collect();
-            assert_eq!(stands.len(), 4);
+            // At all stations up to Skeiane, but for the first and the last.
+            assert_eq!(stands.len(), 5);
             let mut times = vec![-100.0, 1500.0];
             for i in stands {
                 let stand = run.pieces[i + 1].t - run.pieces[i].t;
@@ -688,7 +697,7 @@ mod tests {
                 let fits = |&(s0, s1): &(f32, f32)| at.front_s > s0 && at.tail_s() < s1;
                 found.insert(platforms.iter().position(fits).expect("a platform"));
             }
-            assert_eq!(found.len(), 6);
+            assert_eq!(found.len(), 7);
         }
     }
 
@@ -700,7 +709,7 @@ mod tests {
             for departure in departures(Section::North, leg) {
                 timetable.departure = departure;
                 service.phase = Phase::Running;
-                service.clock = service.stops[0].depart + departure + 60.0;
+                service.clock = service.stops[0].depart + departure + 35.0;
                 let moving = timetable.at(&service);
                 assert!(moving.speed * leg.dir() < -10.0, "{moving:?}");
                 // Late, or a clock from before the leg.
@@ -722,7 +731,7 @@ mod tests {
     fn departures_vary_independently_of_the_signals() {
         use crate::signals::{Situation, Situations};
         let (_, _, mut timetable) = real();
-        assert_eq!(timetable.departure, -470.0);
+        assert_eq!(timetable.departure, -565.0);
         for leg in LEGS {
             // Seeds as they come: milliseconds, some seconds apart.
             let mut counts = [[0; 3]; 3];
@@ -847,10 +856,40 @@ mod tests {
     fn the_trains_pass_with_room_between_them_everywhere() {
         let (track, route, _) = real();
         let second = route.second_track.as_ref().unwrap();
-        let smallest = smallest_gap(&track, second, f32::INFINITY);
+        let stops = halts(&route, &track, second);
+        let reach = stops[stops.len() - 1] + train_length();
+        let smallest = smallest_gap(&track, second, reach);
         println!("smallest gap between the trains: {smallest:?}");
         // The tracks come together to 4 m in the cutting at 11.9 km.
         assert!(smallest.0 > 0.5, "{smallest:?}");
+    }
+
+    #[test]
+    fn it_never_comes_near_the_place_where_its_track_ends() {
+        let (track, route, timetable) = real();
+        let second = route.second_track.as_ref().unwrap();
+        let skeiane = route.stations.iter().find(|s| s.name == "Skeiane").unwrap();
+        let at = second.nearest(track.position(skeiane.s)).0;
+        let furthest = (timetable.runs.iter())
+            .flat_map(|run| (0..4000).map(|i| run.at(i as f32 / 4.0)))
+            .fold(0.0, |far: f32, now| far.max(now.tail_s()));
+        assert!((at..at + 200.0).contains(&furthest), "{furthest}");
+        assert!(second.length() - furthest > 200.0, "{furthest}");
+        // Nor does it for a picture, wherever it is asked to be.
+        for leg in LEGS {
+            for s in [100.0, 5000.0, 15_300.0, 15_560.0, 20_000.0, 29_600.0] {
+                let pinned = Pinned::new(second, &track, s, leg).oncoming;
+                let fits = stands_clear(&track, second, pinned.front_s);
+                assert!(fits || pinned.front_s == 0.0, "{s}: {pinned:?}");
+                let lead = match leg {
+                    Leg::Outbound => pinned.front_s,
+                    Leg::Return => pinned.tail_s(),
+                };
+                let there = track.nearest(second.position(lead)).0;
+                let asked = s < 15_000.0 && (leg == Leg::Outbound || s > 1000.0);
+                assert!(!asked || (there - s).abs() < 1.0, "{there} for {s}");
+            }
+        }
     }
 
     /// The stops of the other train beside a second track that joins ours at `join`.
@@ -909,12 +948,12 @@ mod tests {
 
     #[test]
     fn it_passes_everything_beside_the_track() {
-        use crate::lineside::test_util::with_long_and_short;
+        use crate::lineside::test_util::with_real;
         use crate::scenery::{own_platform_data, place_lineside, platform_data};
         use crate::signal_masts::masts_data;
         use crate::track_mesh::RAIL_TOP;
         use crate::wires::{CONTACT_HEIGHT, supports, wires_data};
-        with_long_and_short(|around, route| {
+        with_real(|around, route| {
             let second = around.second.unwrap();
             let reach = reach(around, route);
             // Smallest distance of any of the points from the sides of a passing vehicle.
@@ -1020,10 +1059,10 @@ mod tests {
 
     #[test]
     fn its_pantograph_is_on_the_wire() {
-        use crate::lineside::test_util::with_long_and_short;
+        use crate::lineside::test_util::with_real;
         use crate::scenery::place_lineside;
         use crate::wires::{spans, supports};
-        with_long_and_short(|around, route| {
+        with_real(|around, route| {
             let second = around.second.unwrap();
             let reach = reach(around, route);
             let line = supports(around, &place_lineside(around, route).avoid);

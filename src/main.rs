@@ -233,7 +233,7 @@ fn setup(
             (track, second)
         }
         Err(e) => {
-            warn!("could not load the Stavanger - Mariero route ({e}); using the demo loop");
+            warn!("could not load the Stavanger - Bryne route ({e}); using the demo loop");
             commands.spawn((
                 Mesh3d(meshes.add(Plane3d::default().mesh().size(3200.0, 3200.0))),
                 MeshMaterial3d(materials.add(Color::srgb(0.25, 0.4, 0.2))),

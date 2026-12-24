@@ -233,21 +233,30 @@ impl Surroundings<'_> {
 pub mod test_util {
     use super::*;
     use crate::mesh_data::MeshData;
-    use crate::route::{ASSET_DIR, Route, load_features, load_route};
+    use crate::route::{ASSET_DIR, Features, Route, load_features, load_route};
     use std::path::Path;
+    use std::sync::LazyLock;
 
-    /// Runs `check` with the committed route and everything around it.
+    /// Runs `check` with the committed route and everything around it, which is loaded once.
     pub fn with_real(check: impl Fn(&Surroundings, &Route)) {
-        let (track, route) = load_route(Path::new(ASSET_DIR)).expect("route");
-        with_route(&track, &route, check);
-    }
-
-    /// Runs `check` with the committed route, and once more with a second track that joins
-    /// ours at [`JOIN`].
-    pub fn with_long_and_short(check: impl Fn(&Surroundings, &Route)) {
-        with_real(&check);
-        let (track, route) = short_second_track(JOIN);
-        with_route(&track, &route, check);
+        static REAL: LazyLock<(Surroundings, &Route)> = LazyLock::new(|| {
+            let dir = Path::new(ASSET_DIR);
+            let (track, route) = load_route(dir).expect("route");
+            let features: &Features = Box::leak(Box::new(load_features(dir).expect("features")));
+            let route: &Route = Box::leak(Box::new(route));
+            let around = Surroundings {
+                track: Box::leak(Box::new(track)),
+                second: route.second_track.as_ref(),
+                platforms: &route.platforms,
+                other_platforms: &route.other_platforms,
+                terrain: Box::leak(Box::new(Terrain::load(dir).expect("terrain"))),
+                skyline: Box::leak(Box::new(Skyline::from_buildings(&features.buildings, 2.0))),
+                near: Box::leak(Box::new(Nearby::new(features))),
+            };
+            (around, route)
+        });
+        let (around, route) = &*REAL;
+        check(around, route);
     }
 
     /// Where the shortened second track ends, along ours: some way beyond Gausel (m).
@@ -275,23 +284,6 @@ pub mod test_util {
         route.other_platforms.retain(|p| p.s1 < second.length());
         route.second_track = Some(second);
         (track, route)
-    }
-
-    fn with_route(track: &Track, route: &Route, check: impl Fn(&Surroundings, &Route)) {
-        let dir = Path::new(ASSET_DIR);
-        let features = load_features(dir).expect("features");
-        check(
-            &Surroundings {
-                track,
-                second: route.second_track.as_ref(),
-                platforms: &route.platforms,
-                other_platforms: &route.other_platforms,
-                terrain: &Terrain::load(dir).expect("terrain"),
-                skyline: &Skyline::from_buildings(&features.buildings, 2.0),
-                near: &Nearby::new(&features),
-            },
-            route,
-        );
     }
 
     /// Asserts that `p`, part of something beside the track, is clear of the second track.

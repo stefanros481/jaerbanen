@@ -1546,9 +1546,11 @@ mod tests {
             for area in real_areas() {
                 let (p, exit) = (&area.platform, &area.exit);
                 assert!(exit.dir != 0.0, "no way out of {p:?}");
-                // Paradis and Gausel; at Sandnes the platform is above the streets.
-                let sandnes = p.s0 > 14_000.0;
-                let station = (1000.0..2000.0).contains(&p.s0) || (8700.0..9000.0).contains(&p.s0);
+                // Paradis, Gausel and Skeiane; at Sandnes the platform is above the streets.
+                let sandnes = (14_000.0..15_000.0).contains(&p.s0);
+                let station = [1000.0..2000.0, 8700.0..9000.0, 15_000.0..16_000.0]
+                    .iter()
+                    .any(|at| at.contains(&p.s0));
                 assert_eq!(exit.indoors, station || sandnes, "{exit:?}");
                 assert_eq!(exit.stairs, sandnes);
                 assert_valid(&exit_data(p, exit, around.track, around.terrain), "ramp");

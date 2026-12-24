@@ -1014,10 +1014,10 @@ mod tests {
 
     #[test]
     fn trackside_eye_is_clear_of_both_tracks_and_in_nothing() {
-        use crate::lineside::test_util::with_long_and_short;
+        use crate::lineside::test_util::with_real;
         use crate::scenery::place_lineside;
         use crate::wires::supports;
-        with_long_and_short(|around, route| {
+        with_real(|around, route| {
             let avoid = place_lineside(around, route).avoid;
             let mut poles: Vec<Vec3> = supports(around, &avoid)
                 .iter()

@@ -186,7 +186,7 @@ pub fn posts_data(around: &Surroundings, posts: &[(GradientPost, f32)]) -> Posts
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lineside::test_util::{assert_off_second_track, with_long_and_short, with_real};
+    use crate::lineside::test_util::{assert_off_second_track, with_real};
     use crate::mesh_data::test_util::assert_valid;
     use crate::nearby::Nearby;
     use crate::route::{Features, Platform};
@@ -244,7 +244,7 @@ mod tests {
     fn real_line_has_a_sensible_number_of_posts() {
         with_real(|around, _| {
             let posts = gradient_posts(around.track);
-            assert!((25..=40).contains(&posts.len()), "{}", posts.len());
+            assert!((55..=70).contains(&posts.len()), "{}", posts.len());
             for w in posts.windows(2) {
                 assert!(w[1].s - w[0].s >= MIN_STRETCH, "{w:?}");
             }
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn real_posts_stand_free_and_in_view() {
-        with_long_and_short(|around, _| {
+        with_real(|around, _| {
             let placed = around.placed_posts();
             // Two have no room, one of them on the bridge at Jåttåvågen.
             assert!(placed.len() + 2 >= gradient_posts(around.track).len());
@@ -299,9 +299,13 @@ mod tests {
     #[test]
     fn real_posts_stay_where_they_are() {
         let expected = [
-            310.2, 560.3, 770.4, 940.5, 1740.9, 1941.0, 2411.2, 2561.3, 3001.5, 4502.2, 4922.4,
-            5672.8, 6163.0, 6373.1, 6523.2, 7503.7, 8344.1, 9014.4, 9344.6, 9494.7, 9934.9,
-            10135.0, 10655.2, 11495.6, 12336.1, 12486.1, 12756.3, 12906.3, 13376.6, 13666.7,
+            310.1, 560.1, 770.2, 940.2, 1740.4, 1940.5, 2410.6, 2560.6, 3000.8, 4501.1, 4921.2,
+            5671.4, 6161.6, 6371.6, 6521.7, 7511.9, 8352.1, 9012.3, 9342.4, 9492.4, 9932.5,
+            10132.6, 10652.7, 11492.9, 12333.1, 12483.2, 12753.2, 12903.3, 13383.4, 13673.5,
+            15513.9, 15664.0, 16344.1, 16504.2, 17184.4, 17494.4, 17854.5, 18154.6, 18304.6,
+            19635.0, 19935.1, 20165.1, 20785.3, 21055.3, 21625.5, 22485.7, 22945.8, 23095.9,
+            23466.0, 23616.0, 24826.3, 25216.4, 25366.4, 25806.5, 25966.6, 27777.0, 28107.1,
+            28257.2, 28407.2, 28857.3, 29007.4,
         ];
         with_real(|around, _| {
             let placed = around.placed_posts();
@@ -309,7 +313,7 @@ mod tests {
             for ((post, lateral), s) in placed.into_iter().zip(expected) {
                 assert!((post.s - s).abs() < 0.1, "{post:?} at {s}");
                 // On the right only where there is no room on the left.
-                let right = [9014.4, 13666.7].contains(&s);
+                let right = [9012.3, 13383.4, 22485.7].contains(&s);
                 assert_eq!(lateral > 0.0, right, "{lateral} at {s}");
             }
         });

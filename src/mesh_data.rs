@@ -144,6 +144,22 @@ impl MeshData {
         mesh.with_inserted_indices(Indices::U32(self.indices))
     }
 
+    /// The triangles that have a corner within `radius` of `p`, seen from above. Only for looking
+    /// at them with [`MeshData::crosses`]: normals and the like are left out.
+    pub fn near(&self, p: Vec3, radius: f32) -> Self {
+        let mut near = Self::default();
+        for t in self.indices.chunks(3) {
+            let corners = [0, 1, 2].map(|i| self.positions[t[i] as usize]);
+            let is_near = |c: &[f32; 3]| Vec3::from_array(*c).xz().distance(p.xz()) < radius;
+            if corners.iter().any(is_near) {
+                let first = near.positions.len() as u32;
+                near.positions.extend(corners);
+                near.indices.extend([first, first + 1, first + 2]);
+            }
+        }
+        near
+    }
+
     /// Whether one of the triangles lies between `a` and `b`.
     pub fn crosses(&self, a: Vec3, b: Vec3) -> bool {
         self.indices.chunks(3).any(|t| {

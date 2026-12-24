@@ -369,6 +369,7 @@ mod tests {
 
     #[test]
     fn real_boards_stand_free_and_apart() {
+        use BoardKind::*;
         with_real(|around, route| {
             let taken = post_points(around.track, &around.placed_posts());
             let boards = placed_boards(around, &route.speed_limits, &taken);
@@ -376,9 +377,27 @@ mod tests {
             assert_eq!(
                 kinds,
                 [
-                    BoardKind::Higher(100.0),
-                    BoardKind::LowerAhead(40.0),
-                    BoardKind::LowerStarts
+                    Higher(100.0),
+                    LowerAhead(40.0),
+                    LowerStarts,
+                    Higher(130.0),
+                    LowerAhead(100.0),
+                    LowerStarts,
+                    LowerAhead(115.0),
+                    LowerStarts,
+                    Higher(130.0),
+                    Higher(130.0),
+                    LowerAhead(115.0),
+                    LowerStarts,
+                    LowerAhead(100.0),
+                    LowerStarts,
+                    Higher(130.0),
+                    Higher(125.0),
+                    LowerAhead(100.0),
+                    LowerStarts,
+                    LowerAhead(85.0),
+                    LowerStarts,
+                    Higher(125.0),
                 ]
             );
             // 40 km/h into Stavanger, from 100.
@@ -394,7 +413,9 @@ mod tests {
                 assert_eq!(m.frame.colors.len(), m.frame.positions.len());
                 assert_eq!(m.faces.colors.len(), m.faces.positions.len());
                 assert_well_placed(around, spot, board.s, &[&m.frame, &m.faces]);
-                assert_eq!(spot.side, -1.0, "not on the left: {spot:?}");
+                // Beyond the second track there is room on the right too.
+                let left = spot.side == -1.0 || spot.s > 15_600.0;
+                assert!(left, "not on the left: {spot:?}");
                 let foot = spot.view(around.track).origin;
                 assert!(taken.iter().all(|p| p.xz().distance(foot.xz()) >= SPACING));
                 // The face is on the driver's side of the back.
