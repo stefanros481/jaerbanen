@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use crate::lineside::Surroundings;
 use crate::mesh_data::MeshData;
 use crate::scenery::srgb;
+use crate::signal_masts::hides_a_signal;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
 
@@ -112,16 +113,23 @@ fn pivot(track: &Track, s: f32, lateral: f32) -> Vec3 {
 }
 
 impl Surroundings<'_> {
-    /// Where a post at `s` can stand, in metres to the right of the centreline: on the left
-    /// if possible, otherwise on the right, beyond the second track where there is one.
-    fn post_place(&self, s: f32) -> Option<f32> {
+    /// Where a post can stand, in metres to the right of the centreline: on the left if it can
+    /// be without hiding a signal, otherwise on the right, beyond the second track where there
+    /// is one. If only the left has room, it stands there all the same.
+    fn post_place(&self, post: &GradientPost) -> Option<f32> {
+        let s = post.s;
         let second = self
             .second
             .and_then(|second| second.alongside(self.track.position(s)))
             .map_or(0.0, |(_, ours)| -ours);
-        [-LATERAL, second + LATERAL]
-            .into_iter()
-            .find(|&lateral| self.is_free(s, lateral.signum(), pivot(self.track, s, lateral)))
+        let is_free =
+            |lateral: &f32| self.is_free(s, lateral.signum(), pivot(self.track, s, *lateral));
+        let left = Some(-LATERAL).filter(is_free);
+        let clear =
+            |lateral: &f32| !hides_a_signal(self, s, &posts_data(self, &[(*post, *lateral)]).frame);
+        left.filter(clear)
+            .or_else(|| Some(second + LATERAL).filter(is_free))
+            .or(left)
     }
 
     /// The posts of the line that have a place to stand, each with its distance to
@@ -129,7 +137,7 @@ impl Surroundings<'_> {
     pub fn placed_posts(&self) -> Vec<(GradientPost, f32)> {
         gradient_posts(self.track)
             .into_iter()
-            .filter_map(|post| Some((post, self.post_place(post.s)?)))
+            .filter_map(|post| Some((post, self.post_place(&post)?)))
             .collect()
     }
 }
@@ -209,6 +217,14 @@ mod tests {
             })
             .collect();
         Track::open_line(&points)
+    }
+
+    fn level(s: f32) -> GradientPost {
+        GradientPost {
+            s,
+            onward: 0.0,
+            back: 0.0,
+        }
     }
 
     #[test]
@@ -295,7 +311,7 @@ mod tests {
         });
     }
 
-    /// Signals and speed boards are placed around the posts, not the other way round.
+    /// Speed boards and signals are placed around the posts.
     #[test]
     fn real_posts_stay_where_they_are() {
         let expected = [
@@ -312,8 +328,10 @@ mod tests {
             assert_eq!(placed.len(), expected.len());
             for ((post, lateral), s) in placed.into_iter().zip(expected) {
                 assert!((post.s - s).abs() < 0.1, "{post:?} at {s}");
-                // On the right only where there is no room on the left.
-                let right = [9012.3, 13383.4, 22485.7].contains(&s);
+                // On the right only where there is no room on the left, or a signal behind.
+                let no_room = [9012.3, 13383.4, 22485.7].contains(&s);
+                let signal = [6371.6, 16504.2, 18154.6, 20165.1].contains(&s);
+                let right = no_room || signal;
                 assert_eq!(lateral > 0.0, right, "{lateral} at {s}");
             }
         });
@@ -349,10 +367,10 @@ mod tests {
             skyline: &Skyline::from_buildings(&[], 2.0),
         };
         for (s, lateral) in [(400.0, 4.5 + LATERAL), (1010.0, LATERAL), (1800.0, LATERAL)] {
-            let found = around.post_place(s).unwrap();
+            let found = around.post_place(&level(s)).unwrap();
             assert!((found - lateral).abs() < 0.05, "{found} at {s}");
         }
-        let joining = around.post_place(950.0).unwrap();
+        let joining = around.post_place(&level(950.0)).unwrap();
         assert!(
             (LATERAL + 1.0..LATERAL + 4.0).contains(&joining),
             "{joining}"
@@ -382,7 +400,7 @@ mod tests {
                 terrain: &terrain,
                 skyline: &skyline,
             };
-            around.post_place(500.0).map(f32::signum)
+            around.post_place(&level(500.0)).map(f32::signum)
         };
         assert_eq!(sides(&[]), Some(-1.0));
         assert_eq!(sides(&[platform(-1.0)]), Some(1.0));

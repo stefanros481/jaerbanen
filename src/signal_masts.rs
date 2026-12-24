@@ -186,6 +186,23 @@ fn covered(around: &Surroundings, mast: &(Mast, Spot), mesh: &MeshData) -> usize
         .count()
 }
 
+/// Whether `mesh`, which stands at `s`, hides a signal further on from some distance, wherever
+/// that signal stands on the left along `s`, where all of them belong.
+pub fn hides_a_signal(around: &Surroundings, s: f32, mesh: &MeshData) -> bool {
+    let ahead = |m: &Mast| (0.0..COVER_RANGE).contains(&((m.s - s) * m.dir));
+    masts().into_iter().filter(ahead).any(|m| {
+        LATERALS.into_iter().all(|lateral| {
+            let spot = Spot {
+                s: m.s,
+                side: -1.0,
+                dir: m.dir,
+                lateral,
+            };
+            covered(around, &(m, spot), mesh) > 0
+        })
+    })
+}
+
 /// The masts that have a place to stand, clear of what already stands at `taken`, and where
 /// they are covered as little as possible by that, `fixed`, and by each other. In the order
 /// of [`masts`].
@@ -425,8 +442,9 @@ mod tests {
     use crate::mesh_data::test_util::assert_valid;
     use crate::route::Route;
     use crate::scenery::place_lineside;
-    use crate::service::Leg;
+    use crate::service::{Leg, Section, Service};
     use crate::speed_boards::{board_points, placed_boards};
+    use crate::train::train_length;
     use std::time::Duration;
 
     #[test]
@@ -507,14 +525,12 @@ mod tests {
 
     /// Distances of [`SIGHT`] from which a mast is hidden by trees, a hill or the corner of a
     /// house, by nominal place. All others are seen from every distance.
-    const HIDDEN: [(f32, &[f32]); 7] = [
+    const HIDDEN: [(f32, &[f32]); 6] = [
         (620.0, &[200.0, 250.0, 300.0]),
         (3520.0, &[300.0]),
         (2015.0, &[300.0]),
         // Behind the corner of a house.
         (9280.0, &[300.0]),
-        // Behind a gradient post for a moment, when the driver has seen it for long.
-        (6400.0, &[50.0]),
         // Behind trees or a bank.
         (25_820.0, &[300.0]),
         (28_300.0, &[300.0]),
@@ -573,6 +589,35 @@ mod tests {
                         })
                         .collect();
                     assert!(hidden.len() <= 5, "{lamp:?} hidden at {hidden:?} m");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_departure_signal_is_seen_from_the_stop_before_it() {
+        with_real(|around, route| {
+            let (_, fixed, placed) = place_all(around, route);
+            for leg in [Leg::Outbound, Leg::Return] {
+                let stops = Service::new(route, Section::Full, leg).unwrap().stops;
+                // The last stop is where the leg ends.
+                for stop in &stops[..stops.len() - 1] {
+                    let front = match leg {
+                        Leg::Outbound => stop.head_s,
+                        Leg::Return => stop.head_s - train_length(),
+                    };
+                    let ahead = |(m, _): &&(Mast, Spot)| {
+                        m.main.is_some() && m.dir == leg.dir() && (m.s - front) * m.dir > 0.0
+                    };
+                    let next = (placed.iter().filter(ahead))
+                        .min_by(|a, b| (a.0.s - front).abs().total_cmp(&(b.0.s - front).abs()))
+                        .unwrap();
+                    let view = next.1.view(around.track);
+                    for (lamp, height) in next.0.lamps() {
+                        let target = lens_transform(&view, height).translation;
+                        let hidden = fixed.crosses(around.eye(front), target);
+                        assert!(!hidden, "{lamp:?} from {}", stop.name);
+                    }
                 }
             }
         });
