@@ -1,7 +1,7 @@
 # Plan: Train Simulator, Milestone 1 (track + keyboard-controlled train)
 
 ## Context
-Build a high-resolution train simulator on a MacBook Air M4 without Blender or Unreal. Decisions: **Rust + Bevy** (native Metal via wgpu), **procedural geometry in code** (no external modelling tools), **simple arcade physics** for the first milestone. Project dir `/Users/stefan/code/personal/first_game` is empty (only `docs/`), not a git repo, and Rust is not installed.
+Build a high-resolution train simulator on a MacBook Air M4 without Blender or Unreal. Decisions: **Rust + Bevy** (native Metal via wgpu), **procedural geometry in code** (no external modelling tools), **simple arcade physics** for the first milestone. Project dir `first_game` is empty (only `docs/`), not a git repo, and Rust is not installed.
 
 Milestone goal: a simple rail line (curved loop) with a locomotive + carriages you drive with the keyboard, chase camera, PBR lighting, HUD showing speed.
 
