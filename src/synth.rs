@@ -331,6 +331,11 @@ pub fn chime() -> Vec<f32> {
     bells(1.6, &[(0.0, 783.99), (0.4, 622.25)])
 }
 
+/// Three notes before an announcement.
+pub fn gong() -> Vec<f32> {
+    bells(1.5, &[(0.0, 659.26), (0.28, 493.88), (0.56, 739.99)])
+}
+
 /// Doors reaching the end of their travel.
 pub fn door() -> Vec<f32> {
     let mut out = vec![0.0; samples(0.45)];
@@ -427,6 +432,7 @@ pub fn all() -> Vec<(String, Vec<f32>, bool)> {
         ("slip", slip(), true),
         ("release", release(), false),
         ("chime", chime(), false),
+        ("gong", gong(), false),
         ("door", door(), false),
         ("horn", horn(), false),
         ("buffer", buffer(), false),

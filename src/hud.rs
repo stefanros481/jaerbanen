@@ -284,7 +284,7 @@ pub fn with_slip((text, color): (String, Color), slips: bool) -> (String, Color)
 
 /// Spells Norwegian letters the bundled font lacks in ASCII (e.g. "Jattavagen").
 /// Leaves out "sentrum", which no other station needs to be told apart by.
-fn ascii_name(name: &str) -> String {
+pub fn ascii_name(name: &str) -> String {
     name.trim_end_matches(" sentrum")
         .chars()
         .map(|c| match c {

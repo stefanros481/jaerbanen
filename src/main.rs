@@ -1,3 +1,4 @@
+mod announcements;
 mod best;
 mod buildings;
 mod cab;

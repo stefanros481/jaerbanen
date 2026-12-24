@@ -1,8 +1,10 @@
-//! Plays the generated sounds. Loops run all the time and only change volume and pitch with
+//! Plays the generated sounds, and the voice of the announcements. Loops run all the time and only change volume and pitch with
 //! the state of the train; one-shots are started by events. What is heard is decided in pure
 //! functions (`loop_mix`, `other_mix`, `Meeting`, `events`); `docs/plan-sound.md` has the reasoning.
 
+use std::collections::HashMap;
 use std::num::NonZero;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -10,6 +12,7 @@ use std::time::Duration;
 use bevy::audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source, Volume};
 use bevy::prelude::*;
 
+use crate::announcements::{self, Message, Order, Speaker};
 use crate::camera::{CameraRig, CameraView, damp_factor, update_camera};
 use crate::conditions::{Conditions, Weather};
 use crate::controls::Controls;
@@ -17,7 +20,7 @@ use crate::oncoming::{self, Oncoming};
 use crate::pause;
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser, V_MAX, curve_speed_limit};
 use crate::route::Route;
-use crate::service::{Phase, Service, is_speeding};
+use crate::service::{Phase, Service, is_speeding, stop_points};
 use crate::settings::{Menu, Settings};
 use crate::signals::{DistantAspect, Signals};
 use crate::synth::{self, SAMPLE_RATE};
@@ -52,6 +55,10 @@ const HORN: f32 = 0.50;
 const BUFFER: f32 = 0.90;
 const CAUTION: f32 = 0.22;
 const SPEEDING: f32 = 0.16;
+/// The announcements.
+const VOICE: f32 = 0.50;
+/// What is left of our own loops while the voice speaks.
+const UNDER_VOICE: f32 = 0.5;
 /// The other train's motor and rolling, relative to our own.
 const OTHER: f32 = 0.9;
 /// Air between two trains that meet at `RUSH_SPEED`, and how much of it as the rear passes.
@@ -559,6 +566,14 @@ struct SoundSettings {
     cutoff: Shared,
 }
 
+/// The clips of the announcements, with their lengths (s).
+#[derive(Resource, Default)]
+struct Voices(HashMap<Message, (Handle<Clip>, f32)>);
+
+/// Marks the announcement that is being spoken.
+#[derive(Component)]
+struct Speech;
+
 /// Marks the horn while it sounds, so that it is not started twice.
 #[derive(Component)]
 struct Horn;
@@ -569,7 +584,10 @@ pub fn plugin(app: &mut App) {
         return;
     }
     app.add_audio_source::<Clip>()
+        .init_resource::<Voices>()
         .add_systems(Startup, setup_sound)
+        // The route is there after the start.
+        .add_systems(PostStartup, load_voices.run_if(resource_exists::<Route>))
         .add_systems(
             Update,
             update_sound.after(update_camera).run_if(pause::is_running),
@@ -643,7 +661,26 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
     commands.insert_resource(SoundSettings { on: true, cutoff });
 }
 
-#[allow(clippy::too_many_arguments)]
+fn load_voices(route: Res<Route>, mut clips: ResMut<Assets<Clip>>, mut voices: ResMut<Voices>) {
+    let stations: Vec<String> = stop_points(&route).into_iter().map(|s| s.name).collect();
+    let (found, trouble) = announcements::load(Path::new(announcements::DIR), &stations);
+    if !trouble.is_empty() {
+        warn!("some announcements are missing: {}", trouble.join(", "));
+    }
+    for (message, samples) in found {
+        let length = samples.len() as f32 / SAMPLE_RATE as f32;
+        // Loudspeakers inside the train keep their treble there.
+        let clip = clips.add(Clip {
+            samples: samples.into(),
+            looped: false,
+            cutoff: Shared::new(OPEN_CUTOFF),
+            pitch: Shared::new(1.0),
+        });
+        voices.0.insert(message, (clip, length));
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_sound(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -653,14 +690,14 @@ fn update_sound(
     (service, route, choices): (Option<Res<Service>>, Option<Res<Route>>, Res<Settings>),
     (signals, conditions, wipers): (Res<Signals>, Res<Conditions>, Res<Wipers>),
     (rig, other, menu): (Res<CameraRig>, Option<Res<Oncoming>>, Res<Menu>),
-    shots: Res<Shots>,
+    (shots, voices): (Res<Shots>, Res<Voices>),
     mut settings: ResMut<SoundSettings>,
     camera: Single<&Transform, With<Camera3d>>,
     vehicles: Query<&Transform, With<Vehicle>>,
     mut loops: Query<(&mut SoundLoop, Option<&mut AudioSink>)>,
     horns: Query<(), With<Horn>>,
-    mut before: Local<Option<Before>>,
-    mut meeting: Local<Meeting>,
+    mut speech: Query<(Entity, Option<&mut AudioSink>), (With<Speech>, Without<SoundLoop>)>,
+    (mut before, mut meeting, mut speaker): (Local<Option<Before>>, Local<Meeting>, Local<Speaker>),
 ) {
     // The settings are heard at once, but have the keys to themselves.
     let pressed = |key| !menu.took_keys && keys.just_pressed(key);
@@ -740,20 +777,31 @@ fn update_sound(
     } else {
         *meeting = Meeting::default();
     }
+    let order = service
+        .as_ref()
+        .and_then(|s| speaker.update(s, time.delta_secs(), |m| voices.0.get(&m).map(|v| v.1)));
+    let voice = VOICE * if in_cab { 1.0 } else { WARNING_OUTSIDE };
+    let (under, room) = if speaker.needs_room() {
+        (UNDER_VOICE, voice)
+    } else {
+        (1.0, 0.0)
+    };
     let own: f32 = LOOPS.iter().map(|&k| loop_mix(k, &heard).volume).sum();
+    // What is taken already, for the sounds that only fill what is left.
+    let taken = own * place * under + room;
     let others = passing.map_or(0.0, |h| {
         OTHER_LOOPS.iter().map(|&k| other_mix(k, &h).volume).sum()
     });
     let wiper = if in_cab {
-        wiper_volume(own * place, wipers.pace())
+        wiper_volume(taken, wipers.pace())
     } else {
         0.0
     };
     let rain = match conditions.weather {
-        Weather::Rain => rain_volume(own * place + wiper, in_cab),
+        Weather::Rain => rain_volume(taken + wiper, in_cab),
         _ => 0.0,
     };
-    let other_gain = master * room_for_other(own * place + wiper + rain, others);
+    let other_gain = master * room_for_other(taken + wiper + rain, others);
 
     let ease = damp_factor(EASE_RATE, time.delta_secs());
     let mut has_output = false;
@@ -769,7 +817,7 @@ fn update_sound(
             };
             (mix, master)
         } else if !sound.other {
-            (loop_mix(sound.kind, &heard), gain)
+            (loop_mix(sound.kind, &heard), gain * under)
         } else if let Some(passing) = &passing {
             (other_mix(sound.kind, passing), other_gain)
         } else {
@@ -801,6 +849,24 @@ fn update_sound(
         speeding: over.then(|| sped.map_or(0.0, |t| t + time.delta_secs())),
     };
     let last = before.replace(now).unwrap_or(now);
+    // Unlike the short sounds, the voice follows the volume while it speaks.
+    for (entity, sink) in &mut speech {
+        if order.is_some() {
+            commands.entity(entity).despawn();
+        } else if let Some(mut sink) = sink {
+            sink.set_volume(Volume::Linear(voice * master));
+        }
+    }
+    if let Some(Order::Start(message)) = order
+        && has_output
+        && let Some((clip, _)) = voices.0.get(&message)
+    {
+        commands.spawn((
+            Speech,
+            AudioPlayer(clip.clone()),
+            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(voice * master)),
+        ));
+    }
     // Without a sound device one-shots would never finish, and pile up.
     if !has_output || master == 0.0 {
         return;
@@ -980,6 +1046,13 @@ mod tests {
             }
         }
         assert!(room_for_other(worst, other) > 0.0);
+        // The voice turns the train down, and the rest fills what is left, also with the horn.
+        let taken = worst * UNDER_VOICE + VOICE;
+        let wiper = wiper_volume(taken, 1.0);
+        let rain = rain_volume(taken + wiper, true);
+        let all = taken + wiper + rain;
+        let peak = synth::PEAK * MASTER * (all + other * room_for_other(all, other) + HORN);
+        assert!(peak <= 1.0001, "{peak} with the voice");
     }
 
     const OURS: f32 = 90.0 / 3.6;
@@ -1187,6 +1260,7 @@ mod tests {
             .insert_resource(track)
             .insert_resource(route)
             .insert_resource(train_at(2000.0, OURS))
+            .init_resource::<Voices>()
             .add_systems(Startup, setup_sound)
             .add_systems(Update, update_sound);
         app.world_mut()
@@ -1285,6 +1359,38 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .clear();
         assert!(volume(&mut app) < 1e-4);
+    }
+
+    #[test]
+    fn the_train_is_quieter_while_the_voice_speaks() {
+        let mut app = quiet_app();
+        let loud = settled(&mut app, false);
+        let mut service = Service::new(
+            app.world().resource::<Route>(),
+            crate::service::Section::Whole,
+            crate::service::Leg::Outbound,
+        )
+        .unwrap();
+        // Under way, so that the brakes are off.
+        service.phase = Phase::Running;
+        app.insert_resource(service);
+        let next = Message::Next {
+            station: 1,
+            last: false,
+        };
+        let voices = HashMap::from([(next, (Handle::default(), 2.0))]);
+        app.insert_resource(Voices(voices));
+        assert_eq!(settled(&mut app, false), loud);
+        app.world_mut().resource_mut::<Service>().at = 1;
+        // Announced after 3 s, for 2 s.
+        settled(&mut app, false);
+        for (now, before) in settled(&mut app, false).iter().zip(&loud) {
+            assert!((now - before * UNDER_VOICE).abs() < 1e-3);
+        }
+        settled(&mut app, false);
+        for (now, before) in settled(&mut app, false).iter().zip(&loud) {
+            assert!((now - before).abs() < 1e-3);
+        }
     }
 
     #[test]

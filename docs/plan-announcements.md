@@ -108,3 +108,10 @@ On a new branch `feat/announcements` from `main`. Each leaves the game playable,
 
 ## Not included
 Announcements on approach or about which side to leave on, delays, English, messages on the platforms, and a separate volume for the voice.
+
+## Built so far: results and what differs from the plan
+- **The clips exist only on the machine that built them.** `assets/announcements/.gitignore` keeps them, and the file with the credits, out of git until the open point is settled. Without them the game is silent and logs one warning.
+- **The voice does not give way to the horn.** The train's own loops are halved while it speaks, and rain, wiper and the other train fill only what is left, so there is room for both.
+- **The volume follows the settings and M** in mid-sentence.
+- **Lengths:** the doors take 0.9 s to announce, and a station 1.3 to 1.8 s after a gong of 1.5 s.
+- **Not checked:** how the voice, the names and the gong sound, and pausing in mid-sentence.
