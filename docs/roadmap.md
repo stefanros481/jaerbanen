@@ -5,9 +5,8 @@ What comes next. When a feature is finished it moves to "Done" in its last commi
 **Priority:** *high* makes the present game clearly better without much new groundwork, *medium* is worth doing but is larger or waits for something else, and *low* is large, for few players, or decoration.
 
 ## Next, in order
-1. **Station announcements** for the next station and closing doors. *High.* Left out of [sound](plan-sound.md) and [passengers](plan-passengers.md).
-2. **Freight train on the other track,** with its own models and sound. *High*, as hauling freight builds on it. Left out of [the oncoming train](plan-oncoming-train.md).
-3. **Longer line past Sandnes,** to Skeiane and further south. *Medium.* Left out of [the longer line](plan-longer-line.md).
+1. **Freight train on the other track,** with its own models and sound. *High*, as hauling freight builds on it. Left out of [the oncoming train](plan-oncoming-train.md).
+2. **Longer line past Sandnes,** to Skeiane and further south. *Medium.* Left out of [the longer line](plan-longer-line.md).
 
 ## Later, by priority
 ### High
