@@ -78,19 +78,20 @@ pub struct Pole {
     holds: Vec<Vec3>,
 }
 
-impl Pole {
-    fn is_left_of(&self, track: &Track) -> bool {
-        let (_, lateral) = track.nearest(self.base);
-        lateral < 0.0
-    }
-}
-
 /// The poles at one place along the line.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Support {
     pub poles: Vec<Pole>,
     /// Distance along each track and the place of its contact wire: ours, the second one.
     pub contact: [Option<(f32, Vec3)>; 2],
+}
+
+impl Support {
+    /// Whether a pole stands on the left of ours.
+    fn is_on_the_left(&self, ours: &Track) -> bool {
+        let right = self.contact[0].map(|(s, _)| ours.right(s));
+        right.is_some_and(|right| self.poles.iter().any(|p| p.out.dot(right) < 0.0))
+    }
 }
 
 /// Furthest from the end of a track that its wire may end (m).
@@ -119,13 +120,15 @@ fn wire_at(track: &Track, a: Vec3, b: Vec3, s: f32) -> (f32, f32) {
     let (centre, along) = (track.position(s), track.tangent(s));
     let u = (centre - a).dot(along) / (b - a).dot(along);
     let p = a + (b - a) * u - centre;
-    (p.dot(track.right(s)), p.y - RAIL_TOP)
+    let right = along.cross(Vec3::Y).normalize_or_zero();
+    (p.dot(right), p.y - RAIL_TOP)
 }
 
 /// Whether a wire between two supports stays over the track.
 fn follows(track: &Track, (s0, a): (f32, Vec3), (s1, b): (f32, Vec3)) -> bool {
     let n = ((s1 - s0) / 5.0).ceil().max(1.0) as usize;
-    (0..=n).all(|i| {
+    // In the middle it is furthest off, so that one mostly settles it.
+    std::iter::once(n / 2).chain(0..=n).all(|i| {
         let s = s0 + (s1 - s0) * i as f32 / n as f32;
         let (out, up) = wire_at(track, a, b, s);
         out.abs() <= MAX_OFFSET && (up - CONTACT_HEIGHT).abs() < 0.15
@@ -188,9 +191,35 @@ fn is_clear(around: &Surroundings, avoid: &Avoid, p: Vec3, on_bridge: bool) -> b
         && covers(avoid, p) <= MAX_SIGHTS
 }
 
-/// The poles at `s` along the outer one of the tracks, if there is room for them.
-fn support(around: &Surroundings, avoid: &Avoid, s: f32, sign: f32) -> Option<Support> {
-    let pole_at = |track: &Track, s: f32, side: f32, holds: Vec<Vec3>| {
+/// Where a support may stand: at a distance along the second track, with what is beside it on
+/// ours, or along ours where that is the only one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Place {
+    Second(f32),
+    Ours(f32),
+}
+
+/// A place every metre, along the outer one of the tracks. Where the second track ends before
+/// ours, they go on along ours.
+fn places(around: &Surroundings) -> Vec<Place> {
+    let ours = around.track.length();
+    let metres = |length: f32| (0..=(length - 1.0) as usize).map(|s| s as f32);
+    let Some(second) = around.second else {
+        return metres(ours).map(Place::Ours).collect();
+    };
+    let mut places: Vec<Place> = metres(second.length()).map(Place::Second).collect();
+    let beside = |s: f32| around.track.nearest(second.position(s)).0;
+    if ours - beside(second.length()) > END_GAP {
+        let from = beside((places.len() - 1) as f32);
+        let on = (1..).map(|i| from + i as f32);
+        places.extend(on.take_while(|s| *s <= ours - 1.0).map(Place::Ours));
+    }
+    places
+}
+
+/// The poles at a place, if there is room for them, for a stagger to either side.
+fn support(around: &Surroundings, avoid: &Avoid, place: Place) -> Option<[Support; 2]> {
+    let pole_at = |track: &Track, s: f32, side: f32| {
         let (centre, out) = (track.position(s), track.right(s) * side);
         let base = centre + out * POLE_LATERAL + Vec3::Y * RAIL_TOP;
         let below = |p: Vec3| centre.y - around.terrain.height_at(p.x, p.z);
@@ -199,41 +228,45 @@ fn support(around: &Surroundings, avoid: &Avoid, s: f32, sign: f32) -> Option<Su
             base,
             out,
             on_bridge,
-            holds,
+            holds: Vec::new(),
         })
     };
-    let pole = |track: &Track, s: f32, holds| pole_at(track, s, 1.0, holds);
-    let Some(second) = around.second else {
-        let ours = contact(around.track, s, sign);
-        return Some(Support {
-            poles: vec![pole(around.track, s, vec![ours.1])?],
-            contact: [Some(ours), None],
-        });
+    let pole = |track: &Track, s: f32| pole_at(track, s, 1.0);
+    // Distances along ours and the second track, and the poles with the wires on each.
+    let (at, poles) = match (place, around.second) {
+        (Place::Second(s), Some(second)) => {
+            let (s1, apart) = around.track.nearest(second.position(s));
+            if s1 <= 0.0 {
+                // The second track is longer than ours at Stavanger.
+                ([None, Some(s)], vec![(pole(second, s)?, vec![1])])
+            } else if apart > SHARED_POLES {
+                let poles = [
+                    (pole(around.track, s1)?, vec![0]),
+                    (pole(second, s)?, vec![1]),
+                ];
+                ([Some(s1), Some(s)], poles.into())
+            } else {
+                let shared = pole(second, s).or_else(|| pole_at(around.track, s1, -1.0))?;
+                ([Some(s1), Some(s)], vec![(shared, vec![1, 0])])
+            }
+        }
+        (Place::Second(s) | Place::Ours(s), _) => {
+            let pole = pole(around.track, s).or_else(|| pole_at(around.track, s, -1.0))?;
+            ([Some(s), None], vec![(pole, vec![0])])
+        }
     };
-    let theirs = contact(second, s, sign);
-    let (s1, apart) = around.track.nearest(second.position(s));
-    // The second track is longer than ours at Stavanger.
-    if s1 <= 0.0 {
-        return Some(Support {
-            poles: vec![pole(second, s, vec![theirs.1])?],
-            contact: [None, Some(theirs)],
-        });
-    }
-    let ours = contact(around.track, s1, sign);
-    let poles = if apart > SHARED_POLES {
-        vec![
-            pole(around.track, s1, vec![ours.1])?,
-            pole(second, s, vec![theirs.1])?,
-        ]
-    } else {
-        let holds = vec![theirs.1, ours.1];
-        let right = pole(second, s, holds.clone());
-        vec![right.or_else(|| pole_at(around.track, s1, -1.0, holds))?]
-    };
-    Some(Support {
-        poles,
-        contact: [Some(ours), Some(theirs)],
-    })
+    let tracks = [Some(around.track), around.second];
+    Some([1.0, -1.0].map(|sign| {
+        let contact = [0, 1].map(|k| Some(contact(tracks[k]?, at[k]?, sign)));
+        let hang = |(pole, wires): &(Pole, Vec<usize>)| Pole {
+            holds: wires.iter().filter_map(|&k| Some(contact[k]?.1)).collect(),
+            ..pole.clone()
+        };
+        Support {
+            poles: poles.iter().map(hang).collect(),
+            contact,
+        }
+    }))
 }
 
 /// Whether the wires can run from one support to the next.
@@ -243,7 +276,8 @@ fn connects(around: &Surroundings, a: &Support, b: &Support) -> bool {
         (Some(track), Some(from), Some(to)) => to.0 > from.0 && follows(track, from, to),
         // Our wire starts here.
         (_, None, Some(to)) => to.0 <= END_GAP,
-        (_, Some(_), None) => false,
+        // The second track runs into ours here.
+        (Some(track), Some(from), None) => from.0 >= track.length() - END_GAP,
         _ => true,
     })
 }
@@ -251,22 +285,25 @@ fn connects(around: &Surroundings, a: &Support, b: &Support) -> bool {
 /// The supports of the whole line, as few as possible: never more than [`MAX_SPAN`] apart, and
 /// closer in curves. Empty if there is no way to do it.
 pub fn supports(around: &Surroundings, avoid: &Avoid) -> Vec<Support> {
-    let outer = around.second.unwrap_or(around.track);
-    let last = (outer.length() - 1.0) as usize;
-    // Places every metre, each for a stagger to either side.
-    let places: Vec<[Option<Support>; 2]> = (0..=last)
-        .map(|s| [1.0, -1.0].map(|sign| support(around, avoid, s as f32, sign)))
+    let along = places(around);
+    let places: Vec<Option<[Support; 2]>> = (along.iter())
+        .map(|&place| support(around, avoid, place))
         .collect();
+    // What the poles at each place cost, whichever way the stagger is.
+    let price = |here: &[Support; 2]| {
+        let poles = &here[0].poles;
+        let sights: usize = poles.iter().map(|p| covers(avoid, p.base)).sum();
+        let left = here[0].is_on_the_left(around.track);
+        1.0 + SIGHT_COST * sights as f32 + LEFT_COST * f32::from(left)
+    };
     // Cheapest way to each place, and where it comes from.
     let mut best = vec![[(f32::INFINITY, 0); 2]; places.len()];
     for s in 0..places.len() {
-        for k in 0..2 {
-            let Some(here) = &places[s][k] else {
-                continue;
-            };
-            let sights: usize = here.poles.iter().map(|p| covers(avoid, p.base)).sum();
-            let left = here.poles.iter().any(|p| p.is_left_of(around.track));
-            let price = 1.0 + SIGHT_COST * sights as f32 + LEFT_COST * f32::from(left);
+        let Some(both) = &places[s] else {
+            continue;
+        };
+        let price = price(both);
+        for (k, here) in both.iter().enumerate() {
             if s <= END_GAP as usize {
                 best[s][k].0 = 0.0;
             }
@@ -275,16 +312,22 @@ pub fn supports(around: &Surroundings, avoid: &Avoid) -> Vec<Support> {
                 let short = 1.0 - (s - from) as f32 / MAX_SPAN as f32;
                 let cost = best[from][1 - k].0 + price + short * short;
                 if cost < best[s][k].0
-                    && let Some(there) = &places[from][1 - k]
-                    && connects(around, there, here)
+                    && let Some(there) = &places[from]
+                    && connects(around, &there[1 - k], here)
                 {
                     best[s][k] = (cost, from);
                 }
             }
         }
     }
-    let near_end = (outer.length() - END_GAP).ceil() as usize;
-    let ends = (near_end..places.len())
+    // Where the second track has ended, only the places along ours are at the end.
+    let joined = matches!(along.last(), Some(Place::Ours(_)));
+    let at_end = |s: &usize| match (along[*s], around.second) {
+        (Place::Second(s), Some(second)) => !joined && s >= second.length() - END_GAP,
+        (Place::Second(s) | Place::Ours(s), _) => s >= around.track.length() - END_GAP,
+    };
+    let ends = (0..places.len())
+        .filter(at_end)
         .flat_map(|s| [(s, 0), (s, 1)])
         .filter(|&(s, k)| best[s][k].0.is_finite());
     let Some((mut s, mut k)) = ends.min_by(|a, b| best[a.0][a.1].0.total_cmp(&best[b.0][b.1].0))
@@ -293,7 +336,7 @@ pub fn supports(around: &Surroundings, avoid: &Avoid) -> Vec<Support> {
     };
     let mut line = Vec::new();
     loop {
-        line.extend(places[s][k].clone());
+        line.extend(places[s].as_ref().map(|both| both[k].clone()));
         if best[s][k].0 == 0.0 {
             break;
         }
@@ -475,7 +518,7 @@ pub fn spawn_wires(
 mod tests {
     use super::*;
     use crate::camera::{anchor, chase_pose};
-    use crate::lineside::test_util::with_real;
+    use crate::lineside::test_util::{JOIN, short_second_track, with_long_and_short};
     use crate::mesh_data::test_util::assert_valid;
     use crate::nearby::Nearby;
     use crate::route::Features;
@@ -485,7 +528,7 @@ mod tests {
     use crate::train::{Train, head_limits};
 
     fn with_line(check: impl Fn(&Surroundings, &Avoid, &[Support])) {
-        with_real(|around, route| {
+        with_long_and_short(|around, route| {
             let avoid = place_lineside(around, route).avoid;
             let line = supports(around, &avoid);
             assert!(!line.is_empty(), "no way to place the poles");
@@ -520,6 +563,30 @@ mod tests {
                     }
                 }
                 assert!(widest > STAGGER * 0.9, "no stagger: {widest}");
+            }
+        });
+    }
+
+    #[test]
+    fn beyond_the_second_track_the_wires_go_on_over_ours_alone() {
+        let (track, route) = short_second_track(JOIN);
+        let second = route.second_track.as_ref().unwrap();
+        with_line(|around, _, line| {
+            if around.second.unwrap().length() > second.length() + 1.0 {
+                assert!(line.iter().all(|s| s.contact[1].is_some()));
+                return;
+            }
+            let both = line.iter().filter(|s| s.contact[1].is_some()).count();
+            // One end, and no poles for a track that is not there.
+            assert!(line[..both].iter().all(|s| s.contact[1].is_some()));
+            assert!(line[both..].iter().all(|s| s.poles.len() == 1));
+            assert!(line.len() > both + 80, "{both} of {}", line.len());
+            let last = line[both - 1].contact[0].unwrap().0;
+            assert!((JOIN - 10.0..=JOIN).contains(&last), "{last}");
+            for support in &line[both..] {
+                let (s, _) = support.contact[0].unwrap();
+                let away = track.position(s).xz().distance(support.poles[0].base.xz());
+                assert!((away - POLE_LATERAL).abs() < 0.01, "{away} m at {s}");
             }
         });
     }
@@ -564,7 +631,7 @@ mod tests {
 
     #[test]
     fn real_signals_stay_in_view_past_the_poles_and_wires() {
-        with_real(|around, route| {
+        with_long_and_short(|around, route| {
             let placed = place_lineside(around, route);
             let data = wires_data(around, &supports(around, &placed.avoid));
             let mut overhead = MeshData::default();

@@ -414,7 +414,7 @@ mod tests {
     use super::*;
     use crate::gradient_posts::post_points;
     use crate::lineside::SPACING;
-    use crate::lineside::test_util::{assert_well_placed, with_real};
+    use crate::lineside::test_util::{assert_well_placed, with_long_and_short, with_real};
     use crate::mesh_data::test_util::assert_valid;
     use crate::route::Route;
     use crate::scenery::place_lineside;
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn real_masts_stand_free_and_face_their_driver() {
-        with_real(|around, route| {
+        with_long_and_short(|around, route| {
             let (taken, _, placed) = place_all(around, route);
             assert_eq!(placed.len(), masts().len());
             for (mast, spot) in &placed {
