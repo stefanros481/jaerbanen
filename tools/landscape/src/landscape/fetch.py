@@ -64,7 +64,7 @@ def _wcs_tile(e0: float, n0: float, size_m: float, px: int) -> np.ndarray:
         if not r.headers.get("content-type", "").startswith("image/tiff"):
             raise RuntimeError(f"WCS returned {r.headers.get('content-type')}: {r.text[:300]}")
         path.write_bytes(r.content)
-    with rasterio.open(path) as src:
+    with rasterio.open(path, driver="GTiff") as src:
         a = src.read(1).astype(np.float32)
         if src.nodata is not None:
             a[a == src.nodata] = np.nan
