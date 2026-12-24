@@ -23,6 +23,8 @@
 //! `TRAIN_SIM_TIME` (`day`, `dusk`, `night`) and `TRAIN_SIM_WEATHER` (`clear`, `rain`, `fog`)
 //! set the conditions.
 //!
+//! `TRAIN_SIM_WIPERS` (`off`, `slow`, `fast`) switches the wiper on the windscreen.
+//!
 //! `TRAIN_SIM_STATE=start` shows the choice of run before the start, and `paused` a pause under
 //! way. `TRAIN_SIM_BEST=431` makes this the best result of every run; none is read or saved.
 //!
@@ -54,6 +56,7 @@ use crate::signal_masts::ForcedAspect;
 use crate::signals::{DistantAspect, MainAspect, Signals, Situation, varying};
 use crate::track::Track;
 use crate::train::Train;
+use crate::wipers::{Setting, Wipers};
 
 /// Frames to let the scene settle (assets uploaded, camera caught up) before capturing.
 const SETTLE_FRAMES: u32 = 120;
@@ -197,6 +200,9 @@ pub fn plugin(app: &mut App) {
         env("TRAIN_SIM_TIME").as_deref(),
         env("TRAIN_SIM_WEATHER").as_deref(),
     ));
+    if let Some(setting) = env("TRAIN_SIM_WIPERS").and_then(|v| Setting::parse(&v)) {
+        app.insert_resource(Wipers::switched(setting));
+    }
     if let Some(points) = env("TRAIN_SIM_BEST").and_then(|v| v.parse().ok()) {
         app.insert_resource(BestResults::sample(points));
     }

@@ -44,7 +44,7 @@ const CAB_PROMPT_TOP: f32 = 92.0;
 /// Right of the driving panel at its widest, with a coming limit.
 const CAB_PROMPT_LEFT: f32 = 476.0;
 /// Scrolling does nothing there.
-const CAB_KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera\nMouse drag look   H horn   M sound   Esc pause";
+const CAB_KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera\nMouse drag look   V wipers   H horn   M sound   Esc pause";
 
 const KEY_HINT: &str = "W/S throttle   Space brake   B emergency   R reverser   C camera   Mouse drag look   Scroll zoom   H horn   M sound   Esc pause";
 

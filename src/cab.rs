@@ -207,6 +207,19 @@ fn nose_z(y: f32) -> f32 {
     (y - NOSE_BASE) / (CAB_ROOF - NOSE_BASE) * NOSE_RAKE
 }
 
+/// Height of the windscreen along its slope (m).
+pub fn glass_height() -> f32 {
+    2.0 * WINDSCREEN_PART * nose(0.0).distance(nose(1.0))
+}
+
+/// A place on the windscreen, `x` to the right and `y` up from the middle of its lower edge.
+/// Turned so that Y points up the glass and Z at the driver.
+pub fn glass(x: f32, y: f32) -> Transform {
+    let slope = nose(1.0) - nose(0.0);
+    let at = nose(0.5 - WINDSCREEN_PART + y / slope.length());
+    Transform::from_xyz(x, at.y, at.x).with_rotation(Quat::from_rotation_x(slope.x.atan2(slope.y)))
+}
+
 /// Walls, roof, floor, windscreen frame and desk.
 pub fn room_data() -> MeshData {
     let mut m = MeshData::default();

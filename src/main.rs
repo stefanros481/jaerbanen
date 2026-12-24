@@ -33,10 +33,12 @@ mod textures;
 mod track;
 mod track_mesh;
 mod train;
+mod wipers;
 mod wires;
 
 use std::path::Path;
 
+use bevy::pbr::ScreenSpaceTransmission;
 use bevy::prelude::*;
 
 fn main() {
@@ -68,6 +70,7 @@ fn main() {
             rain::plugin,
             pause::plugin,
             best::plugin,
+            wipers::plugin,
         ))
         .add_systems(
             Startup,
@@ -111,7 +114,7 @@ fn play(app: &mut App) {
             train::place_vehicles,
             camera::read_camera_input,
             camera::update_camera,
-            (cab::place_cab, cab::move_parts),
+            (cab::place_cab, cab::move_parts, wipers::run),
             hud::arrange_hud,
             hud::update_hud,
             hud::update_service_hud,
@@ -233,6 +236,9 @@ fn setup(
             ..default()
         }),
         sky,
+        // Lets the drops on the windscreen show what is behind them. Always there, as adding it
+        // later would build every pipeline anew; it costs nothing while no drops are drawn.
+        ScreenSpaceTransmission::default(),
     ));
     commands.insert_resource(track);
     commands.insert_resource(train);
@@ -272,6 +278,7 @@ mod tests {
             .init_resource::<conditions::Conditions>()
             .init_resource::<service::LastDeparture>()
             .init_resource::<best::BestResults>()
+            .init_resource::<wipers::Wipers>()
             .add_plugins((play, pause::plugin))
             .add_systems(
                 Startup,
@@ -352,6 +359,7 @@ mod tests {
             KeyCode::KeyE,
             KeyCode::KeyC,
             KeyCode::KeyH,
+            KeyCode::KeyV,
             KeyCode::ArrowUp,
             KeyCode::ArrowDown,
             KeyCode::ArrowLeft,
@@ -365,6 +373,32 @@ mod tests {
         app.update();
         assert!(!paused(&app));
         assert_ne!(state(&app), before);
+    }
+
+    #[test]
+    fn v_switches_the_wipers_in_the_cab_only_and_not_during_a_pause() {
+        use wipers::{Setting, Wipers};
+        let mut app = game();
+        let v = |app: &mut App| {
+            press(app, &[KeyCode::KeyV]);
+            app.world().resource::<Wipers>().setting
+        };
+        assert_eq!(v(&mut app), Setting::Off, "not in the cab");
+        while app.world().resource::<camera::CameraRig>().view != camera::CameraView::Cab {
+            press(&mut app, &[KeyCode::KeyC]);
+        }
+        assert_eq!(v(&mut app), Setting::Slow);
+        assert_eq!(v(&mut app), Setting::Fast);
+        press(&mut app, &[KeyCode::Escape]);
+        let before = app.world().resource::<Wipers>().clone();
+        for _ in 0..100 {
+            v(&mut app);
+        }
+        assert_eq!(*app.world().resource::<Wipers>(), before);
+        press(&mut app, &[KeyCode::Escape]);
+        app.update();
+        assert_ne!(*app.world().resource::<Wipers>(), before);
+        assert_eq!(v(&mut app), Setting::Off);
     }
 
     #[test]
