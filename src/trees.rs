@@ -8,7 +8,7 @@ use bevy::light::NotShadowCaster;
 use bevy::math::Vec4;
 use bevy::prelude::*;
 
-use crate::lineside::TREE_SPREAD;
+use crate::lineside::{TREE_SPREAD, crown_start};
 use crate::mesh_data::{MeshData, hash01};
 use crate::scenery::{chunk_key, merge_by_chunk, srgb};
 use crate::textures::cut_out_image;
@@ -124,8 +124,6 @@ const SHAPES: usize = 3;
 /// conifer and leaves above, other leaves and bark below.
 const SIDE: usize = 1024;
 const PART: usize = SIDE / 2;
-/// No branch hangs lower than this (m).
-const LOWEST: f32 = 0.35;
 /// Kept clear around each part, so that the smaller versions do not mix them at once.
 const MARGIN: f32 = 0.05;
 /// Cards leave out this much of the part at each side, as a share.
@@ -289,6 +287,8 @@ struct Leafy {
     colour: Vec3,
     /// Nothing reaches further from the trunk (m).
     reach: f32,
+    /// No branch hangs lower than this (m).
+    lowest: f32,
 }
 
 impl Leafy {
@@ -311,7 +311,7 @@ impl Leafy {
             if out > self.reach {
                 (p.x, p.z) = (p.x * self.reach / out, p.z * self.reach / out);
             }
-            p.y = p.y.clamp(LOWEST, TREE_MODEL_HEIGHT);
+            p.y = p.y.clamp(self.lowest, TREE_MODEL_HEIGHT);
         }
         self.cast(i, corners);
         let part = foliage_part(self.kind);
@@ -460,6 +460,7 @@ fn leafy_tree_data(kind: usize, shape: usize) -> [MeshData; 2] {
         middle: Vec3::Y * middle,
         colour: Vec3::new(r, g, b) * shade,
         reach: TREE_SPREAD * TREE_MODEL_HEIGHT - 0.02,
+        lowest: crown_start(kind) * TREE_MODEL_HEIGHT,
     };
     let height = if kind == 0 { 5.5 } else { 5.8 };
     t.m.push_cylinder(
@@ -488,6 +489,7 @@ fn leafy_tree_data(kind: usize, shape: usize) -> [MeshData; 2] {
 }
 
 /// Makes up for the shade that cards cast on each other, for the colour of the closed trees.
+/// [`shade_leaves`] takes it back when no shadows are drawn.
 const SELF_SHADE: f32 = 1.4;
 /// Only the sun sees what is on this layer.
 const SHADOW_LAYER: usize = 1;
@@ -505,6 +507,7 @@ const REFLECTANCE: f32 = 0.2;
 
 fn leafy_material(images: &mut Assets<Image>) -> StandardMaterial {
     StandardMaterial {
+        base_color: Color::linear_rgb(1.0, 1.0, 1.0),
         base_color_texture: Some(images.add(cut_out_image(leaf_pixels(), SIDE))),
         perceptual_roughness: 0.9,
         reflectance: REFLECTANCE,
@@ -517,6 +520,33 @@ fn leafy_material(images: &mut Assets<Image>) -> StandardMaterial {
     }
 }
 
+/// The material of all leafy trees.
+#[derive(Resource)]
+pub struct LeafyMaterial(Handle<StandardMaterial>);
+
+/// Keeps leafy trees as bright as closed ones, with and without shadows of the sun.
+pub fn shade_leaves(
+    suns: Query<&DirectionalLight, Changed<DirectionalLight>>,
+    leafy: Option<Res<LeafyMaterial>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let (Some(sun), Some(leafy)) = (suns.iter().next(), leafy) else {
+        return;
+    };
+    let light = if sun.shadow_maps_enabled {
+        1.0
+    } else {
+        1.0 / SELF_SHADE
+    };
+    let colour = Color::linear_rgb(light, light, light);
+    // Touching the material uploads it again.
+    if (materials.get(&leafy.0)).is_some_and(|m| m.base_color != colour)
+        && let Some(mut material) = materials.get_mut(&leafy.0)
+    {
+        material.base_color = colour;
+    }
+}
+
 pub fn spawn_trees(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -526,6 +556,7 @@ pub fn spawn_trees(
     track: &Track,
 ) {
     let leafy_mat = materials.add(leafy_material(images));
+    commands.insert_resource(LeafyMaterial(leafy_mat.clone()));
     let shadow_mat = materials.add(StandardMaterial {
         cull_mode: None,
         ..default()
@@ -636,6 +667,15 @@ mod tests {
                 let [m, shadow] = leafy_tree_data(kind, shape);
                 let ((lo, hi), (low, high)) = (m.bounds(), shadow.bounds());
                 assert!(low.cmpge(lo - 1e-3).all() && high.cmple(hi + 1e-3).all());
+                // `tree_hides` counts on nothing but the trunk being below this.
+                let crown = crown_start(kind) * TREE_MODEL_HEIGHT - 1e-3;
+                let branches = m.positions.iter().chain(&shadow.positions);
+                assert!(
+                    branches
+                        .filter(|p| p[0].hypot(p[2]) > 0.3)
+                        .all(|p| p[1] >= crown),
+                    "{kind} {shape}"
+                );
                 assert!(high.y > 8.5 && shadow.triangle_count() < 700);
                 let count = m.positions.len();
                 assert!(m.normals.len() == count && m.colors.len() == count);
@@ -649,6 +689,25 @@ mod tests {
                 assert!(hi.y > 9.0 && hi.x - lo.x > 5.0, "{kind} {shape}: {lo} {hi}");
                 assert!(m.triangle_count() < 400);
             }
+        }
+    }
+
+    #[test]
+    fn leaves_are_only_brighter_to_make_up_for_shadows() {
+        let mut app = App::new();
+        app.init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, shade_leaves);
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let leafy = materials.add(StandardMaterial::default());
+        app.insert_resource(LeafyMaterial(leafy.clone()));
+        let sun = app.world_mut().spawn(DirectionalLight::default()).id();
+        for (shadows, light) in [(true, 1.0), (false, 1.0 / SELF_SHADE), (true, 1.0)] {
+            let mut sun = app.world_mut().get_mut::<DirectionalLight>(sun).unwrap();
+            sun.shadow_maps_enabled = shadows;
+            app.update();
+            let materials = app.world().resource::<Assets<StandardMaterial>>();
+            let colour = materials.get(&leafy).unwrap().base_color.to_linear();
+            assert!((colour.green - light).abs() < 1e-5, "{shadows}: {colour:?}");
         }
     }
 

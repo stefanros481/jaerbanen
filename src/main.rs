@@ -105,6 +105,10 @@ fn main() {
                 sky::draw_as_set
                     .after(settings::read_menu)
                     .run_if(resource_changed::<settings::Settings>),
+                // In the same frame as the shadows.
+                trees::shade_leaves
+                    .after(sky::repaint)
+                    .after(sky::draw_as_set),
             ),
         )
         .run();
