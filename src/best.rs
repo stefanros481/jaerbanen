@@ -2,7 +2,6 @@
 //! Trouble with the file never stops the game. See `docs/plan-pause-results.md`.
 
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
@@ -10,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::conditions::{Conditions, Weather};
 use crate::devshot;
+use crate::saved;
 use crate::service::{Leg, MAX_POINTS, Phase, Section, Service, update_service};
 
 const VERSION: u32 = 1;
@@ -75,35 +75,11 @@ pub fn most_points(service: &Service) -> u32 {
 impl BestResults {
     /// Reads the file, if there is one. One that makes no sense is put aside.
     pub fn load(path: PathBuf) -> Self {
-        let text = match std::fs::read(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Self {
-                    path: Some(path),
-                    ..default()
-                };
-            }
-            Err(e) => {
-                // It may be fine, so it must not be overwritten.
-                warn!("could not read the best results in {}: {e}", path.display());
-                return Self::default();
-            }
-        };
-        match serde_json::from_slice::<Saved>(&text) {
-            Ok(saved) if saved.version == VERSION => Self {
-                path: Some(path),
-                best: saved.best,
-                outcome: None,
-            },
-            _ => {
-                let aside = path.with_extension("json.bad");
-                warn!("{} makes no sense; starting afresh", path.display());
-                let moved = std::fs::rename(&path, aside).is_ok();
-                Self {
-                    path: moved.then_some(path),
-                    ..default()
-                }
-            }
+        let (saved, path) = saved::load(path, |s: &Saved| s.version == VERSION);
+        Self {
+            path,
+            best: saved.map(|s| s.best).unwrap_or_default(),
+            outcome: None,
         }
     }
 
@@ -156,34 +132,16 @@ impl BestResults {
         Outcome::NewBest { was, saved }
     }
 
-    /// Writes a new file first, so that there is always a whole one.
     fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let text = serde_json::to_vec_pretty(&Saved {
-            version: VERSION,
-            best: self.best.clone(),
-        })?;
-        let new = path.with_extension("json.new");
-        std::fs::write(&new, text)?;
-        std::fs::rename(&new, path)
+        let best = self.best.clone();
+        saved::save(
+            path,
+            &Saved {
+                version: VERSION,
+                best,
+            },
+        )
     }
-}
-
-/// Where the results of this user are kept.
-fn results_path() -> Option<PathBuf> {
-    let from = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    let data = if cfg!(target_os = "macos") {
-        from("HOME")?.join("Library/Application Support")
-    } else {
-        from("XDG_DATA_HOME").or_else(|| Some(from("HOME")?.join(".local/share")))?
-    };
-    Some(data.join("train_sim/results.json"))
 }
 
 pub fn plugin(app: &mut App) {
@@ -191,7 +149,7 @@ pub fn plugin(app: &mut App) {
     if devshot::requested() {
         app.init_resource::<BestResults>();
     } else {
-        app.insert_resource(results_path().map_or_else(default, BestResults::load));
+        app.insert_resource(saved::path("results.json").map_or_else(default, BestResults::load));
     }
     app.add_systems(
         Update,
@@ -222,16 +180,9 @@ mod tests {
     use super::*;
     use crate::conditions::TimeOfDay;
     use crate::route::{ASSET_DIR, load_route};
+    use crate::saved::test_util::folder;
     use crate::service::{StopResult, score};
     use bevy::ecs::system::RunSystemOnce;
-
-    /// A new folder of its own for each test.
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("train_sim-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     /// A finished leg from Stavanger to Mariero, as late as this at both stops (s).
     fn finished(late: f32) -> Service {
