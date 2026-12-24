@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::ground_textures::{GroundMaterial, ground_material};
 use crate::mesh_data::{MeshData, hash01};
 use crate::rain::{Soaks, WET_GROUND};
+use crate::sky::within_haze;
 use crate::track::Track;
 
 /// Cells per side of one terrain mesh chunk.
@@ -244,14 +245,10 @@ pub fn spawn_terrain(
     let material = materials.add(ground_material(images));
     commands.spawn(Soaks::new(&material, WET_GROUND));
     for (r, c) in terrain.chunks() {
+        let chunk = terrain.chunk_data(r, c, terrain.detail(r, c, &line));
         commands.spawn((
-            Mesh3d(
-                meshes.add(
-                    terrain
-                        .chunk_data(r, c, terrain.detail(r, c, &line))
-                        .into_mesh(),
-                ),
-            ),
+            within_haze(&chunk),
+            Mesh3d(meshes.add(chunk.into_mesh())),
             MeshMaterial3d(material.clone()),
         ));
     }

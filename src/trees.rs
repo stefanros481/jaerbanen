@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use crate::lineside::{TREE_SPREAD, crown_start};
 use crate::mesh_data::{MeshData, hash01};
 use crate::scenery::{chunk_key, merge_by_chunk, srgb};
+use crate::sky::{OUT_OF_SIGHT, within_haze};
 use crate::textures::cut_out_image;
 use crate::track::Track;
 
@@ -578,7 +579,7 @@ pub fn spawn_trees(
     };
     let beyond_range = VisibilityRange {
         start_margin: LEAFY_REACH,
-        end_margin: f32::MAX..f32::MAX,
+        end_margin: OUT_OF_SIGHT..OUT_OF_SIGHT,
         use_aabb: false,
     };
     let by_line = |t: &[f32; 5]| {
@@ -590,6 +591,7 @@ pub fn spawn_trees(
     let key = |t: &[f32; 5]| chunk_key(t[0], t[1]);
     for chunk in merge_by_chunk(far.into_iter(), key, |_, t| far_tree_data(t)) {
         commands.spawn((
+            within_haze(&chunk),
             Mesh3d(meshes.add(chunk.into_mesh())),
             MeshMaterial3d(closed_mat.clone()),
         ));

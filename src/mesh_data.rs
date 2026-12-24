@@ -121,7 +121,6 @@ impl MeshData {
     }
 
     /// Axis-aligned bounds `(min, max)`; both zero for an empty mesh.
-    #[cfg(test)]
     pub fn bounds(&self) -> (Vec3, Vec3) {
         let mut it = self.positions.iter().map(|p| Vec3::from_array(*p));
         let Some(first) = it.next() else {
