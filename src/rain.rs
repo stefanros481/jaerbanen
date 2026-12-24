@@ -49,7 +49,7 @@ struct RainMaterial {
 
 impl Material for RainMaterial {
     fn vertex_shader() -> ShaderRef {
-        "embedded://train_sim/rain.wesl".into()
+        "embedded://jaerbanen/rain.wesl".into()
     }
 
     fn fragment_shader() -> ShaderRef {

@@ -1,7 +1,7 @@
 # Plan: Train meshes and bogie placement
 
 ## Context
-Next step of Milestone 1 (see `docs/plan-m1-train-sim.md`). `main` (commit `1fbbf23`) has the Bevy scaffold, the `Track` spline (`src/track.rs`) and the procedural track mesh (`src/track_mesh.rs`). The scene shows an empty railway. Goal: a **modern electric locomotive + 4 carriages**, built procedurally ("solid blocks plus key details"), sitting on the rails and following the curves correctly. Driving (physics, keyboard) is the next plan; this step only needs the train to be placeable at any distance `s` and visible.
+Next step of Milestone 1 (see `docs/plan-m1-train-sim.md`). `main` (commit `e537f4b`) has the Bevy scaffold, the `Track` spline (`src/track.rs`) and the procedural track mesh (`src/track_mesh.rs`). The scene shows an empty railway. Goal: a **modern electric locomotive + 4 carriages**, built procedurally ("solid blocks plus key details"), sitting on the rails and following the curves correctly. Driving (physics, keyboard) is the next plan; this step only needs the train to be placeable at any distance `s` and visible.
 
 User choices: modern electric loco, loco + 4 carriages, solid blocks plus key details.
 

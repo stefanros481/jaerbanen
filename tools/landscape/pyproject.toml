@@ -1,10 +1,11 @@
 [project]
 name = "landscape"
 version = "0.1.0"
-description = "Add your description here"
+description = "Builds the train game's landscape from OpenStreetMap and Kartverket data"
 readme = "README.md"
+license = "MIT"
 authors = [
-    { name = "Stefan Rosander", email = "58367160+stefanros481@users.noreply.github.com" }
+    { name = "Stefan Rosander" }
 ]
 requires-python = ">=3.12"
 dependencies = [

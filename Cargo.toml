@@ -1,7 +1,9 @@
 [package]
-name = "train_sim"
+name = "jaerbanen"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+publish = false
 
 [dependencies]
 bevy = "0.20.1"

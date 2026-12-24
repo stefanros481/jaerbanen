@@ -53,7 +53,7 @@ pub fn path(name: &str) -> Option<PathBuf> {
     } else {
         from("XDG_DATA_HOME").or_else(|| Some(from("HOME")?.join(".local/share")))?
     };
-    Some(data.join("train_sim").join(name))
+    Some(data.join("jaerbanen").join(name))
 }
 
 #[cfg(test)]
@@ -62,7 +62,7 @@ pub mod test_util {
 
     /// A new folder of its own for each test.
     pub fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("train_sim-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("jaerbanen-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

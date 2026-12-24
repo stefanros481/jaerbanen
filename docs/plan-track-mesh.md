@@ -1,7 +1,7 @@
 # Plan: Track mesh (rails, sleepers, ballast)
 
 ## Context
-Step 2 of Milestone 1 (see `docs/plan-m1-train-sim.md`). Done so far (commit `2f42f0f`): Bevy 0.20.1 scaffold and `Track` spline in `src/track.rs` (`closed_loop`, `length`, `wrap`, `position(s)`, `tangent(s)`, 4 passing tests). The scene still shows a flat ground plane and a placeholder red block. Goal now: generate a visible, real-scale railway along the spline, procedurally, with no external assets, so the train has something to run on.
+Step 2 of Milestone 1 (see `docs/plan-m1-train-sim.md`). Done so far (commit `b0e8d35`): Bevy 0.20.1 scaffold and `Track` spline in `src/track.rs` (`closed_loop`, `length`, `wrap`, `position(s)`, `tangent(s)`, 4 passing tests). The scene still shows a flat ground plane and a placeholder red block. Goal now: generate a visible, real-scale railway along the spline, procedurally, with no external assets, so the train has something to run on.
 
 ## Branching / housekeeping
 - Work on a new branch `feat/track-mesh` cut from `main` (never develop on `main`).

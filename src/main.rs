@@ -54,7 +54,7 @@ fn main() {
     }
     let mut app = App::new();
     app.add_plugins(devshot::default_plugins(Window {
-        title: "Train Sim".into(),
+        title: "Jærbanen".into(),
         ..default()
     }));
     // After the log is there, for trouble with the file. The window starts small even if it is

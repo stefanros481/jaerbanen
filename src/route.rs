@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn a_line_without_a_second_track_loads() {
-        let dir = std::env::temp_dir().join(format!("train_sim_single_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("jaerbanen_single_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let json = r#"{"points":[[0,0,0],[0,0,-100]],"stations":[],"platforms":[]}"#;
         std::fs::write(dir.join("track.json"), json).unwrap();

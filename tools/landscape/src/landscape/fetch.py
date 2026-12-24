@@ -10,7 +10,7 @@ import numpy as np
 import rasterio
 
 CACHE = Path(__file__).resolve().parents[2] / ".cache"
-USER_AGENT = "train-sim-landscape/0.1"
+USER_AGENT = "jaerbanen-landscape/0.1"
 OVERPASS_URLS = (
     "https://overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
