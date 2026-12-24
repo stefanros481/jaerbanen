@@ -714,8 +714,13 @@ pub fn at_buffer_stop(track: &Track, head_s: f32) -> bool {
 
 /// Moves the head by `speed * dt`: wraps on a loop; on an open line it stops dead at the
 /// buffer stops. Returns the new (head_s, speed).
-pub fn advance(track: &Track, head_s: f32, speed: f32, dt: f32) -> (f32, f32) {
-    let s = head_s + speed * dt;
+///
+/// Far along the line `head_s` moves in steps of 2 mm, which is more than a creeping train
+/// drives in a frame. What rounding leaves out is kept in `rest` (m) for the next step.
+pub fn advance(track: &Track, head_s: f32, speed: f32, rest: &mut f32, dt: f32) -> (f32, f32) {
+    let way = speed * dt + *rest;
+    let s = head_s + way;
+    *rest = way - (s - head_s);
     match head_limits(track) {
         None => (track.wrap(s), speed),
         Some((lo, _)) if s <= lo => (lo, speed.max(0.0)),
@@ -745,18 +750,20 @@ pub struct Step {
     pub slips: bool,
 }
 
-/// Advances the train by `dt` seconds.
+/// Advances the train by `dt` seconds. `rest` is for `advance`. It is never more than half a
+/// step of `head_s`, about 1 mm, so it does not matter if the train was moved meanwhile.
 pub fn step_train(
     track: &Track,
     train: &mut Train,
     input: &DriveInput,
     grip: Grip,
+    rest: &mut f32,
     dt: f32,
 ) -> Step {
     let dt = dt.clamp(0.0, MAX_DT);
     let before = train.speed;
     let driven = step_speed(before, input, slope_accel(train.gradient(track)), grip, dt);
-    let (head_s, speed) = advance(track, train.head_s, driven, dt);
+    let (head_s, speed) = advance(track, train.head_s, driven, rest, dt);
     // Pushing against a buffer the train already stands at is not another impact.
     let hit = speed != driven && head_s != train.head_s;
     (train.head_s, train.speed) = (head_s, speed);
@@ -774,6 +781,7 @@ pub fn step_train(
 }
 
 /// Steps the dynamics and moves the head of the train along the track.
+#[allow(clippy::too_many_arguments)]
 pub fn drive_train(
     time: Res<Time>,
     track: Res<Track>,
@@ -782,6 +790,7 @@ pub fn drive_train(
     conditions: Res<Conditions>,
     mut train: ResMut<Train>,
     mut step: ResMut<Step>,
+    mut rest: Local<f32>,
 ) {
     let input = controls.drive_input();
     let input = service.map_or(input, |s| s.interlock(input));
@@ -790,6 +799,7 @@ pub fn drive_train(
         &mut train,
         &input,
         conditions.grip(),
+        &mut rest,
         time.delta_secs(),
     );
 }
@@ -813,7 +823,7 @@ pub fn place_vehicles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::{Reverser, V_MAX, V_MAX_REVERSE};
+    use crate::physics::{Reverser, V_MAX};
 
     #[test]
     fn open_line_train_stops_at_both_buffer_stops() {
@@ -823,14 +833,14 @@ mod tests {
         // Driving forward into the far end.
         let (mut s, mut v) = (hi - 5.0, 10.0);
         for _ in 0..60 {
-            (s, v) = advance(&track, s, v, 0.05);
+            (s, v) = advance(&track, s, v, &mut 0.0, 0.05);
         }
         assert_eq!((s, v), (hi, 0.0));
         assert!(at_buffer_stop(&track, s));
         // Reversing away is allowed, and reversing into the start stops too.
-        let (s2, v2) = advance(&track, hi, -5.0, 0.1);
+        let (s2, v2) = advance(&track, hi, -5.0, &mut 0.0, 0.1);
         assert!(s2 < hi && v2 == -5.0 && !at_buffer_stop(&track, s2));
-        let (s3, v3) = advance(&track, lo + 1.0, -20.0, 0.1);
+        let (s3, v3) = advance(&track, lo + 1.0, -20.0, &mut 0.0, 0.1);
         assert_eq!((s3, v3), (lo, 0.0));
         assert!(at_buffer_stop(&track, s3));
     }
@@ -850,16 +860,94 @@ mod tests {
             reverser: Reverser::Forward,
         };
         let steps: Vec<Step> = (0..200)
-            .map(|_| step_train(&track, &mut train, &input, Grip::Dry, 0.02))
+            .map(|_| step_train(&track, &mut train, &input, Grip::Dry, &mut 0.0, 0.02))
             .collect();
         let hits: Vec<f32> = steps.iter().filter_map(|s| s.buffer_speed).collect();
         assert_eq!(hits.len(), 1);
         assert!(hits[0] > 5.0 && hits[0] < 6.0);
         assert!(steps.iter().all(|s| s.decel <= 0.0 && !s.stopped));
         assert_eq!(
-            step_train(&track, &mut train, &input, Grip::Dry, 0.0).decel,
+            step_train(&track, &mut train, &input, Grip::Dry, &mut 0.0, 0.0).decel,
             0.0
         );
+    }
+
+    /// Straight and level, longer than the line to Bryne.
+    fn long_track() -> Track {
+        Track::open_line(&[Vec3::ZERO, Vec3::new(0.0, 0.0, -30_000.0)])
+    }
+
+    #[test]
+    fn a_creeping_train_moves_as_far_and_as_evenly_at_29_km_as_at_the_start() {
+        let track = long_track();
+        for fps in [30.0, 144.0] {
+            for speed in [
+                0.003_f32, 0.05, 0.13, 0.7, 11.0, -0.003, -0.05, -0.13, -11.0,
+            ] {
+                let drive = |from: f32| {
+                    let (mut s, mut rest) = (from, 0.0);
+                    for i in 1..=(20.0 * fps) as i32 {
+                        s = advance(&track, s, speed, &mut rest, 1.0 / fps).0;
+                        // After every frame it is where it should be, but for the rounding.
+                        let want = f64::from(speed) * f64::from(i) / f64::from(fps);
+                        let off = f64::from(s) - f64::from(from) - want;
+                        assert!(off.abs() < 0.0012, "{off} m off after {i} at {speed} m/s");
+                    }
+                    s - from
+                };
+                let (near, far) = (drive(400.0), drive(29_000.0));
+                assert!(
+                    (near - far).abs() < 0.0012,
+                    "{near} vs {far} at {speed} m/s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_at_29_km_is_as_exact_as_one_at_the_start() {
+        let track = long_track();
+        let input = DriveInput {
+            throttle: 0.0,
+            brake: 0.2,
+            emergency: false,
+            reverser: Reverser::Forward,
+        };
+        for dt in [1.0 / 30.0, 1.0 / 144.0] {
+            let stop = |from: f32| {
+                let (mut train, mut rest) = (train_at(from), 0.0);
+                train.speed = 3.0;
+                while train.speed != 0.0 {
+                    step_train(&track, &mut train, &input, Grip::Dry, &mut rest, dt);
+                }
+                train.head_s - from
+            };
+            let (near, far) = (stop(400.0), stop(29_000.0));
+            assert!(
+                near > 15.0 && (near - far).abs() < 0.0025,
+                "{near} vs {far}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_rounding_left_out_does_not_matter_when_the_train_is_moved() {
+        let track = long_track();
+        let (_, hi) = head_limits(&track).unwrap();
+        let (mut s, mut rest) = (29_000.0, 0.0);
+        let mut most = 0.0_f32;
+        for i in 0..5000 {
+            // Into the buffer stop as well.
+            s = advance(&track, s, 0.013 * i as f32, &mut rest, 1.0 / 144.0).0;
+            most = most.max(rest.abs());
+        }
+        assert_eq!(s, hi);
+        assert!(most > 0.0005 && most < 0.001, "{most}");
+        // Moved to another place, it neither creeps nor leaves the buffer stop.
+        assert_eq!(advance(&track, hi, 1.0, &mut rest, 0.01), (hi, 0.0));
+        let mut rest = -most;
+        let (there, _) = advance(&track, 500.0, 0.0, &mut rest, 0.01);
+        assert!((there - 500.0).abs() < 0.001 && rest.abs() < 2e-5);
     }
 
     fn real_track() -> Track {
@@ -930,8 +1018,11 @@ mod tests {
                     emergency: false,
                     reverser,
                 };
+                let mut rest = 0.0;
                 let stops = (0..(90.0 / dt) as usize)
-                    .filter(|_| step_train(&track, &mut train, &input, Grip::Dry, dt).stopped)
+                    .filter(|_| {
+                        step_train(&track, &mut train, &input, Grip::Dry, &mut rest, dt).stopped
+                    })
                     .count();
                 assert_eq!((stops, train.speed), (1, 0.0));
             }
@@ -942,7 +1033,7 @@ mod tests {
     fn service_brake_stops_on_the_steepest_descents() {
         let track = real_track();
         let [(up_s, _), (down_s, _)] = steepest(&track);
-        for (head_s, speed) in [(down_s, V_MAX), (up_s, -V_MAX_REVERSE)] {
+        for (head_s, speed) in [(down_s, V_MAX), (up_s, -V_MAX)] {
             let slope = slope_accel(train_at(head_s).gradient(&track));
             assert!(slope * speed > 0.0, "not a descent");
             let input = DriveInput {
@@ -978,6 +1069,7 @@ mod tests {
                 for i in 0..100 {
                     let speed = dir * (3.0 + 0.037 * i as f32);
                     let mut train = Train { head_s, speed };
+                    let mut rest = 0.0;
                     let mut controls = Controls::default();
                     let mut inputs = Inputs {
                         emergency_pressed: true,
@@ -986,7 +1078,14 @@ mod tests {
                     for _ in 0..(15.0 * fps) as usize {
                         controls.update(&inputs, 1.0 / fps, train.speed);
                         inputs.emergency_pressed = false;
-                        step_train(&track, &mut train, &controls.drive_input(), grip, 1.0 / fps);
+                        step_train(
+                            &track,
+                            &mut train,
+                            &controls.drive_input(),
+                            grip,
+                            &mut rest,
+                            1.0 / fps,
+                        );
                     }
                     let slope = slope_accel(train.gradient(&track));
                     assert!(slope * dir > 0.05, "not a descent");
@@ -1001,7 +1100,7 @@ mod tests {
     fn loop_train_wraps_and_never_hits_a_buffer() {
         let track = Track::demo_loop();
         let l = track.length();
-        let (s, v) = advance(&track, l - 1.0, 20.0, 0.1);
+        let (s, v) = advance(&track, l - 1.0, 20.0, &mut 0.0, 0.1);
         assert!((s - 1.0).abs() < 1e-2 && v == 20.0);
         assert!(!at_buffer_stop(&track, 0.0) && head_limits(&track).is_none());
     }

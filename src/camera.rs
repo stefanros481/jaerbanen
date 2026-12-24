@@ -8,7 +8,7 @@ use bevy::prelude::*;
 
 use crate::cab;
 use crate::controls::Controls;
-use crate::physics::{Reverser, V_MAX};
+use crate::physics::Reverser;
 use crate::route::Route;
 use crate::scenery::{Obstacles, Skyline};
 use crate::settings::Settings;
@@ -50,6 +50,8 @@ const ORBIT_PITCH_RANGE: (f32, f32) = (-10.0 * PI / 180.0, 85.0 * PI / 180.0);
 // Field of view and smoothing.
 const FOV_REST: f32 = 60.0 * PI / 180.0;
 const FOV_FAST: f32 = 75.0 * PI / 180.0;
+/// Speed at which the field of view is `FOV_FAST` (m/s); it goes on widening beyond.
+const FOV_FAST_SPEED: f32 = 120.0 / 3.6;
 const FOV_RATE: f32 = 4.0;
 const CHASE_EYE_RATE: f32 = 5.0;
 const CHASE_TARGET_RATE: f32 = 8.0;
@@ -244,9 +246,9 @@ pub fn next_direction(prev: f32, speed: f32, reverser: Reverser) -> f32 {
     }
 }
 
-/// Field of view widening with speed: 60 degrees at rest to 75 at top speed.
+/// Field of view widening with speed: 60 degrees at rest, 75 at 120 km/h.
 pub fn speed_fov(speed: f32) -> f32 {
-    FOV_REST + (FOV_FAST - FOV_REST) * (speed.abs() / V_MAX).clamp(0.0, 1.0)
+    FOV_REST + (FOV_FAST - FOV_REST) * speed.abs() / FOV_FAST_SPEED
 }
 
 /// Frame of the vehicle leading in the direction of travel; its local forward (-Z)
@@ -610,6 +612,7 @@ pub fn update_camera(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::physics::V_MAX;
 
     fn test_anchor() -> Anchor {
         Anchor {
@@ -694,7 +697,8 @@ mod tests {
     #[test]
     fn fov_widens_with_speed() {
         assert!((speed_fov(0.0) - 60.0_f32.to_radians()).abs() < 1e-5);
-        assert!((speed_fov(V_MAX) - 75.0_f32.to_radians()).abs() < 1e-5);
+        assert!((speed_fov(120.0 / 3.6) - 75.0_f32.to_radians()).abs() < 1e-5);
+        assert!(speed_fov(V_MAX) < 78.0_f32.to_radians());
         assert!((speed_fov(-V_MAX) - speed_fov(V_MAX)).abs() < 1e-6);
         let mut prev = speed_fov(0.0);
         for i in 1..=10 {
