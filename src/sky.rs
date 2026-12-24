@@ -23,6 +23,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use crate::conditions::{CLEAR_REACH, Conditions, Look};
 use crate::mesh_data::hash01;
 use crate::settings::{Picture, Settings};
+use crate::trees::sun_layers;
 
 /// Strength of the light from the sky, 1 being what the painted sky would give.
 const SKY_LIGHT: f32 = 1.0;
@@ -385,7 +386,7 @@ pub fn spawn_sky(
     look: &Look,
 ) -> impl Bundle + use<> {
     // `draw_as_set` takes the shadows away if they are not wanted.
-    commands.spawn(sun(look, Picture::High));
+    commands.spawn((sun(look, Picture::High), sun_layers()));
     // The sky map lights everything, from the right side.
     commands.insert_resource(GlobalAmbientLight::NONE);
     seen(look, paint(look), images)

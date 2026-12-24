@@ -1,4 +1,4 @@
-//! Map scenery around the line: sea and lakes, roads, platforms and trees.
+//! Map scenery around the line: sea and lakes, roads and platforms.
 //! Geometry is built as [`MeshData`] (testable without a GPU) and merged per chunk.
 
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use crate::ground_textures::{
 };
 use crate::lamps::{Glow, Switched, lamp_head_glow, lamp_head_material, platform_light};
 use crate::lineside::{Spot, Surroundings, TREE_SPREAD, tree_hides};
-use crate::mesh_data::{MeshData, hash01};
+use crate::mesh_data::MeshData;
 use crate::nearby::Nearby;
 use crate::passengers::{Area, exit_data};
 use crate::rain::{Soaks, WET_ASPHALT, WET_PAVING};
@@ -24,6 +24,7 @@ use crate::terrain::Terrain;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
 use crate::train::train_length;
+use crate::trees::spawn_trees;
 use crate::wires::{Avoid, spawn_wires};
 
 /// Side of the square cells that buildings and roads are merged into (m).
@@ -35,13 +36,6 @@ const LAKE_LIFT: f32 = 0.05;
 /// Platform top above the rail head (m).
 pub const PLATFORM_HEIGHT: f32 = 0.55;
 const PLATFORM_STEP: f32 = 2.0;
-/// Trees further from the line than this are never seen from close by (m). They are drawn
-/// with a few triangles each and merged like the buildings.
-const FAR_TREES: f32 = 700.0;
-/// Trees are modelled 10 m tall and scaled to their height.
-const TREE_MODEL_HEIGHT: f32 = 10.0;
-pub const TREE_KINDS: usize = 3;
-
 pub fn chunk_key(x: f32, z: f32) -> (i32, i32) {
     ((x / CHUNK).floor() as i32, (z / CHUNK).floor() as i32)
 }
@@ -396,101 +390,6 @@ fn platform_mesh(p: &Platform, track: &Track, outer: impl Fn(f32) -> f32) -> Mes
     );
     m.fill_color(srgb(0.20, 0.30, 0.45));
     m.uvs[slab..].fill(PLAIN.to_array());
-    m
-}
-
-/// Cone around +Y from `base` with smooth-ish side normals.
-fn push_cone(m: &mut MeshData, base: Vec3, radius: f32, height: f32, segments: u32) {
-    let tip = base + Vec3::Y * height;
-    let slope = radius / height;
-    for i in 0..segments {
-        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
-        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
-        let (d0, d1) = (
-            Vec3::new(a0.cos(), 0.0, a0.sin()),
-            Vec3::new(a1.cos(), 0.0, a1.sin()),
-        );
-        let n0 = (d0 + Vec3::Y * slope).normalize();
-        let n1 = (d1 + Vec3::Y * slope).normalize();
-        let nm = (n0 + n1).normalize();
-        let i0 = m.push_vertex(base + d0 * radius, n0, Vec2::ZERO);
-        let i1 = m.push_vertex(base + d1 * radius, n1, Vec2::X);
-        let i2 = m.push_vertex(tip, nm, Vec2::Y);
-        m.tri(i0, i1, i2, nm);
-        // Underside.
-        let j0 = m.push_vertex(base + d0 * radius, Vec3::NEG_Y, Vec2::ZERO);
-        let j1 = m.push_vertex(base + d1 * radius, Vec3::NEG_Y, Vec2::X);
-        let j2 = m.push_vertex(base, Vec3::NEG_Y, Vec2::Y);
-        m.tri(j0, j1, j2, Vec3::NEG_Y);
-    }
-}
-
-/// Tree model `kind` (0 conifer, 1 broadleaf, 2 round), 10 m tall, base at the origin.
-pub fn tree_data(kind: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let trunk_h = if kind == 0 { 2.0 } else { 3.5 };
-    m.push_cylinder(
-        Vec3::Y * ((trunk_h + 0.6) / 2.0 - 0.3),
-        Vec3::Y,
-        0.22,
-        trunk_h + 0.6,
-        8,
-    );
-    m.fill_color(srgb(0.30, 0.22, 0.15));
-    match kind {
-        0 => {
-            for (y, r, h) in [(1.5, 2.6, 4.5), (4.0, 2.0, 4.0), (6.3, 1.3, 3.7)] {
-                push_cone(&mut m, Vec3::Y * y, r, h, 10);
-            }
-            m.fill_color(srgb(0.07, 0.20, 0.08));
-        }
-        1 => {
-            // Two stacked spindles make a rough oval crown.
-            push_cone(&mut m, Vec3::Y * 5.5, 3.2, 4.5, 9);
-            push_cone(&mut m, Vec3::Y * 5.5, 3.2, -3.0, 9);
-            m.fill_color(srgb(0.16, 0.32, 0.09));
-        }
-        _ => {
-            push_cone(&mut m, Vec3::Y * 6.0, 3.6, 4.0, 9);
-            push_cone(&mut m, Vec3::Y * 6.0, 3.6, -3.2, 9);
-            m.fill_color(srgb(0.20, 0.36, 0.12));
-        }
-    }
-    m
-}
-
-/// A few triangles in the shape and colour of a tree of [`tree_data`], for seeing from afar.
-fn far_tree_data(t: &[f32; 5]) -> MeshData {
-    let [x, z, y, h, kind] = *t;
-    let mut m = MeshData::default();
-    // Radius, lowest, widest and highest point of the crown.
-    let (r, low, wide, colour) = match kind as usize {
-        0 => (2.3, 1.5, 1.5, srgb(0.07, 0.20, 0.08)),
-        1 => (2.9, 2.5, 5.5, srgb(0.16, 0.32, 0.09)),
-        _ => (3.3, 2.8, 6.0, srgb(0.20, 0.36, 0.12)),
-    };
-    let scale = h / TREE_MODEL_HEIGHT;
-    let base = Vec3::new(x, y - 0.2, z);
-    let mut point = |out: Vec3, up: f32, n: Vec3| {
-        m.push_vertex(
-            base + (out + Vec3::Y * up) * scale,
-            n.normalize(),
-            Vec2::ZERO,
-        )
-    };
-    let sides = [Vec3::X, Vec3::NEG_Z, Vec3::NEG_X, Vec3::Z];
-    let ring = sides.map(|d| point(d * r, wide, d + Vec3::Y * 0.4));
-    let top = point(Vec3::ZERO, TREE_MODEL_HEIGHT, Vec3::Y);
-    let bottom = (low < wide).then(|| point(Vec3::ZERO, low, Vec3::NEG_Y));
-    for i in 0..4 {
-        let (a, b) = (ring[i], ring[(i + 1) % 4]);
-        let out = sides[i] + sides[(i + 1) % 4];
-        m.tri(a, b, top, out);
-        if let Some(bottom) = bottom {
-            m.tri(b, a, bottom, out);
-        }
-    }
-    m.fill_color(colour);
     m
 }
 
@@ -884,34 +783,7 @@ pub fn spawn_scenery(
     ));
     commands.insert_resource(skyline);
 
-    let tree_meshes: Vec<Handle<Mesh>> = (0..TREE_KINDS)
-        .map(|k| meshes.add(tree_data(k).into_mesh()))
-        .collect();
-    let by_line = |t: &[f32; 5]| {
-        let p = Vec3::new(t[0], 0.0, t[1]);
-        let nearest = track.position(track.nearest(p).0);
-        nearest.xz().distance(p.xz()) < FAR_TREES
-    };
-    let (near, far): (Vec<_>, Vec<_>) =
-        (features.trees.iter().enumerate()).partition(|(_, t)| by_line(t));
-    let key = |t: &[f32; 5]| chunk_key(t[0], t[1]);
-    for chunk in merge_by_chunk(far.into_iter(), key, |_, t| far_tree_data(t)) {
-        commands.spawn((
-            Mesh3d(meshes.add(chunk.into_mesh())),
-            MeshMaterial3d(painted.clone()),
-        ));
-    }
-    for (i, t) in near {
-        let [x, z, y, h, kind] = *t;
-        let yaw = hash01(i as u32, 5, 9) * std::f32::consts::TAU;
-        commands.spawn((
-            Mesh3d(tree_meshes[(kind as usize).min(TREE_KINDS - 1)].clone()),
-            MeshMaterial3d(painted.clone()),
-            Transform::from_xyz(x, y - 0.2, z)
-                .with_rotation(Quat::from_rotation_y(yaw))
-                .with_scale(Vec3::splat(h / TREE_MODEL_HEIGHT)),
-        ));
-    }
+    spawn_trees(commands, meshes, materials, images, &features.trees, track);
     areas
 }
 
@@ -930,22 +802,6 @@ mod tests {
 
     fn flat() -> Terrain {
         Terrain::new(50, 50, 4.0, -100.0, -100.0, vec![2.0; 2500])
-    }
-
-    #[test]
-    fn far_trees_have_the_size_of_near_ones() {
-        for kind in 0..TREE_KINDS {
-            let far = far_tree_data(&[0.0, 0.0, 0.2, TREE_MODEL_HEIGHT, kind as f32]);
-            assert_valid(&far, "far tree");
-            assert!(far.triangle_count() <= 8);
-            let ((lo, hi), (near_lo, near_hi)) = (far.bounds(), tree_data(kind).bounds());
-            assert!(
-                (hi.y - near_hi.y).abs() < 0.1,
-                "kind {kind}: {hi} {near_hi}"
-            );
-            assert!((hi.x - lo.x) / (near_hi.x - near_lo.x) > 0.8);
-            assert_eq!(far.colors[0], *tree_data(kind).colors.last().unwrap());
-        }
     }
 
     #[test]
@@ -1005,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn platform_and_trees_are_valid() {
+    fn platform_is_valid() {
         let track = Track::open_line(&[
             Vec3::ZERO,
             Vec3::new(0.0, 0.0, -200.0),
@@ -1029,15 +885,6 @@ mod tests {
         let (lo, hi) = mark.bounds();
         let edge = track.position(150.0).x - p.inner;
         assert!(hi.x <= edge && lo.x > edge - 2.0, "{lo} {hi} {edge}");
-        for k in 0..TREE_KINDS {
-            let t = tree_data(k);
-            assert_valid(&t, "tree");
-            let (lo, hi) = t.bounds();
-            assert!(
-                hi.y > 8.0 && hi.y <= TREE_MODEL_HEIGHT + 0.5 && lo.y > -0.5,
-                "kind {k}"
-            );
-        }
     }
 
     #[test]

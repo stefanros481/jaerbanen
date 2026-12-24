@@ -36,11 +36,13 @@ mod textures;
 mod track;
 mod track_mesh;
 mod train;
+mod trees;
 mod wipers;
 mod wires;
 
 use std::path::Path;
 
+use bevy::camera::ShadowLodOrigin;
 use bevy::pbr::ScreenSpaceTransmission;
 use bevy::prelude::*;
 
@@ -258,6 +260,8 @@ fn setup(
     // Camera (positioned every frame by `camera::update_camera`).
     commands.spawn((
         Camera3d::default(),
+        // Trees cast the shadows of what is seen of them, in pictures without a window too.
+        ShadowLodOrigin,
         Projection::Perspective(PerspectiveProjection {
             fov: 60.0_f32.to_radians(),
             far: sky::draw_distance(&look),
