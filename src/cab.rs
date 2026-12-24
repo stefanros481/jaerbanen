@@ -331,11 +331,16 @@ fn panel_rotation() -> Quat {
     Quat::from_rotation_x(-PANEL_LEAN)
 }
 
+/// Everything on the panel is this much deeper than its model. Far from the origin of the map,
+/// places are rounded to about a millimetre, and layers closer than that show through.
+const RELIEF: f32 = 2.0;
+
 /// Lies on the panel at `x`, `y` from its middle, `out` in front of it, turned by `angle`.
 fn on_panel(x: f32, y: f32, out: f32, angle: f32) -> Transform {
     let turn = panel_rotation();
-    Transform::from_translation(PANEL + turn * Vec3::new(x, y, out))
+    Transform::from_translation(PANEL + turn * Vec3::new(x, y, out * RELIEF))
         .with_rotation(turn * Quat::from_rotation_z(angle))
+        .with_scale(Vec3::new(1.0, 1.0, RELIEF))
 }
 
 /// `number` in the plane of the panel around `centre`, facing +Z.
@@ -362,9 +367,36 @@ fn number_data(number: u32, centre: Vec2, height: f32, z: f32) -> MeshData {
 /// the scale with a number; a coloured arc covers `arc`.
 fn dial_data(radius: f32, ticks: usize, marks: &[(f32, u32)], arc: Option<[f32; 4]>) -> MeshData {
     let mut m = MeshData::default();
-    m.push_cylinder(Vec3::Z * 0.002, Vec3::Z, radius, 0.004, 48);
+    // The rim is a ring, as the face would not hide a whole disc behind it everywhere.
+    const PARTS: usize = 48;
+    let edge = |i: usize| {
+        let (y, x) = (2.0 * PI * i as f32 / PARTS as f32).sin_cos();
+        Vec3::new(x, y, 0.0)
+    };
+    for i in 0..PARTS {
+        let (a, b) = (edge(i), edge(i + 1));
+        let (inner, front) = (radius * 0.94, Vec3::Z * 0.005);
+        m.push_quad(
+            [
+                a * inner + front,
+                b * inner + front,
+                b * radius + front,
+                a * radius + front,
+            ],
+            Vec3::Z,
+        );
+        m.push_quad(
+            [
+                a * radius,
+                b * radius,
+                b * radius + front,
+                a * radius + front,
+            ],
+            (a + b).normalize(),
+        );
+    }
     m.fill_color(srgb(0.45, 0.46, 0.48));
-    m.push_cylinder(Vec3::Z * 0.003, Vec3::Z, radius * 0.95, 0.004, 48);
+    m.push_cylinder(Vec3::Z * 0.0015, Vec3::Z, radius * 0.95, 0.003, 48);
     m.fill_color(srgb(0.03, 0.035, 0.045));
     let direction = |share: f32| Quat::from_rotation_z(needle(share)) * Vec3::Y;
     let z = Vec3::Z * 0.006;
@@ -373,10 +405,10 @@ fn dial_data(radius: f32, ticks: usize, marks: &[(f32, u32)], arc: Option<[f32; 
         for i in 0..PIECES {
             let (a, b) = (i as f32 / PIECES as f32, (i + 1) as f32 / PIECES as f32);
             m.push_beam(
-                direction(a) * radius * 0.9 + z,
-                direction(b) * radius * 0.9 + z,
-                radius * 0.05,
+                direction(a) * radius * 0.9 + Vec3::Z * 0.0045,
+                direction(b) * radius * 0.9 + Vec3::Z * 0.0045,
                 0.001,
+                0.0025,
             );
         }
         m.fill_color(colour);
@@ -426,19 +458,7 @@ pub fn dials_data() -> MeshData {
         add(x, 0.0, dial_data(SMALL_RADIUS, 10, &percent, Some(colour)));
     }
     for (i, lamp) in LAMPS.into_iter().enumerate() {
-        let mut field = MeshData::default();
-        let half = LAMP_STEP * 0.44;
-        field.push_aabb(Vec3::new(-half, -half, 0.0), Vec3::new(half, half, 0.004));
-        field.fill_color(srgb(0.06, 0.065, 0.075));
-        // What the lamp means can be made out while it is dark.
-        let mut sign = lamp_data(lamp);
-        for p in &mut sign.positions {
-            p[2] -= 0.002;
-        }
-        sign.colors.clear();
-        sign.fill_color(srgb(0.17, 0.18, 0.20));
-        field.append(sign);
-        add(LAMP_X, lamp_y(i), field);
+        add(LAMP_X, lamp_y(i), lamp_field(lamp));
     }
     m
 }
@@ -447,11 +467,27 @@ fn lamp_y(i: usize) -> f32 {
     LAMP_STEP * ((LAMPS.len() - 1) as f32 / 2.0 - i as f32)
 }
 
+/// The dark field of a lamp, on which its sign can be made out while it is not lit.
+fn lamp_field(lamp: Lamp) -> MeshData {
+    let mut field = MeshData::default();
+    let half = LAMP_STEP * 0.44;
+    field.push_aabb(Vec3::new(-half, -half, 0.0), Vec3::new(half, half, 0.004));
+    field.fill_color(srgb(0.06, 0.065, 0.075));
+    let mut sign = lamp_data(lamp);
+    for p in &mut sign.positions {
+        p[2] -= 0.002;
+    }
+    sign.colors.clear();
+    sign.fill_color(srgb(0.17, 0.18, 0.20));
+    field.append(sign);
+    field
+}
+
 /// The sign of a lamp around the origin, facing +Z: two door leaves with a gap, an exclamation
 /// mark, a speed board pointing down, and a wheel over skid marks.
 fn lamp_data(lamp: Lamp) -> MeshData {
     let mut m = MeshData::default();
-    let (z0, z1) = (0.004, 0.007);
+    let (z0, z1) = (0.004, 0.008);
     let mut plate = |x0: f32, y0: f32, x1: f32, y1: f32| {
         m.push_aabb(Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1));
     };
@@ -786,6 +822,56 @@ mod tests {
             assert!(room.crosses(EYE, Vec3::new(5.0 * side, 0.0, 2.1)));
         }
         assert!(room.crosses(EYE, EYE + Vec3::Z * 5.0) && room.crosses(EYE, EYE + Vec3::Y * 2.0));
+    }
+
+    #[test]
+    fn layers_on_the_panel_are_far_enough_apart() {
+        // Front faces over a point, from the panel outwards: how far out, and their colour.
+        let layers = |m: &MeshData, x: f32, y: f32| {
+            let mut out: Vec<(f32, [f32; 4])> = Vec::new();
+            for t in m.indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|i| Vec3::from_array(m.positions[i as usize]));
+                let side = |p: Vec3, q: Vec3| (q - p).xy().perp_dot(Vec2::new(x, y) - p.xy());
+                let (u, v, w) = (side(b, c), side(c, a), side(a, b));
+                if u > 0.0 && v > 0.0 && w > 0.0 {
+                    let z = (a.z * u + b.z * v + c.z * w) / (u + v + w);
+                    out.push((z * RELIEF, m.colors[t[0] as usize]));
+                }
+            }
+            out.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out
+        };
+        let raised = |mut m: MeshData, out: f32| {
+            m.positions.iter_mut().for_each(|p| p[2] += out);
+            m
+        };
+        let percent = [(0.0, 0), (0.5, 50), (1.0, 100)];
+        let mut speed = dial_data(SPEED_RADIUS, 12, &percent, None);
+        speed.append(raised(limit_data(), 0.007));
+        speed.append(raised(needle_data(SPEED_RADIUS, WHITE), 0.010));
+        let mut small = dial_data(SMALL_RADIUS, 10, &percent, Some(GREEN));
+        small.append(raised(needle_data(SMALL_RADIUS, WHITE), 0.010));
+        let mut dials = vec![speed, small];
+        for lamp in LAMPS {
+            let mut m = lamp_field(lamp);
+            m.append(lamp_data(lamp));
+            dials.push(m);
+        }
+        for (i, m) in dials.iter().enumerate() {
+            let mut deepest = 0;
+            for k in 0..200 * 200 {
+                let at = |k: usize| (k as f32 + 0.37) / 100.0 - 1.0;
+                let (x, y) = (at(k % 200) * SPEED_RADIUS, at(k / 200) * SPEED_RADIUS);
+                let over = layers(m, x, y);
+                deepest = deepest.max(over.len());
+                for pair in over.windows(2) {
+                    let gap = pair[1].0 - pair[0].0;
+                    let same = pair[0].1 == pair[1].1;
+                    assert!(same || gap > 0.0035, "{i}: {gap} at {x}, {y}");
+                }
+            }
+            assert!(deepest >= 3, "{i}: nothing lies on top of anything");
+        }
     }
 
     #[test]
