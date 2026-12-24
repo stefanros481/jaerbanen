@@ -63,3 +63,10 @@ Work on a new branch, `feat/image-quality-2`. One commit per step; `cargo test` 
 
 ## Not included
 Reflections of surroundings, wind in the trees, balconies and doors, real facade data from the map, grass blades, SSAO and TAA.
+
+## Built: what became different
+- **Shadows of leafy trees come from solid stand-ins** (`Leafy::shadow` in `src/trees.rs`), on a layer that only the sun sees. Cutting the leaves out of the shadow maps as well took about 9 ms of a 21 ms frame in the cab at 3200 m. The leafy distance and the number of cards did not have to be cut.
+- **More cards than planned:** about 80-110 per tree instead of 40-80. The cards themselves are cheap.
+- **Conifers are a lighter green, near and far,** and all trees reflect less. In the sun, the glint on the very dark green looked brown.
+- **`REFLECTED_SIZE` stays at 64:** the sky in the windows looks sharp enough.
+- **The screenshot tool waits for its picture** before it ends. With several running at once, pictures were lost.
