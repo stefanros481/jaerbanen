@@ -30,11 +30,11 @@ const OUTBOUND_TIMES: [(f32, f32); 6] = [
 ];
 /// The same for the way back, in the same order of stations.
 const RETURN_TIMES: [(f32, f32); 6] = [
-    (2310.0, 2310.0),
-    (2160.0, 2185.0),
-    (1955.0, 1980.0),
-    (1735.0, 1760.0),
-    (1580.0, 1605.0),
+    (2240.0, 2240.0),
+    (2090.0, 2115.0),
+    (1900.0, 1925.0),
+    (1695.0, 1720.0),
+    (1545.0, 1570.0),
     (1260.0, 1260.0),
 ];
 /// A leg starts this long before its first departure (s).
@@ -799,7 +799,7 @@ mod tests {
     use crate::controls::Inputs;
     use crate::oncoming::{Oncoming, departures};
     use crate::passengers::test_util::real_areas;
-    use crate::physics::{Grip, Reverser, TRACTION_ACCEL, V_MAX, V_MAX_REVERSE, WET_GRIP};
+    use crate::physics::{Grip, Reverser, WET_GRIP, full_traction};
     use crate::route::{ASSET_DIR, load_route};
     use crate::signals::{DistantAspect, MainAspect, SIGNALS, Situation, varying};
     use crate::track::Track;
@@ -1393,6 +1393,7 @@ mod tests {
         let mut halted = None;
         let mut trace = Vec::new();
         let mut slipped = false;
+        let mut rest = 0.0;
         for _ in 0..(2000.0 / dt) as usize {
             if matches!(service.phase, Phase::Finished | Phase::Failed) {
                 break;
@@ -1441,14 +1442,8 @@ mod tests {
             let (throttle, brake) = match driver.grip {
                 Grip::Dry => (throttle, brake),
                 Grip::Wet => {
-                    let top = if leg == Leg::Outbound {
-                        V_MAX
-                    } else {
-                        V_MAX_REVERSE
-                    };
-                    let full = TRACTION_ACCEL * (1.0 - (v / top).min(0.99).powi(2));
                     let most = 0.98 * WET_GRIP;
-                    (throttle.min(most / full), brake.min(most))
+                    (throttle.min(most / full_traction(v)), brake.min(most))
                 }
             };
             // Ease off just before the halt.
@@ -1464,7 +1459,7 @@ mod tests {
                     Reverser::Reverse
                 },
             });
-            let step = step_train(&track, &mut train, &input, driver.grip, dt);
+            let step = step_train(&track, &mut train, &input, driver.grip, &mut rest, dt);
             slipped |= step.slips;
             let at_mark = train.speed == 0.0 && service.distance_to_mark(&train) < 2.0;
             let right = service.platform_side() > 0.0;
@@ -1736,6 +1731,7 @@ mod tests {
                 speed: 12.0,
             };
             let mut furthest: f32 = 0.0;
+            let mut rest = 0.0;
             for _ in 0..(120.0 / dt) as usize {
                 let mark = service.distance_to_mark(&train);
                 let stood = train.speed == 0.0;
@@ -1751,7 +1747,7 @@ mod tests {
                 };
                 controls.update(&keys, dt, train.speed);
                 let drive = service.interlock(controls.drive_input());
-                let step = step_train(&track, &mut train, &drive, Grip::Dry, dt);
+                let step = step_train(&track, &mut train, &drive, Grip::Dry, &mut rest, dt);
                 furthest = furthest.max(train.head_s);
                 let doors = stood && backing && mark > -10.0;
                 let input = ServiceInput {

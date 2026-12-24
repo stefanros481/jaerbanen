@@ -45,8 +45,8 @@ const SPEED_RADIUS: f32 = 0.17;
 const SMALL_RADIUS: f32 = 0.12;
 /// Middles of the small dials (traction, brake) to either side of the speedometer.
 const SMALL_X: f32 = 0.34;
-/// Highest number on the speedometer (km/h).
-const DIAL_KMH: f32 = 120.0;
+/// End of the scale of the speedometer (km/h), a little above the top speed.
+const DIAL_KMH: f32 = 150.0;
 /// Angle of the needles from upright at either end of a scale (radians).
 const SWEEP: f32 = 125.0 * PI / 180.0;
 
@@ -437,6 +437,13 @@ fn dial_data(radius: f32, ticks: usize, marks: &[(f32, u32)], arc: Option<[f32; 
     m
 }
 
+/// A tick for every 10 km/h and a number for every 20.
+fn speedometer_data() -> MeshData {
+    let numbers = (0..DIAL_KMH as u32).step_by(20);
+    let marks: Vec<(f32, u32)> = numbers.map(|n| (n as f32 / DIAL_KMH, n)).collect();
+    dial_data(SPEED_RADIUS, (DIAL_KMH / 10.0) as usize, &marks, None)
+}
+
 /// All dials and the dark fields of the lamps, on the panel in cab axes.
 pub fn dials_data() -> MeshData {
     let mut m = MeshData::default();
@@ -451,8 +458,7 @@ pub fn dials_data() -> MeshData {
         }
         m.append(data);
     };
-    let tens: Vec<(f32, u32)> = (0..=6).map(|i| (i as f32 / 6.0, i * 20)).collect();
-    add(0.0, 0.0, dial_data(SPEED_RADIUS, 12, &tens, None));
+    add(0.0, 0.0, speedometer_data());
     let percent = [(0.0, 0), (0.5, 50), (1.0, 100)];
     for (x, colour) in [(-SMALL_X, GREEN), (SMALL_X, RED)] {
         add(x, 0.0, dial_data(SMALL_RADIUS, 10, &percent, Some(colour)));
@@ -770,6 +776,7 @@ pub fn move_parts(
 mod tests {
     use super::*;
     use crate::mesh_data::test_util::assert_valid;
+    use crate::physics::V_MAX;
 
     fn at_rest() -> Reading {
         let train = Train {
@@ -846,7 +853,7 @@ mod tests {
             m
         };
         let percent = [(0.0, 0), (0.5, 50), (1.0, 100)];
-        let mut speed = dial_data(SPEED_RADIUS, 12, &percent, None);
+        let mut speed = speedometer_data();
         speed.append(raised(limit_data(), 0.007));
         speed.append(raised(needle_data(SPEED_RADIUS, WHITE), 0.010));
         let mut small = dial_data(SMALL_RADIUS, 10, &percent, Some(GREEN));
@@ -895,11 +902,11 @@ mod tests {
         // Where the tip points, seen by the driver: x to the right, y up.
         let tip = |kmh: f32| Quat::from_rotation_z(needle(kmh / DIAL_KMH)) * Vec3::Y;
         assert!(tip(0.0).x < -0.5 && tip(0.0).y < 0.0);
-        assert!(tip(60.0).distance(Vec3::Y) < 1e-4);
-        assert!(tip(120.0).x > 0.5 && tip(120.0).y < 0.0);
+        assert!(tip(75.0).distance(Vec3::Y) < 1e-4);
+        assert!(tip(140.0).x > 0.5 && tip(140.0).y < 0.0 && V_MAX * 3.6 < DIAL_KMH);
         assert!(needle(5.0) > -PI && needle(5.0) == needle(1.03) && needle(-1.0) == SWEEP);
         let mut reading = at_rest();
-        for (speed, kmh) in [(25.0, 90.0), (-10.0, 36.0)] {
+        for (speed, kmh) in [(25.0, 90.0), (-10.0, 36.0), (125.0 / 3.6, 125.0)] {
             let train = Train {
                 head_s: 500.0,
                 speed,
@@ -921,6 +928,7 @@ mod tests {
         assert_eq!(figures(9.96), ([None, Some(1), Some(0)], false));
         assert_eq!(figures(83.4), ([None, Some(8), Some(3)], false));
         assert_eq!(figures(120.0), ([Some(1), Some(2), Some(0)], false));
+        assert_eq!(figures(139.6), ([Some(1), Some(4), Some(0)], false));
         assert_eq!(figures(100.4), ([Some(1), Some(0), Some(0)], false));
     }
 
