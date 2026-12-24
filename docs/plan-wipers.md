@@ -70,3 +70,13 @@ On a new branch `feat/wipers` from `main`. Each one leaves the game playable, wi
 
 ## Not included
 Drops on the side windows, wipers seen from outside or on the other train, washer fluid, mist on the inside, snow, and wipers that start by themselves.
+
+## Built: results and what differs from the plan
+- **Two commits instead of three** for the drops and the wiper, then the sound, as both live in `src/wipers.rs`.
+- **`ScreenSpaceTransmission` is always on the camera,** not only in rain in the cab. Adding it later would make Bevy build every pipeline anew. The picture is only copied while the glass is drawn.
+- **Drops are blended in** at their edges instead of discarding pixels, so they are smooth and do not hide the falling rain.
+- **The sound is a loop** that follows the speed of the blade, instead of one sound per stroke. The rain gives way to it.
+- **The parked wiper** lies 10 degrees above the lower edge, across the lowest part of the view.
+- **Drops do not run together or leave trails.**
+- **Frame time** at 2880 x 1864, cab 1300 m, rain by day, wipers fast, three runs each: 9.7 ms before and 11.2 ms after. Chase view in clear weather, one run each: 13.1 ms and 13.2 ms.
+- **Not checked:** how drops and wiper look in motion, how the wiper sounds, and changing view or pausing in the running game. The pause and the key are covered by tests.
