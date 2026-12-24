@@ -9,7 +9,7 @@ use crate::mesh_data::{MeshData, hash01};
 use crate::route::Building;
 use crate::scenery::{chunk_key, merge_by_chunk, srgb};
 use crate::terrain::Terrain;
-use crate::textures::{Content, repeating_image};
+use crate::textures::{Content, repeating_image, repeating_image_with_alpha};
 
 /// How far walls reach below the lowest ground point of a footprint (m).
 const WALL_FOOTING: f32 = 1.0;
@@ -325,7 +325,7 @@ fn pane(x: usize, y: usize) -> Pane {
 }
 
 /// `TILES` x `TILES` windows in linear light, coloured by pane and number of the window.
-fn window_pixels(colour: impl Fn(Pane, u32) -> Vec3) -> Vec<Vec3> {
+fn window_pixels<T>(colour: impl Fn(Pane, u32) -> T) -> Vec<T> {
     let side = TILE * TILES;
     (0..side * side)
         .map(|i| {
@@ -336,15 +336,15 @@ fn window_pixels(colour: impl Fn(Pane, u32) -> Vec3) -> Vec<Vec3> {
         .collect()
 }
 
-/// Windows on a white wall, all alike.
+/// Windows on a white wall, all alike. The alpha says where there is glass.
 fn window_texture() -> Image {
-    let glass = Color::srgb(0.24, 0.29, 0.35).to_linear().to_vec3();
+    let glass = Color::srgb(0.13, 0.16, 0.20).to_linear().to_vec4();
     let pixels = window_pixels(|pane, _| match pane {
-        Pane::Wall => Vec3::ONE,
-        Pane::Frame => Vec3::splat(0.62),
+        Pane::Wall => Vec3::ONE.extend(0.0),
+        Pane::Frame => Vec3::splat(0.62).extend(0.0),
         Pane::Glass => glass,
     });
-    repeating_image(pixels, TILE * TILES, Content::Colour)
+    repeating_image_with_alpha(pixels, TILE * TILES, Content::Colour)
 }
 
 /// The light behind a window, if it is lit: more or less yellow, some with the curtains drawn.
@@ -734,9 +734,18 @@ mod tests {
             (start, size) = (start + level.len(), size / 2);
         }
         assert_eq!(start, data.len());
-        // The corners of the tile are bare wall.
-        assert_eq!(data[..4], [255; 4]);
-        assert_eq!(data[side * side * 4 - 4..side * side * 4], [255; 4]);
+        // The corners of the tile are bare wall, without glass.
+        let bare = [255, 255, 255, 0];
+        assert_eq!(data[..4], bare);
+        assert_eq!(data[side * side * 4 - 4..side * side * 4], bare);
+        // From afar, there is as much glass as from close by.
+        let glass = |p: &[u8]| p.chunks(4).map(|p| p[3] as f32).sum::<f32>() / (p.len() / 4) as f32;
+        let last = glass(&data[data.len() - 4..]);
+        assert!(
+            (glass(&data[..side * side * 4]) - last).abs() < 3.0,
+            "{last}"
+        );
+        assert!(last > 20.0);
     }
 
     #[test]
