@@ -18,8 +18,8 @@ use crate::signals::{Signals, Situations};
 use crate::track::Track;
 use crate::train::{Step, Train, start_head, train_length};
 
-/// (arrive, depart) at every station from Stavanger to Sandnes, seconds after the
-/// full hour at which the clock of the chosen time of day starts.
+/// (arrive, depart) at every station from Stavanger on, seconds after the full hour at which
+/// the clock of the chosen time of day starts. A run past the end of either list is not offered.
 const OUTBOUND_TIMES: [(f32, f32); 6] = [
     (0.0, 0.0),
     (125.0, 150.0),
@@ -39,6 +39,35 @@ const RETURN_TIMES: [(f32, f32); 6] = [
 ];
 /// A leg starts this long before its first departure (s).
 const LEAD_IN: f32 = 20.0;
+/// Added to all of [`RETURN_TIMES`] (s), so that every return leg starts after its outbound leg
+/// has arrived.
+const RETURN_LATER: f32 = 0.0;
+
+/// When the trains are at the stations, by index along the line.
+#[derive(Clone, Copy)]
+struct Times<'a> {
+    outbound: &'a [(f32, f32)],
+    back: &'a [(f32, f32)],
+    /// Added to all times on the way back.
+    back_later: f32,
+}
+
+const TIMES: Times = Times {
+    outbound: &OUTBOUND_TIMES,
+    back: &RETURN_TIMES,
+    back_later: RETURN_LATER,
+};
+
+impl Times<'_> {
+    fn at(&self, leg: Leg, station: usize) -> Option<(f32, f32)> {
+        let (times, later) = match leg {
+            Leg::Outbound => (self.outbound, 0.0),
+            Leg::Return => (self.back, self.back_later),
+        };
+        let (arrive, depart) = *times.get(station)?;
+        Some((arrive + later, depart + later))
+    }
+}
 
 const DOOR_OPEN_TIME: f32 = 2.0;
 const DOOR_CLOSE_TIME: f32 = 3.0;
@@ -81,33 +110,71 @@ pub enum Leg {
     Return,
 }
 
-/// The part of the line that is driven, there and back.
+/// The part of the line that is driven, there and back. The names are those in the settings file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Section {
     /// Stavanger - Mariero.
     North,
     /// Mariero - Sandnes.
     South,
+    /// Stavanger - Sandnes, which was the whole line once.
     #[default]
     Whole,
+    /// Sandnes - Bryne.
+    Far,
+    /// Stavanger - Bryne.
+    Full,
 }
 
 impl Section {
-    /// In the order in which the player can choose them.
-    const ALL: [Section; 3] = [Section::North, Section::South, Section::Whole];
+    /// In the order in which the player can choose them: the parts along the line, then the
+    /// long runs.
+    pub const ALL: [Section; 5] = [
+        Section::North,
+        Section::South,
+        Section::Far,
+        Section::Whole,
+        Section::Full,
+    ];
 
-    /// The one `by` places further on in the list, which goes round.
-    fn step(self, by: usize) -> Self {
+    /// Those that can be driven both ways on this route.
+    pub fn offered(route: &Route) -> Vec<Self> {
+        Self::offered_at(route, &TIMES)
+    }
+
+    fn offered_at(route: &Route, times: &Times) -> Vec<Self> {
+        let both = [Leg::Outbound, Leg::Return];
+        let runs =
+            |s: &Self| (both.iter()).all(|l| Service::at_times(route, *s, *l, times).is_some());
+        Self::ALL.into_iter().filter(runs).collect()
+    }
+
+    /// The next one of these to the right or left in the list, which goes round.
+    fn next(self, offered: &[Self], right: bool) -> Self {
+        let n = Self::ALL.len();
         let now = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
-        Self::ALL[(now + by) % Self::ALL.len()]
+        (1..=n)
+            .map(|by| Self::ALL[(now + if right { by } else { n - by }) % n])
+            .find(|s| offered.contains(s))
+            .unwrap_or(self)
+    }
+
+    /// This one if it is among these, or else the usual one, or else any.
+    fn or_usual(self, offered: &[Self]) -> Option<Self> {
+        [self, Self::default()]
+            .into_iter()
+            .find(|s| offered.contains(s))
+            .or(offered.first().copied())
     }
 
     /// Its stations, by index along the line.
-    fn stations(self) -> std::ops::RangeInclusive<usize> {
+    pub fn stations(self) -> std::ops::RangeInclusive<usize> {
         match self {
             Section::North => 0..=2,
             Section::South => 2..=5,
             Section::Whole => 0..=5,
+            Section::Far => 5..=10,
+            Section::Full => 0..=10,
         }
     }
 }
@@ -301,10 +368,11 @@ pub struct Service {
 }
 
 /// The stops along the route with their platforms, in order of increasing `s` (times unset).
+/// A station without a platform that is long enough is left out, and the others keep their index.
 pub fn stop_points(route: &Route) -> Vec<StopPoint> {
     let length = train_length();
     let mut stops = Vec::new();
-    for st in &route.stations {
+    for (station, st) in route.stations.iter().enumerate() {
         let mut fits: Vec<&Platform> = route
             .platforms
             .iter()
@@ -316,14 +384,14 @@ pub fn stop_points(route: &Route) -> Vec<StopPoint> {
             continue;
         };
         // Centred on the platform, except at the start of the line where the train begins.
-        let head_s = if stops.is_empty() {
+        let head_s = if station == 0 {
             start_head()
         } else {
             (platform.s0 + platform.s1 + length) / 2.0
         };
         stops.push(StopPoint {
             name: st.name.clone(),
-            station: stops.len(),
+            station,
             platform: platform.clone(),
             both_sides: fits.iter().any(|p| p.side != platform.side),
             head_s,
@@ -335,20 +403,28 @@ pub fn stop_points(route: &Route) -> Vec<StopPoint> {
 }
 
 impl Service {
-    /// The service for one leg, or `None` if the route lacks the stations of the timetable.
+    /// The service for one leg, or `None` if the route lacks a station of the section or the
+    /// timetable has no times for it.
     pub fn new(route: &Route, section: Section, leg: Leg) -> Option<Self> {
+        Self::at_times(route, section, leg, &TIMES)
+    }
+
+    /// The first leg of the game. Another run than the `wanted` one if that is not offered, and
+    /// `None` if none is.
+    pub fn first(route: &Route, wanted: Section) -> Option<Self> {
+        let section = wanted.or_usual(&Section::offered(route))?;
+        Self::new(route, section, Leg::Outbound)
+    }
+
+    fn at_times(route: &Route, section: Section, leg: Leg, times: &Times) -> Option<Self> {
         let mut stops = stop_points(route);
-        let times = match leg {
-            Leg::Outbound => OUTBOUND_TIMES,
-            Leg::Return => RETURN_TIMES,
-        };
-        if stops.len() != times.len() {
+        stops.retain(|stop| section.stations().contains(&stop.station));
+        if stops.len() != section.stations().count() {
             return None;
         }
-        for (stop, (arrive, depart)) in stops.iter_mut().zip(times) {
-            (stop.arrive, stop.depart) = (arrive, depart);
+        for stop in &mut stops {
+            (stop.arrive, stop.depart) = times.at(leg, stop.station)?;
         }
-        let mut stops = stops[section.stations()].to_vec();
         if leg == Leg::Return {
             stops.reverse();
         }
@@ -701,15 +777,9 @@ pub fn update_service(
         }
         return;
     }
-    let choice = if keys.just_pressed(KeyCode::ArrowRight) {
-        1
-    } else if keys.just_pressed(KeyCode::ArrowLeft) {
-        Section::ALL.len() - 1
-    } else {
-        0
-    };
-    if service.phase == Phase::Briefing && choice > 0 {
-        let section = service.section.step(choice);
+    let right = keys.just_pressed(KeyCode::ArrowRight);
+    if service.phase == Phase::Briefing && (right || keys.just_pressed(KeyCode::ArrowLeft)) {
+        let section = service.section.next(&Section::offered(&route), right);
         if let Some(chosen) = Service::new(&route, section, service.leg) {
             *service = chosen;
             *train = Train {
@@ -792,9 +862,66 @@ pub fn clock_text(time: TimeOfDay, clock: f32) -> String {
 }
 
 #[cfg(test)]
+pub mod test_util {
+    use std::path::Path;
+
+    use super::*;
+    use crate::route::{ASSET_DIR, Station, load_route};
+
+    pub const FAR_STATIONS: [&str; 5] = ["Skeiane", "Ganddal", "Øksnavadporten", "Klepp", "Bryne"];
+
+    /// The real route as far as Sandnes, whatever comes after it.
+    pub fn short_route() -> Route {
+        let (_, mut route) = load_route(Path::new(ASSET_DIR)).expect("route data");
+        route.stations.truncate(6);
+        let end = route.stations[5].s + 300.0;
+        route.platforms.retain(|p| p.s0 < end);
+        route
+    }
+
+    /// With made-up stations from Sandnes to Bryne, 2 km apart.
+    pub fn long_route() -> Route {
+        let mut route = short_route();
+        for (i, name) in FAR_STATIONS.into_iter().enumerate() {
+            let s = 17_000.0 + 2000.0 * i as f32;
+            let name = name.to_string();
+            route.stations.push(Station { name, s });
+            route.platforms.push(Platform {
+                s0: s - 80.0,
+                s1: s + 80.0,
+                side: if i % 2 == 0 { 1.0 } else { -1.0 },
+                inner: 1.7,
+                outer: 5.0,
+            });
+        }
+        route
+    }
+
+    /// Made-up times for all of them: 200 s from one station to the next, with 25 s of stop.
+    pub(super) fn long_times(test: impl FnOnce(&Times)) {
+        let outbound: Vec<_> = (0..11).map(|i| 200.0 * i as f32).collect();
+        let back: Vec<_> = outbound.iter().map(|t| 2000.0 - t).collect();
+        let stop = |t: Vec<f32>| t.iter().map(|t| (*t, t + 25.0)).collect::<Vec<_>>();
+        test(&Times {
+            outbound: &stop(outbound),
+            back: &stop(back),
+            back_later: 3000.0,
+        });
+    }
+
+    /// A leg on the made-up line.
+    pub fn long_service(section: Section, leg: Leg) -> Service {
+        let mut service = None;
+        long_times(|times| service = Service::at_times(&long_route(), section, leg, times));
+        service.expect("all stations and times are there")
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
 
+    use super::test_util::{long_route, long_service, long_times, short_route};
     use super::*;
     use crate::controls::Inputs;
     use crate::oncoming::{Oncoming, departures};
@@ -880,6 +1007,158 @@ mod tests {
     #[test]
     fn no_service_without_stations() {
         assert!(Service::new(&Route::default(), Section::Whole, Leg::Outbound).is_none());
+    }
+
+    #[test]
+    fn a_run_is_offered_once_its_stations_and_times_are_there() {
+        use Section::{Far, Full, North, South, Whole};
+        let (short, long) = (short_route(), long_route());
+        assert_eq!(Section::offered(&short), [North, South, Whole]);
+        long_times(|times| {
+            assert_eq!(Section::offered_at(&short, times), [North, South, Whole]);
+            let all = [North, South, Far, Whole, Full];
+            assert_eq!(Section::offered_at(&long, times), all);
+            // Times for one direction only, or not all the way.
+            let few = Times {
+                back: &times.back[..10],
+                ..*times
+            };
+            assert_eq!(Section::offered_at(&long, &few), [North, South, Whole]);
+            // One platform that is too short stops only the runs past it, and moves no times.
+            let mut gap = long_route();
+            let ganddal = gap.stations[7].s;
+            let platform = gap.platforms.iter_mut().find(|p| p.s1 > ganddal).unwrap();
+            platform.s1 = platform.s0 + 87.0;
+            assert_eq!(Section::offered_at(&gap, times), [North, South, Whole]);
+            assert_eq!(stop_points(&gap)[7].station, 8);
+        });
+        assert!(Section::offered(&Route::default()).is_empty());
+        assert!(Service::first(&Route::default(), Whole).is_none());
+    }
+
+    #[test]
+    fn a_saved_run_that_is_not_offered_gives_the_usual_one() {
+        let route = short_route();
+        let first = |wanted| Service::first(&route, wanted).unwrap().section;
+        assert_eq!(first(Section::South), Section::South);
+        assert_eq!(first(Section::Far), Section::Whole);
+        assert_eq!(first(Section::Full), Section::Whole);
+        let only = [Section::North];
+        assert_eq!(Section::Full.or_usual(&only), Some(Section::North));
+    }
+
+    #[test]
+    fn choosing_goes_round_the_offered_runs_both_ways() {
+        use Section::{Far, Full, North, South, Whole};
+        let three = vec![North, South, Whole];
+        for offered in [Section::ALL.to_vec(), three] {
+            let n = offered.len();
+            for (i, run) in offered.iter().enumerate() {
+                assert_eq!(run.next(&offered, true), offered[(i + 1) % n]);
+                assert_eq!(run.next(&offered, false), offered[(i + n - 1) % n]);
+            }
+        }
+        assert_eq!(Far.next(&[North, South, Whole], true), Whole);
+        assert_eq!(Full.next(&[Full], false), Full);
+    }
+
+    #[test]
+    fn every_run_of_the_long_line_has_its_stops_both_ways() {
+        let names: Vec<String> = long_route().stations.into_iter().map(|s| s.name).collect();
+        for (section, first, last) in [
+            (Section::North, "Stavanger", "Mariero"),
+            (Section::South, "Mariero", "Sandnes sentrum"),
+            (Section::Far, "Sandnes sentrum", "Bryne"),
+            (Section::Whole, "Stavanger", "Sandnes sentrum"),
+            (Section::Full, "Stavanger", "Bryne"),
+        ] {
+            let index = |name| names.iter().position(|n| n == name).unwrap();
+            let mut want = names[index(first)..=index(last)].to_vec();
+            for leg in [Leg::Outbound, Leg::Return] {
+                let service = long_service(section, leg);
+                let stops: Vec<_> = service.stops.iter().map(|s| s.name.clone()).collect();
+                assert_eq!(stops, want, "{section:?} {leg:?}");
+                for stop in &service.stops {
+                    assert_eq!(names[stop.station], stop.name);
+                }
+                // Always forward in time, and from a stop before the leg's first departure.
+                assert_eq!(service.clock, service.stops[0].depart - LEAD_IN);
+                let on = |w: &[StopPoint]| w[0].depart < w[1].arrive;
+                assert!(service.stops.windows(2).all(on));
+                want.reverse();
+            }
+        }
+        // Sandnes is on the way now.
+        let sandnes = &long_service(Section::Full, Leg::Outbound).stops[5];
+        assert_eq!((sandnes.arrive, sandnes.depart), (1000.0, 1025.0));
+        // The way back is later as a whole.
+        let bryne = &long_service(Section::Far, Leg::Return).stops[0];
+        assert_eq!((bryne.arrive, bryne.depart), (3000.0, 3025.0));
+    }
+
+    #[test]
+    fn ten_stops_give_up_to_a_thousand_points() {
+        let route = long_route();
+        for (leg, missed) in [(Leg::Outbound, None), (Leg::Return, Some(8))] {
+            let mut s = long_service(Section::Full, leg);
+            s.phase = Phase::Running;
+            for at in 1..=10 {
+                s.at = at;
+                s.phase = Phase::Running;
+                s.ride = Ride::default();
+                s.clock = s.stop().arrive;
+                let mark = s.stop().head_s;
+                if missed == Some(at) {
+                    let past = Train {
+                        head_s: mark + 300.0 * leg.dir(),
+                        speed: 20.0 * leg.dir(),
+                    };
+                    s.update(&NONE, &route, &past, &still(DT));
+                    assert_eq!(s.notice.unwrap().0, Notice::Missed(at));
+                    continue;
+                }
+                let halt = Step {
+                    stopped: true,
+                    ..still(DT)
+                };
+                let input = if s.platform_side() > 0.0 { RIGHT } else { LEFT };
+                s.update(&input, &route, &standing(mark), &halt);
+                assert_eq!(s.phase, Phase::Opening, "{at}");
+            }
+            assert!(s.at_terminus());
+            while s.phase != Phase::Finished {
+                let there = standing(s.stop().head_s);
+                s.update(&NONE, &route, &there, &still(DT));
+            }
+            let points = if missed.is_some() { 900 } else { 1000 };
+            assert_eq!(s.total(), (points, 1000));
+            assert_eq!(s.results.len(), 10);
+        }
+    }
+
+    #[test]
+    fn the_real_timetable_has_room_for_every_run() {
+        let (_, route) = real();
+        for section in Section::offered(&route) {
+            let out = Service::new(&route, section, Leg::Outbound).unwrap();
+            let back = Service::new(&route, section, Leg::Return).unwrap();
+            for leg in [&out, &back] {
+                let on = |w: &[StopPoint]| w[0].depart < w[1].arrive;
+                assert!(leg.stops.windows(2).all(on), "{section:?}");
+                assert!(leg.stops.iter().all(|s| s.arrive <= s.depart));
+            }
+            // The clock must not go back, even after some held signals.
+            let arrived = out.stops[out.stops.len() - 1].arrive + 3.0 * HOLD_DELAY;
+            assert!(
+                back.clock > arrived,
+                "{section:?}: {} {arrived}",
+                back.clock
+            );
+            // The other train's departures have been chosen.
+            for leg in [Leg::Outbound, Leg::Return] {
+                assert_ne!(departures(section, leg), [0.0; 3], "{section:?}");
+            }
+        }
     }
 
     #[test]
@@ -1516,7 +1795,9 @@ mod tests {
             let driven = match section {
                 Section::North => !south,
                 Section::South => south,
-                Section::Whole => true,
+                Section::Whole | Section::Full => true,
+                // No signal varies there yet.
+                Section::Far => false,
             };
             if driven {
                 both[usize::from(south)]
