@@ -184,7 +184,7 @@ struct GlassMaterial {
 
 impl Material for GlassMaterial {
     fn fragment_shader() -> ShaderRef {
-        "embedded://train_sim/windscreen.wesl".into()
+        "embedded://jaerbanen/windscreen.wesl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {

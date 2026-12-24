@@ -37,7 +37,7 @@ pub struct GroundDetail {
 
 impl MaterialExtension for GroundDetail {
     fn fragment_shader() -> ShaderRef {
-        "embedded://train_sim/ground.wesl".into()
+        "embedded://jaerbanen/ground.wesl".into()
     }
 
     fn deferred_fragment_shader() -> ShaderRef {
