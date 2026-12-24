@@ -3,7 +3,7 @@
 ## Context
 The doors chime and the panel shows the next station, but nobody speaks. After this, a Norwegian voice says that the doors are closing, and which station is next. `docs/plan-sound.md` and `docs/plan-passengers.md` both left this out.
 
-The repository is prepared for a public release, so nothing may go in that we lack the right to publish. The licences therefore come first in this plan.
+The repository is public, so nothing may go in that we lack the right to publish. The licences therefore come first in this plan.
 
 ## Decisions
 **You chose**

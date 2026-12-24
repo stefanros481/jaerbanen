@@ -1,6 +1,7 @@
-//! Plays the generated sounds, and the voice of the announcements. Loops run all the time and only change volume and pitch with
-//! the state of the train; one-shots are started by events. What is heard is decided in pure
-//! functions (`loop_mix`, `other_mix`, `Meeting`, `events`); `docs/plan-sound.md` has the reasoning.
+//! Plays the generated sounds, and the voice of the announcements. Loops run all the time and
+//! only change volume and pitch with the state of the train; one-shots are started by events.
+//! What is heard is decided in pure functions (`loop_mix`, `other_mix`, `Meeting`, `events`);
+//! `docs/plan-sound.md` has the reasoning.
 
 use std::collections::HashMap;
 use std::num::NonZero;
