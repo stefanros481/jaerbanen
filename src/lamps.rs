@@ -7,13 +7,14 @@ use bevy::prelude::*;
 
 use crate::camera::{self, CameraRig, anchor};
 use crate::conditions::{Conditions, TimeOfDay, Weather};
+use crate::facade::FacadeMaterial;
 use crate::track::Track;
 use crate::train::{OwnEndLight, Train};
 
 /// A material that depends on the conditions.
 #[derive(Component)]
-pub struct Switched {
-    pub material: Handle<StandardMaterial>,
+pub struct Switched<M: Asset = StandardMaterial> {
+    pub material: Handle<M>,
     pub glow: Glow,
 }
 
@@ -64,7 +65,7 @@ pub fn plugin(app: &mut App) {
     app.add_systems(Startup, spawn_own_headlight).add_systems(
         Update,
         (
-            switch.run_if(resource_changed::<Conditions>),
+            (switch, switch_facades).run_if(resource_changed::<Conditions>),
             place_own_headlight.after(camera::update_camera),
             light_near_lamps.after(camera::update_camera),
             light_own_ends.after(camera::update_camera),
@@ -129,6 +130,19 @@ fn switch(
     }
     for mut beam in &mut beams {
         (beam.intensity, beam.range) = (on * HEADLIGHT_LUMENS, on * HEADLIGHT_RANGE);
+    }
+}
+
+/// The same for the windows of buildings.
+fn switch_facades(
+    conditions: Res<Conditions>,
+    switched: Query<&Switched<FacadeMaterial>>,
+    mut materials: ResMut<Assets<FacadeMaterial>>,
+) {
+    for s in &switched {
+        if let Some(mut material) = materials.get_mut(&s.material) {
+            apply(&mut material.base, s.glow, *conditions);
+        }
     }
 }
 
@@ -254,6 +268,31 @@ mod tests {
         let mut m = StandardMaterial::default();
         apply(&mut m, glow, Conditions { time, weather });
         m
+    }
+
+    #[test]
+    fn windows_of_buildings_are_lit_only_when_it_is_dark() {
+        for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Night] {
+            let mut world = World::new();
+            world.insert_resource(Conditions {
+                time,
+                weather: Weather::Clear,
+            });
+            let mut materials = Assets::<FacadeMaterial>::default();
+            let material = materials.add(crate::facade::facade_material(
+                &mut Assets::default(),
+                StandardMaterial::default(),
+            ));
+            world.insert_resource(materials);
+            world.spawn(Switched {
+                material: material.clone(),
+                glow: Glow::Lit(LinearRgba::WHITE),
+            });
+            world.run_system_once(switch_facades).unwrap();
+            let materials = world.resource::<Assets<FacadeMaterial>>();
+            let light = materials.get(&material).unwrap().base.emissive.red;
+            assert_eq!(light > 0.0, time != TimeOfDay::Day, "{time:?}");
+        }
     }
 
     #[test]

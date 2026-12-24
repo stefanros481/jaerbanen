@@ -3,6 +3,7 @@
 
 use bevy::prelude::*;
 
+use crate::facade::{FacadeMaterial, Surface, facade_material};
 use crate::lamps::{Glow, Switched};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::Building;
@@ -46,6 +47,11 @@ const WALL_COLOURS: [(f32, f32, f32); 6] = [
     (0.78, 0.74, 0.62),
     (0.42, 0.44, 0.46),
 ];
+/// The one of them that is brick.
+const BRICK_COLOUR: usize = 3;
+/// Pitched houses up to this height (m) are mostly made of wood, by this share.
+const HOUSE_HEIGHT: f32 = 10.0;
+const TIMBER_SHARE: f32 = 0.8;
 const ROOF_COLOURS: [(f32, f32, f32); 3] =
     [(0.22, 0.22, 0.23), (0.35, 0.18, 0.13), (0.45, 0.45, 0.44)];
 
@@ -244,11 +250,33 @@ fn push_roof(m: &mut MeshData, b: &Building) {
     }
 }
 
+/// What the walls and the roof are made of, by the colour of the walls and a `random` number.
+fn surfaces(b: &Building, colour: usize, random: f32) -> (Surface, Surface) {
+    let house = b.is_pitched() && b.height <= HOUSE_HEIGHT;
+    let walls = match colour {
+        BRICK_COLOUR => Surface::Brick,
+        _ if house && random < TIMBER_SHARE => Surface::Timber,
+        _ => Surface::Render,
+    };
+    let roof = if b.is_pitched() {
+        Surface::Tiles
+    } else {
+        Surface::Felt
+    };
+    (walls, roof)
+}
+
+fn made_of(surface: Surface, [r, g, b, _]: [f32; 4]) -> [f32; 4] {
+    [r, g, b, surface.alpha()]
+}
+
 /// Walls around every ring plus the roof, vertex coloured by `seed`.
 pub fn building_data(b: &Building, seed: u32, terrain: &Terrain) -> MeshData {
     let mut m = MeshData::default();
     let pick = |n: usize, k: u32| ((hash01(seed, k, 3) * n as f32) as usize).min(n - 1);
-    let (wr, wg, wb) = WALL_COLOURS[pick(WALL_COLOURS.len(), 1)];
+    let wall = pick(WALL_COLOURS.len(), 1);
+    let (wr, wg, wb) = WALL_COLOURS[wall];
+    let (walls, roof) = surfaces(b, wall, hash01(seed, 4, 3));
     let (rr, rg, rb) = ROOF_COLOURS[pick(ROOF_COLOURS.len(), 2)];
 
     let bottom = b.base - WALL_FOOTING;
@@ -268,9 +296,9 @@ pub fn building_data(b: &Building, seed: u32, terrain: &Terrain) -> MeshData {
             push_convex(&mut m, &inside, -w.outward);
         }
     }
-    m.fill_color(srgb(wr, wg, wb));
+    m.fill_color(made_of(walls, srgb(wr, wg, wb)));
     push_roof(&mut m, b);
-    m.fill_color(srgb(rr, rg, rb));
+    m.fill_color(made_of(roof, srgb(rr, rg, rb)));
     m
 }
 
@@ -351,17 +379,18 @@ pub fn building_chunks(buildings: &[Building], terrain: &Terrain) -> Vec<MeshDat
 pub fn spawn_buildings(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
+    materials: &mut Assets<FacadeMaterial>,
     images: &mut Assets<Image>,
     buildings: &[Building],
     terrain: &Terrain,
 ) {
-    let material = materials.add(StandardMaterial {
+    let base = StandardMaterial {
         base_color_texture: Some(images.add(window_texture())),
         emissive_texture: Some(images.add(light_texture())),
         perceptual_roughness: 0.85,
         ..default()
-    });
+    };
+    let material = materials.add(facade_material(images, base));
     commands.spawn(Switched {
         material: material.clone(),
         glow: Glow::Lit(WINDOW_LIGHT),
@@ -586,6 +615,25 @@ mod tests {
                 let low = points[p].y.min(points[q].y);
                 assert!(b.is_pitched() && low == b.top(), "{i}: hole at {p}-{q}");
             }
+        }
+    }
+
+    #[test]
+    fn only_pitched_roofs_have_tiles() {
+        let flat = Building {
+            roof: vec![0, 1, 2, 0, 2, 3],
+            ridge: vec![],
+            drop: vec![],
+            ..gabled(false)
+        };
+        for (b, roof) in [(gabled(false), Surface::Tiles), (flat, Surface::Felt)] {
+            for colour in 0..WALL_COLOURS.len() {
+                let (walls, on_top) = surfaces(&b, colour, 0.1);
+                assert_eq!(on_top, roof);
+                assert_eq!(walls == Surface::Brick, colour == BRICK_COLOUR);
+            }
+            let m = building_data(&b, 1, &level(3.0));
+            assert_eq!(m.colors.last().unwrap()[3], roof.alpha());
         }
     }
 

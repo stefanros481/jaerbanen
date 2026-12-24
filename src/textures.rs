@@ -10,22 +10,21 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 pub enum Content {
     /// Linear light, stored as sRGB.
     Colour,
-    /// Three separate values from 0 to 1, stored as they are.
+    /// Separate values from 0 to 1, stored as they are.
     Values,
 }
 
 /// A square image followed by all its smaller versions down to one pixel, as bytes.
 /// Each pixel is the average of four in linear light, so that all have the same brightness.
-fn mip_chain(mut pixels: Vec<Vec3>, mut size: usize, content: Content) -> Vec<u8> {
+fn mip_chain(mut pixels: Vec<Vec4>, mut size: usize, content: Content) -> Vec<u8> {
     let mut data = Vec::with_capacity(size * size * 16 / 3 + 4);
     loop {
         for p in &pixels {
             data.extend(match content {
-                Content::Colour => Color::linear_rgb(p.x, p.y, p.z).to_srgba().to_u8_array(),
-                Content::Values => {
-                    let [r, g, b] = (*p * 255.0).round().to_array().map(|v| v as u8);
-                    [r, g, b, 255]
-                }
+                Content::Colour => Color::linear_rgba(p.x, p.y, p.z, p.w)
+                    .to_srgba()
+                    .to_u8_array(),
+                Content::Values => (*p * 255.0).round().to_array().map(|v| v as u8),
             });
         }
         if size == 1 {
@@ -45,6 +44,12 @@ fn mip_chain(mut pixels: Vec<Vec3>, mut size: usize, content: Content) -> Vec<u8
 /// A repeating image of `size` x `size` pixels, a power of two. Bevy makes no smaller versions
 /// of generated images, and without them distant surfaces shimmer.
 pub fn repeating_image(pixels: Vec<Vec3>, size: usize, content: Content) -> Image {
+    let opaque = pixels.into_iter().map(|p| p.extend(1.0)).collect();
+    repeating_image_with_alpha(opaque, size, content)
+}
+
+/// The same with a fourth value in the alpha.
+pub fn repeating_image_with_alpha(pixels: Vec<Vec4>, size: usize, content: Content) -> Image {
     assert!(size.is_power_of_two() && pixels.len() == size * size);
     let mut image = Image::new_uninit(
         Extent3d {

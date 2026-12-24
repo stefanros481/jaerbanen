@@ -12,7 +12,7 @@ use crate::mesh_data::{MeshData, hash01};
 use crate::textures::{Content, repeating_image};
 
 /// Side of all textures here in pixels.
-const SIZE: usize = 512;
+pub(crate) const SIZE: usize = 512;
 /// Sides of the ground that one texture covers (m).
 pub const ASPHALT_TILE: f32 = 4.0;
 pub const PAVING_TILE: f32 = 4.8;
@@ -118,7 +118,7 @@ fn noise(p: Vec2, seed: u32, wrap: impl Fn(i32) -> u32) -> f32 {
 
 /// Noise that repeats: `cells` random values per side of the texture, then twice as many at
 /// half the strength, and so on.
-fn tiling_noise(uv: Vec2, cells: u32, octaves: u32, seed: u32) -> f32 {
+pub(crate) fn tiling_noise(uv: Vec2, cells: u32, octaves: u32, seed: u32) -> f32 {
     let (mut sum, mut total, mut strength) = (0.0, 0.0, 1.0);
     for k in 0..octaves {
         let n = cells << k;
@@ -168,7 +168,7 @@ fn nearest(uv: Vec2, cells: u32, seed: u32) -> Nearest {
     }
 }
 
-fn pixels(f: impl Fn(Vec2) -> Vec3) -> Vec<Vec3> {
+pub(crate) fn pixels(f: impl Fn(Vec2) -> Vec3) -> Vec<Vec3> {
     (0..SIZE * SIZE)
         .map(|i| f((Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) / SIZE as f32))
         .map(|p| p.clamp(Vec3::ZERO, Vec3::ONE))
@@ -176,7 +176,7 @@ fn pixels(f: impl Fn(Vec2) -> Vec3) -> Vec<Vec3> {
 }
 
 /// Moves each channel so that it averages 0.5.
-fn centred(mut pixels: Vec<Vec3>) -> Vec<Vec3> {
+pub(crate) fn centred(mut pixels: Vec<Vec3>) -> Vec<Vec3> {
     let shift = 0.5 - mean(&pixels);
     for p in &mut pixels {
         *p = (*p + shift).clamp(Vec3::ZERO, Vec3::ONE);

@@ -5,6 +5,7 @@ mod camera;
 mod conditions;
 mod controls;
 mod devshot;
+mod facade;
 mod gradient_posts;
 mod ground_textures;
 mod hud;
@@ -72,6 +73,7 @@ fn main() {
             devshot::plugin,
             sound::plugin,
             ground_textures::plugin,
+            facade::plugin,
             shadows::plugin,
             lamps::plugin,
             rain::plugin,
@@ -147,6 +149,7 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut ground: ResMut<Assets<ground_textures::GroundMaterial>>,
+    mut facades: ResMut<Assets<facade::FacadeMaterial>>,
     mut images: ResMut<Assets<Image>>,
     (conditions, settings): (Res<conditions::Conditions>, Res<settings::Settings>),
 ) {
@@ -173,7 +176,7 @@ fn setup(
             buildings::spawn_buildings(
                 &mut commands,
                 &mut meshes,
-                &mut materials,
+                &mut facades,
                 &mut images,
                 &features.buildings,
                 &terrain,
