@@ -568,7 +568,7 @@ pub fn road_chunks(roads: &[Road], terrain: &Terrain) -> Vec<MeshData> {
 fn stop_marks(route: &Route) -> Vec<(Platform, f32)> {
     let mut marks = Vec::new();
     for leg in [Leg::Outbound, Leg::Return] {
-        let stops = Service::new(route, Section::Whole, leg).map_or(Vec::new(), |s| s.stops);
+        let stops = Service::new(route, Section::Full, leg).map_or(Vec::new(), |s| s.stops);
         for stop in stops.into_iter().skip(1) {
             let lead_s = match leg {
                 Leg::Outbound => stop.head_s,
@@ -939,8 +939,8 @@ mod tests {
 
     #[test]
     fn real_platform_lamps_stand_clear_of_everything() {
-        use crate::lineside::test_util::with_long_and_short;
-        with_long_and_short(|around, route| {
+        use crate::lineside::test_util::with_real;
+        with_real(|around, route| {
             let placed = place_lineside(around, route);
             let poles: Vec<Vec3> = crate::wires::supports(around, &placed.avoid)
                 .iter()

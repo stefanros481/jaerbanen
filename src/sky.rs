@@ -618,7 +618,7 @@ mod tests {
         ] {
             let conditions = Conditions::parse(None, Some(weather));
             world.insert_resource(conditions);
-            world.insert_resource(Settings::with_picture(picture));
+            world.insert_resource(Settings::for_shot(picture, default()));
             world.run_system_once(draw_as_set).unwrap();
             let msaa = *world.get::<Msaa>(camera).unwrap();
             assert_eq!(msaa == Msaa::default(), picture == Picture::High);

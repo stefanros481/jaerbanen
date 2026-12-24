@@ -20,28 +20,38 @@ use crate::train::{Step, Train, start_head, train_length};
 
 /// (arrive, depart) at every station from Stavanger on, seconds after the full hour at which
 /// the clock of the chosen time of day starts. A run past the end of either list is not offered.
-const OUTBOUND_TIMES: [(f32, f32); 6] = [
+const OUTBOUND_TIMES: [(f32, f32); 11] = [
     (0.0, 0.0),
     (125.0, 150.0),
     (315.0, 340.0),
     (520.0, 545.0),
     (670.0, 695.0),
-    (975.0, 975.0),
+    (975.0, 1000.0),
+    (1080.0, 1105.0),
+    (1265.0, 1290.0),
+    (1505.0, 1530.0),
+    (1665.0, 1690.0),
+    (1920.0, 1920.0),
 ];
 /// The same for the way back, in the same order of stations.
-const RETURN_TIMES: [(f32, f32); 6] = [
+const RETURN_TIMES: [(f32, f32); 11] = [
     (2240.0, 2240.0),
     (2090.0, 2115.0),
     (1900.0, 1925.0),
     (1695.0, 1720.0),
     (1545.0, 1570.0),
-    (1260.0, 1260.0),
+    (1235.0, 1260.0),
+    (1130.0, 1155.0),
+    (955.0, 980.0),
+    (720.0, 745.0),
+    (560.0, 585.0),
+    (330.0, 330.0),
 ];
 /// A leg starts this long before its first departure (s).
 const LEAD_IN: f32 = 20.0;
 /// Added to all of [`RETURN_TIMES`] (s), so that every return leg starts after its outbound leg
 /// has arrived.
-const RETURN_LATER: f32 = 0.0;
+const RETURN_LATER: f32 = 1800.0;
 
 /// When the trains are at the stations, by index along the line.
 #[derive(Clone, Copy)]
@@ -95,8 +105,6 @@ const BUFFER_PENALTY: f32 = 10.0;
 const WRONG_DOOR_PENALTY: f32 = 5.0;
 const MAX_OVERSPEED_PENALTY: f32 = 10.0;
 const RED_SIGNAL_PENALTY: f32 = 30.0;
-/// The timetable allows this much for a held signal (s).
-const HOLD_DELAY: f32 = 50.0;
 /// Exceeding the speed limit costs points from this much over it (km/h).
 const SPEEDING_MARGIN: f32 = 5.0;
 
@@ -356,6 +364,8 @@ pub struct Service {
     pub door_side: f32,
     /// Seconds after 12:00:00, or the hour of another time of day.
     pub clock: f32,
+    /// What rounding has left out of the clock (s).
+    clock_rest: f32,
     pub results: Vec<StopResult>,
     pub notice: Option<(Notice, f32)>,
     /// The leg has gone back to a station, for another try from there.
@@ -432,6 +442,7 @@ impl Service {
             section,
             leg,
             clock: stops[0].depart - LEAD_IN,
+            clock_rest: 0.0,
             door_side: stops[0].platform.side,
             stops,
             at: 0,
@@ -469,6 +480,20 @@ impl Service {
             self.phase,
             Phase::Briefing | Phase::Finished | Phase::Failed
         )
+    }
+
+    /// Moves the clock on. After half an hour it goes in steps of 0.2 ms, and losing a part of
+    /// that in every frame would make it slow. What rounding leaves out is kept for the next one.
+    fn tick(&mut self, dt: f32) {
+        let time = dt + self.clock_rest;
+        let clock = self.clock + time;
+        self.clock_rest = time - (clock - self.clock);
+        self.clock = clock;
+    }
+
+    /// Seconds since the clock showed `time`, finer than the steps of the clock.
+    pub fn since(&self, time: f32) -> f32 {
+        self.clock - time + self.clock_rest
     }
 
     /// The driver's input as the train gets it: brakes on, no traction while it is held.
@@ -530,7 +555,7 @@ impl Service {
         if matches!(self.phase, Phase::Finished | Phase::Failed) {
             return;
         }
-        self.clock += step.dt;
+        self.tick(step.dt);
         if let Some((_, left)) = &mut self.notice {
             *left -= step.dt;
             if *left <= 0.0 {
@@ -597,11 +622,11 @@ impl Service {
         self.notify(Notice::PassedRed);
     }
 
-    /// Moves the rest of the timetable, so that waiting at a signal costs no points.
-    fn delay(&mut self) {
+    /// Moves the rest of the timetable by `time` (s), so that waiting at a signal costs no points.
+    fn delay(&mut self, time: f32) {
         for stop in &mut self.stops[self.at..] {
-            stop.arrive += HOLD_DELAY;
-            stop.depart += HOLD_DELAY;
+            stop.arrive += time;
+            stop.depart += time;
         }
         self.notify(Notice::Delayed);
     }
@@ -697,8 +722,8 @@ fn advance(
 ) {
     service.update(input, route, train, step);
     let events = signals.update(service, train, step);
-    if events.delayed {
-        service.delay();
+    if let Some(time) = events.delay {
+        service.delay(time);
     }
     if events.passed_red {
         service.passed_red(events.penalty);
@@ -920,6 +945,7 @@ pub mod test_util {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::LazyLock;
 
     use super::test_util::{long_route, long_service, long_times, short_route};
     use super::*;
@@ -928,7 +954,11 @@ mod tests {
     use crate::passengers::test_util::real_areas;
     use crate::physics::{Grip, Reverser, WET_GRIP, full_traction};
     use crate::route::{ASSET_DIR, load_route};
-    use crate::signals::{DistantAspect, MainAspect, SIGNALS, Situation, varying};
+    use crate::signals::test_util::signal_at;
+    use crate::signals::{
+        DistantAspect, MainAspect, MainSignal, PARTS, SIGNALS, Situation, hold_delay, part_of,
+        varying,
+    };
     use crate::track::Track;
     use crate::train::step_train;
 
@@ -972,13 +1002,15 @@ mod tests {
     #[test]
     fn stops_fit_their_platforms_in_both_directions() {
         let (_, route) = real();
-        let out = Service::new(&route, Section::Whole, Leg::Outbound).unwrap();
-        let back = Service::new(&route, Section::Whole, Leg::Return).unwrap();
+        let out = Service::new(&route, Section::Full, Leg::Outbound).unwrap();
+        let back = Service::new(&route, Section::Full, Leg::Return).unwrap();
         let heads: Vec<f32> = out.stops.iter().map(|s| s.head_s).collect();
-        for (h, want) in heads
-            .iter()
-            .zip([130.5, 1390.25, 4166.65, 7261.1, 8959.7, 14673.2])
-        {
+        let wanted = [
+            130.5, 1390.25, 4166.65, 7261.1, 8959.7, 14673.2, 15368.0, 18122.7, 22541.8, 24674.1,
+            29505.0,
+        ];
+        assert_eq!(heads.len(), wanted.len());
+        for (h, want) in heads.iter().zip(wanted) {
             assert!((h - want).abs() < 0.1, "{h} vs {want}");
         }
         let mut back_heads: Vec<f32> = back.stops.iter().map(|s| s.head_s).collect();
@@ -999,9 +1031,12 @@ mod tests {
         let stops = stop_points(&route);
         assert_eq!(stops[0].platform.side, 1.0);
         assert!(stops[0].both_sides && stops[1..].iter().all(|s| !s.both_sides));
-        // Right at Paradis and Gausel, left at the others.
+        // Right at Paradis, Gausel, Skeiane and Klepp, left at the others.
         let sides: Vec<f32> = stops[1..].iter().map(|s| s.platform.side).collect();
-        assert_eq!(sides, [1.0, -1.0, -1.0, 1.0, -1.0]);
+        assert_eq!(
+            sides,
+            [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0]
+        );
     }
 
     #[test]
@@ -1034,6 +1069,35 @@ mod tests {
         });
         assert!(Section::offered(&Route::default()).is_empty());
         assert!(Service::first(&Route::default(), Whole).is_none());
+    }
+
+    #[test]
+    fn all_five_runs_are_offered_in_order_on_the_real_line() {
+        let (_, route) = real();
+        assert_eq!(Section::offered(&route), Section::ALL);
+        for section in Section::ALL {
+            assert_eq!(Service::first(&route, section).unwrap().section, section);
+        }
+    }
+
+    #[test]
+    fn the_clock_keeps_time_at_any_frame_rate() {
+        let (_, route) = real();
+        for fps in [30.0_f32, 60.0, 144.0, 240.0] {
+            let mut s = Service::new(&route, Section::Full, Leg::Return).unwrap();
+            let (begin, dt) = (s.clock, 1.0 / fps);
+            // Here one frame is so few steps of the clock that rounding shows.
+            assert!(begin > 2048.0);
+            let frames = (2000.0 * fps) as usize;
+            (0..frames).for_each(|_| s.tick(dt));
+            let passed = frames as f64 * f64::from(dt);
+            let shown = f64::from(s.clock) - f64::from(begin);
+            assert!((shown - passed).abs() < 0.01, "{shown} s for {passed} s");
+            // The other train goes by a finer time than the steps of the clock.
+            let before = s.since(begin);
+            s.tick(dt);
+            assert!((s.since(begin) - before - dt).abs() < 0.2 * dt, "{fps}");
+        }
     }
 
     #[test]
@@ -1148,7 +1212,14 @@ mod tests {
                 assert!(leg.stops.iter().all(|s| s.arrive <= s.depart));
             }
             // The clock must not go back, even after some held signals.
-            let arrived = out.stops[out.stops.len() - 1].arrive + 3.0 * HOLD_DELAY;
+            let most = |part| {
+                let here = varying(Leg::Outbound)
+                    .iter()
+                    .filter(|i| part_of(**i) == part);
+                here.map(|i| hold_delay(*i)).fold(0.0, f32::max)
+            };
+            let held: f32 = parts(section).map(most).sum();
+            let arrived = out.stops[out.stops.len() - 1].arrive + held.max(150.0);
             assert!(
                 back.clock > arrived,
                 "{section:?}: {} {arrived}",
@@ -1470,7 +1541,10 @@ mod tests {
         world.insert_resource(service);
         world.insert_resource(route);
         world.insert_resource(track);
-        world.insert_resource(Signals::new(Situation::Held(13)));
+        world.insert_resource(Signals::new(Situation::Held(signal_at(
+            Leg::Return,
+            5500.0,
+        ))));
         world.insert_resource(standing(head_s));
         world.insert_resource(still(DT));
         world.insert_resource(Controls {
@@ -1579,11 +1653,14 @@ mod tests {
             (ends.0, ends.1, s.phase)
         };
         let run = |a: &str, b: &str, phase| (a.to_string(), b.to_string(), phase);
-        let (sta, mar, san) = ("Stavanger", "Mariero", "Sandnes sentrum");
+        let (sta, mar, san, bry) = ("Stavanger", "Mariero", "Sandnes sentrum", "Bryne");
         for (key, want) in [
+            (KeyCode::ArrowRight, run(sta, bry, Phase::Briefing)),
             (KeyCode::ArrowRight, run(sta, mar, Phase::Briefing)),
             (KeyCode::ArrowRight, run(mar, san, Phase::Briefing)),
+            (KeyCode::ArrowRight, run(san, bry, Phase::Briefing)),
             (KeyCode::ArrowRight, run(sta, san, Phase::Briefing)),
+            (KeyCode::ArrowLeft, run(san, bry, Phase::Briefing)),
             (KeyCode::ArrowLeft, run(mar, san, Phase::Briefing)),
             (KeyCode::Enter, run(mar, san, Phase::Boarding)),
             // Too late to change.
@@ -1656,14 +1733,15 @@ mod tests {
 
     /// Drives a whole leg.
     fn drive(driver: Driver) -> Run {
-        let (track, route) = real();
+        static REAL: LazyLock<(Track, Route)> = LazyLock::new(real);
+        let (track, route) = &*REAL;
         let Driver {
             section, leg, dt, ..
         } = driver;
         let dir = leg.dir();
-        let mut service = Service::new(&route, section, leg).unwrap();
+        let mut service = Service::new(route, section, leg).unwrap();
         let mut signals = Signals::new(driver.situations);
-        let mut crowd = Crowd::new(real_areas(), &service, &track, 4);
+        let mut crowd = Crowd::new(real_areas(), &service, track, 4);
         let mut controls = Controls::default();
         let mut train = standing(service.stop().head_s);
         let mut notices = Vec::new();
@@ -1673,7 +1751,7 @@ mod tests {
         let mut trace = Vec::new();
         let mut slipped = false;
         let mut rest = 0.0;
-        for _ in 0..(2000.0 / dt) as usize {
+        for _ in 0..(4000.0 / dt) as usize {
             if matches!(service.phase, Phase::Finished | Phase::Failed) {
                 break;
             }
@@ -1738,7 +1816,7 @@ mod tests {
                     Reverser::Reverse
                 },
             });
-            let step = step_train(&track, &mut train, &input, driver.grip, &mut rest, dt);
+            let step = step_train(track, &mut train, &input, driver.grip, &mut rest, dt);
             slipped |= step.slips;
             let at_mark = train.speed == 0.0 && service.distance_to_mark(&train) < 2.0;
             let right = service.platform_side() > 0.0;
@@ -1757,11 +1835,11 @@ mod tests {
                 &mut signals,
                 &mut controls,
                 &input,
-                &route,
+                route,
                 &train,
                 &step,
             );
-            crowd.step(&service, &train, &track, dt, &|_| false);
+            crowd.step(&service, &train, track, dt, &|_| false);
             service.holding = crowd.holding();
             if matches!(service.phase, Phase::Closing | Phase::Running) {
                 assert_eq!(service.holding, 0, "somebody in a closing door");
@@ -1782,26 +1860,39 @@ mod tests {
         }
     }
 
-    /// Every situation of a leg.
+    /// The parts of the line that a section covers.
+    fn parts(section: Section) -> std::ops::Range<usize> {
+        match section {
+            Section::North => 0..1,
+            Section::South => 1..2,
+            Section::Whole => 0..2,
+            Section::Far => 2..3,
+            Section::Full => 0..PARTS,
+        }
+    }
+
+    /// Every situation of a leg. There are too many on the whole line, so that has each one
+    /// alone, and those with a held signal on every part.
     fn situations(section: Section, leg: Leg) -> Vec<Situations> {
-        let mut both = [vec![Situation::Clear], vec![Situation::Clear]];
-        for &i in varying(leg) {
-            let south = SIGNALS[i].s > 4100.0;
-            let driven = match section {
-                Section::North => !south,
-                Section::South => south,
-                Section::Whole | Section::Full => true,
-                // No signal varies there yet.
-                Section::Far => false,
-            };
-            if driven {
-                both[usize::from(south)]
-                    .extend([Situation::OpensOnApproach(i), Situation::Held(i)]);
+        let mut all = vec![Situations::default()];
+        for part in parts(section) {
+            let here = varying(leg).iter().filter(|i| part_of(**i) == part);
+            let red = here.flat_map(|&i| [Situation::OpensOnApproach(i), Situation::Held(i)]);
+            for situation in red.collect::<Vec<_>>() {
+                let before = all.iter().filter(|s| s.0[part] == Situation::Clear);
+                let more = before.map(|s| {
+                    let mut with = *s;
+                    with.0[part] = situation;
+                    with
+                });
+                all.extend(more.collect::<Vec<_>>());
             }
         }
-        let [north, south] = &both;
-        let pairs = north.iter().flat_map(|n| south.iter().map(|s| [*n, *s]));
-        pairs.map(Situations).collect()
+        if section == Section::Full {
+            let red = |s: &Situations| s.0.iter().filter(|s| **s != Situation::Clear).count();
+            all.retain(|s| red(s) < 2 || held(*s) == PARTS);
+        }
+        all
     }
 
     fn held(situations: Situations) -> usize {
@@ -1908,6 +1999,78 @@ mod tests {
         check_leg(Section::South, Leg::Return, Grip::Wet);
     }
 
+    #[test]
+    fn complete_outbound_run_to_bryne() {
+        check_leg(Section::Far, Leg::Outbound, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_return_run_from_bryne() {
+        check_leg(Section::Far, Leg::Return, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_outbound_run_in_rain_to_bryne() {
+        check_leg(Section::Far, Leg::Outbound, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_return_run_in_rain_from_bryne() {
+        check_leg(Section::Far, Leg::Return, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_outbound_run_all_the_way_to_bryne() {
+        check_leg(Section::Full, Leg::Outbound, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_return_run_all_the_way_from_bryne() {
+        check_leg(Section::Full, Leg::Return, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_outbound_run_in_rain_all_the_way_to_bryne() {
+        check_leg(Section::Full, Leg::Outbound, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_return_run_in_rain_all_the_way_from_bryne() {
+        check_leg(Section::Full, Leg::Return, Grip::Wet);
+    }
+
+    #[test]
+    fn distant_signals_stand_far_enough_ahead_for_the_speed_there() {
+        for leg in [Leg::Outbound, Leg::Return] {
+            let run = drive(Driver {
+                section: Section::Full,
+                ..Driver::new(leg, Situation::Clear, 30.0)
+            });
+            // The end signal at Mariero has 695 m, as a hill hides it from further away. All
+            // trains have to stop at Mariero before it.
+            let mariero = |s: &MainSignal| s.leg == Leg::Outbound && s.s == 4215.0;
+            for signal in (SIGNALS.iter()).filter(|s| s.leg == leg && !mariero(s)) {
+                let Some(distant) = signal.distant else {
+                    continue;
+                };
+                let passes = |&&(_, head_s, _): &&(f32, f32, f32)| {
+                    let front = standing(head_s).leading_s(leg.dir());
+                    (front - distant) * leg.dir() >= 0.0
+                };
+                let speed = run.trace.iter().find(passes).unwrap().2.abs();
+                // This driver stays 5 % below the limit, others may not.
+                let way = (speed / 0.95).powi(2) / (2.0 * 0.5);
+                let room = (signal.s - distant).abs();
+                println!(
+                    "{:.0}: {:.0} km/h, {way:.0} of {room:.0} m",
+                    signal.s,
+                    speed * 3.6
+                );
+                assert!(way < room, "{signal:?}: {way} m from {speed} m/s");
+            }
+        }
+    }
+
     /// Runs `driver` at both frame rates and checks that the leg could be finished.
     fn finish(driver: Driver) -> [Run; 2] {
         [30.0, 144.0].map(|fps| {
@@ -1924,10 +2087,11 @@ mod tests {
     #[test]
     fn ignoring_a_held_signal_costs_30_points_once() {
         for (leg, signal, stop) in [
-            (Leg::Outbound, 2, 1),
-            (Leg::Return, 15, 0),
-            (Leg::Return, 17, 1),
+            (Leg::Outbound, 2700.0, 1),
+            (Leg::Return, 2650.0, 0),
+            (Leg::Return, 620.0, 1),
         ] {
+            let signal = signal_at(leg, signal);
             let mut driver = Driver::new(leg, Situation::Held(signal), 30.0);
             driver.ignores = Some(signal);
             for run in finish(driver) {
@@ -1945,7 +2109,7 @@ mod tests {
     #[test]
     fn a_held_signal_waits_for_a_train_that_stops_short_to_move_up() {
         for leg in [Leg::Outbound, Leg::Return] {
-            for &signal in varying(leg).iter().filter(|i| SIGNALS[**i].s < 4100.0) {
+            for &signal in varying(leg).iter().filter(|i| part_of(**i) == 0) {
                 let mut driver = Driver::new(leg, Situation::Held(signal), 30.0);
                 driver.first_halt = 250.0;
                 for run in finish(driver) {
@@ -1976,7 +2140,8 @@ mod tests {
 
     #[test]
     fn a_missed_paradis_never_leaves_the_train_at_a_red_signal() {
-        for (leg, signal) in [(Leg::Outbound, 1), (Leg::Return, 16)] {
+        for (leg, signal) in [(Leg::Outbound, 1460.0), (Leg::Return, 1215.0)] {
+            let signal = signal_at(leg, signal);
             for situation in situations(Section::North, leg) {
                 let mut driver = Driver::new(leg, situation, 30.0);
                 driver.skips_paradis = true;
@@ -2060,7 +2225,7 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(running(&route, Leg::Outbound, 2));
         world.insert_resource(route);
-        let held = Situation::Held(2);
+        let held = Situation::Held(signal_at(Leg::Outbound, 2700.0));
         world.insert_resource(Signals::new(held));
         world.init_resource::<LastDeparture>();
         world.insert_resource(standing(1890.0));
@@ -2202,13 +2367,53 @@ mod tests {
     }
 
     #[test]
+    fn the_trains_meet_once_on_the_way_to_bryne() {
+        check_meetings(Section::Full);
+    }
+
+    #[test]
+    fn the_other_train_stands_at_skeiane_while_ours_passes() {
+        let (track, route) = real();
+        let section = Section::Far;
+        let mut times = Timetable::new(&route, &track, section).unwrap();
+        for leg in [Leg::Outbound, Leg::Return] {
+            for (situation, grip) in situations(section, leg)
+                .into_iter()
+                .flat_map(|s| [(s, Grip::Dry), (s, Grip::Wet)])
+            {
+                let run = drive(Driver {
+                    section,
+                    grip,
+                    ..Driver::new(leg, situation, 30.0)
+                });
+                let mut service = Service::new(&route, section, leg).unwrap();
+                service.phase = Phase::Running;
+                for departure in departures(section, leg) {
+                    times.departure = departure;
+                    let mut stood = 0;
+                    for &(clock, head_s, _) in run.trace.iter().step_by(6) {
+                        service.clock = clock;
+                        let other = times.at(&service);
+                        let (front, tail) = beside(&track, &route, &other);
+                        if head_s > front && head_s - train_length() < tail {
+                            assert_eq!(other.speed, 0.0, "{leg:?} {situation:?} {departure}");
+                            assert!((front - 15_248.0).abs() < 10.0, "{front}");
+                            stood += 1;
+                        }
+                    }
+                    assert!(stood > 100, "{leg:?} {situation:?} {departure}: {stood}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_other_train_never_jumps_in_view() {
         let (track, route) = real();
         let mut times = Timetable::new(&route, &track, Section::North).unwrap();
         let mut closest = f32::INFINITY;
-        let sections = [Section::North, Section::South, Section::Whole];
         let legs = [Leg::Outbound, Leg::Return];
-        for (section, leg) in sections.into_iter().flat_map(|s| legs.map(|l| (s, l))) {
+        for (section, leg) in Section::ALL.into_iter().flat_map(|s| legs.map(|l| (s, l))) {
             let next = Service::new(&route, section, leg.other()).unwrap();
             for situation in situations(section, leg) {
                 let run = drive(Driver {
@@ -2221,13 +2426,17 @@ mod tests {
                     let gap = (front - stands.head_s).max(stands.leading_s(-1.0) - tail);
                     closest = closest.min(gap);
                 };
-                for departure in departures(section, leg) {
-                    times.departure = departure;
-                    away(times.at(&run.service));
+                let mut places = Vec::new();
+                for (service, leg) in [(&run.service, leg), (&next, leg.other())] {
+                    for departure in departures(section, leg) {
+                        times.departure = departure;
+                        places.push(times.at(service));
+                    }
                 }
-                for departure in departures(section, leg.other()) {
-                    times.departure = departure;
-                    away(times.at(&next));
+                // It may be near if it just goes on standing there.
+                let stays = |p: &Oncoming| (p.front_s - places[0].front_s).abs() < 0.01;
+                if !places.iter().all(stays) {
+                    places.into_iter().for_each(&mut away);
                 }
             }
         }
@@ -2256,7 +2465,7 @@ mod tests {
             world.run_system_once(update_service).unwrap();
             world.resource::<Timetable>().departure
         };
-        assert_eq!(press(&mut world, KeyCode::Backspace), -470.0);
+        assert_eq!(press(&mut world, KeyCode::Backspace), -565.0);
         // New legs, some milliseconds apart.
         let mut seen = Vec::new();
         for _ in 0..200 {

@@ -394,10 +394,10 @@ mod tests {
             let (away, height) = near_ours(v);
             assert!(away > 1.8 || v.y < height + RAIL_TOP + 0.01, "{v}");
         }
-        // The committed tracks both have their buffer stops.
+        // The committed one has a buffer stop at Stavanger, and runs into ours after Skeiane.
         let (track, route) = crate::route::load_route(crate::route::ASSET_DIR.as_ref()).unwrap();
         let second = route.second_track.unwrap();
-        assert!([true, false].map(|start| ends_in(&second, start, &track)) == [false; 2]);
+        assert!([true, false].map(|start| ends_in(&second, start, &track)) == [false, true]);
     }
 
     fn ring_centroid(m: &MeshData, ring: usize, verts_per_ring: usize) -> Vec3 {

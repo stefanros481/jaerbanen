@@ -1098,7 +1098,8 @@ mod tests {
         let second = oncoming::track(&route).unwrap();
         // The train is beside the driver at every place along the line.
         let mut s = 200.0;
-        while s < track.length() - 200.0 {
+        // It never comes further than Skeiane.
+        while s < 15_400.0 {
             let ear = Listener {
                 at: track.position(s) + Vec3::Y * 3.0,
                 velocity: track.tangent(s) * OURS,

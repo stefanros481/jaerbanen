@@ -133,9 +133,9 @@ impl Settings {
     }
 
     /// For screenshots, as these settings are never saved.
-    pub fn with_picture(picture: Picture) -> Self {
+    pub fn for_shot(picture: Picture, section: Section) -> Self {
         let mut settings = Self::default();
-        settings.now.picture = picture;
+        (settings.now.picture, settings.now.section) = (picture, section);
         settings
     }
 

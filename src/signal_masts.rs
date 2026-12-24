@@ -161,6 +161,9 @@ impl Mast {
     }
 }
 
+/// Further than this from a mast nothing can cover it from the places of [`eyes`] (m).
+const COVER_RANGE: f32 = 320.0;
+
 /// The driver's eye at every 10 m from 50 to 300 m before a mast.
 fn eyes(around: &Surroundings, spot: &Spot) -> impl Iterator<Item = Vec3> {
     (5..=30).map(|k| around.eye(spot.s - spot.dir * 10.0 * k as f32))
@@ -192,14 +195,18 @@ pub fn placed_masts(around: &Surroundings, taken: &[Vec3], fixed: &MeshData) -> 
     // Those for the return leg are placed last, and so are the ones to give way.
     for dir in [1.0, -1.0] {
         for (i, &m) in all.iter().enumerate().filter(|(_, m)| m.dir == dir) {
+            let fixed = fixed.near(around.track.position(m.s), COVER_RANGE);
+            let near: Vec<_> = (placed.iter())
+                .filter(|(_, (other, _), _)| (other.s - m.s).abs() < COVER_RANGE)
+                .collect();
             let best = LATERALS
                 .into_iter()
                 .flat_map(|l| around.spots(m.s, dir, l, m.sight_height(), taken))
                 .map(|(hidden, spot)| {
                     let mast = (m, spot);
                     let mesh = masts_data(around, &[mast]).frame;
-                    let mut views = covered(around, &mast, fixed);
-                    for (_, other, other_mesh) in &placed {
+                    let mut views = covered(around, &mast, &fixed);
+                    for (_, other, other_mesh) in &near {
                         views += covered(around, &mast, other_mesh);
                         views += covered(around, other, &mesh);
                     }
@@ -414,7 +421,7 @@ mod tests {
     use super::*;
     use crate::gradient_posts::post_points;
     use crate::lineside::SPACING;
-    use crate::lineside::test_util::{assert_well_placed, with_long_and_short, with_real};
+    use crate::lineside::test_util::{assert_well_placed, with_real};
     use crate::mesh_data::test_util::assert_valid;
     use crate::route::Route;
     use crate::scenery::place_lineside;
@@ -425,8 +432,8 @@ mod tests {
     #[test]
     fn every_signal_has_its_heads_on_a_mast_for_its_leg() {
         let masts = masts();
-        // 18 main signals; 16 distant ones, of which one shares a mast.
-        assert_eq!(masts.len(), 33);
+        // 34 main signals; 32 distant ones, of which five share a mast.
+        assert_eq!(masts.len(), 61);
         for (i, signal) in SIGNALS.iter().enumerate() {
             let main: Vec<_> = masts.iter().filter(|m| m.main == Some(i)).collect();
             assert_eq!(main.len(), 1);
@@ -441,17 +448,26 @@ mod tests {
             .iter()
             .filter(|m| m.main.is_some() && m.distant.is_some())
             .collect();
-        let [shared] = shared[..] else {
-            panic!("{shared:?}")
-        };
-        assert_eq!((shared.s, shared.dir), (1215.0, Leg::Return.dir()));
+        let places: Vec<_> = shared.iter().map(|m| (m.s, m.dir)).collect();
+        let (out, back) = (Leg::Outbound.dir(), Leg::Return.dir());
+        // At Sandnes, before and at Skeiane, and at Paradis.
+        let want = [
+            (14_810.0, out),
+            (16_900.0, out),
+            (16_420.0, back),
+            (15_180.0, back),
+            (1215.0, back),
+        ];
+        assert_eq!(places, want);
         // The distant head hangs below the main one.
-        let lamps = shared.lamps();
-        assert_eq!(lamps.len(), 5);
-        for w in lamps.windows(2) {
-            assert!(w[0].1 - w[1].1 > 2.0 * LAMP_RADIUS, "{w:?}");
+        for mast in shared {
+            let lamps = mast.lamps();
+            assert_eq!(lamps.len(), 5);
+            for w in lamps.windows(2) {
+                assert!(w[0].1 - w[1].1 > 2.0 * LAMP_RADIUS, "{w:?}");
+            }
+            assert_eq!(lamps[4].0.place, DistantGreen);
         }
-        assert_eq!(lamps[4].0.place, DistantGreen);
     }
 
     /// Where posts and boards stand, their mesh, and the masts placed around them.
@@ -468,7 +484,7 @@ mod tests {
 
     #[test]
     fn real_masts_stand_free_and_face_their_driver() {
-        with_long_and_short(|around, route| {
+        with_real(|around, route| {
             let (taken, _, placed) = place_all(around, route);
             assert_eq!(placed.len(), masts().len());
             for (mast, spot) in &placed {
@@ -489,17 +505,24 @@ mod tests {
         });
     }
 
-    /// Distances of [`SIGHT`] from which a mast was hidden when signals for the outbound leg
-    /// still stood on the right, by nominal place. All others were seen from every distance.
-    const HIDDEN_BEFORE: [(f32, &[f32]); 3] = [
+    /// Distances of [`SIGHT`] from which a mast is hidden by trees, a hill or the corner of a
+    /// house, by nominal place. All others are seen from every distance.
+    const HIDDEN: [(f32, &[f32]); 7] = [
         (620.0, &[200.0, 250.0, 300.0]),
         (3520.0, &[300.0]),
         (2015.0, &[300.0]),
+        // Behind the corner of a house.
+        (9280.0, &[300.0]),
+        // Behind a gradient post for a moment, when the driver has seen it for long.
+        (6400.0, &[50.0]),
+        // Behind trees or a bank.
+        (25_820.0, &[300.0]),
+        (28_300.0, &[300.0]),
     ];
     const SIGHT: [f32; 6] = [50.0, 100.0, 150.0, 200.0, 250.0, 300.0];
 
     #[test]
-    fn real_signals_are_seen_as_well_as_before_the_second_track() {
+    fn real_signals_are_seen_from_afar() {
         with_real(|around, route| {
             let (_, fixed, placed) = place_all(around, route);
             for (i, (mast, spot)) in placed.iter().enumerate() {
@@ -517,13 +540,13 @@ mod tests {
                             || others.crosses(around.eye(s), target)
                     })
                     .collect();
-                let before = HIDDEN_BEFORE
+                let known = HIDDEN
                     .iter()
                     .find(|(s, _)| *s == mast.s)
                     .map_or(&[][..], |(_, d)| d);
                 assert!(
-                    hidden.len() <= before.len(),
-                    "{mast:?} {spot:?}: hidden from {hidden:?}, before {before:?}"
+                    hidden.len() <= known.len(),
+                    "{mast:?} {spot:?}: hidden from {hidden:?}, not {known:?}"
                 );
             }
         });
