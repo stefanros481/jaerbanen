@@ -23,7 +23,7 @@ GREEN_DENSITY = {
     "park": (1 / 250, (1, 2, 2)),
     "grass": (1 / 1500, (1, 2)),
 }
-MAX_TREES = 70_000
+TREE_SHARE = 0.50342  # of these, how many to keep
 # Buildings without windows, apart from garages, sheds and barns.
 WINDOWLESS = roofs.LOW_KINDS | {
     "roof", "stairwell", "service", "transformer", "transformer_kiosk", "transformer_bay",
@@ -164,10 +164,13 @@ def clear_platforms(building_list: list[dict], platforms: list[Polygon], min_are
     return out
 
 
-def buildings(osm, frame, to_utm, grid, near: Polygon) -> list[dict]:
+def buildings(osm, frame, to_utm, grid, near: Polygon, done: Polygon | None = None) -> list[dict]:
+    """The buildings that reach into `near`, but not those that reach into `done`."""
     out = []
     for tags, poly in polygons(osm, frame, to_utm, lambda t: "building" in t and t.get("building") != "no"):
         if not poly.intersects(near) or poly.area < 6:
+            continue
+        if done is not None and poly.intersects(done):
             continue
         poly = poly.simplify(0.2)
         if not isinstance(poly, Polygon) or not poly.is_valid:
@@ -256,9 +259,8 @@ def trees(osm, frame, to_utm, grid, clip: Polygon, blockers: list, seed: int = 7
             height = float(rng.uniform(9, 16) if kind == 0 else rng.uniform(6, 12))
             out.append([round(x, 2), round(z, 2), round(height, 1), kind])
             placed += 1
-    if len(out) > MAX_TREES:
-        keep = rng.choice(len(out), MAX_TREES, replace=False)
-        out = [out[i] for i in sorted(keep)]
+    keep = rng.choice(len(out), round(len(out) * TREE_SHARE), replace=False)
+    out = [out[i] for i in sorted(keep)]
     for t in out:
         t.insert(2, round(float(grid.sample(t[0], t[1])), 2))  # [x, z, ground y, height, kind]
     return out
@@ -271,6 +273,15 @@ def clear_trees(tree_list: list[list[float]], line: LineString, gap: float) -> l
     return [t for t in tree_list if line.distance(Point(t[0], t[1])) >= room(t)]
 
 
+def in_place(before: list[list], after: list[list], rest: list) -> list:
+    """All of `after` and then `rest`. The game picks looks by number, so where something from
+    `before` is gone, one from the end of `rest` takes its number and the others keep theirs."""
+    rest, out, more = list(rest), [], []
+    for b, a in zip(before, after):
+        out += a[: len(b)] + [rest.pop() for _ in range(len(b) - len(a))]
+        more += a[len(b) :]
+    return out + rest + more
+
+
 def road_blockers(road_list) -> list:
     return [LineString(r["points"]).buffer(r["width"] / 2 + 1.0) for r in road_list]
-

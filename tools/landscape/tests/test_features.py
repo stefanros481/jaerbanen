@@ -2,8 +2,11 @@ import numpy as np
 from shapely.geometry import LineString, Polygon, box
 
 from landscape.features import (
-    _height, clear_platforms, clear_trees, clip_roads, platform_polygon,
+    _height, buildings, clear_platforms, clear_trees, clip_roads, in_place, platform_polygon,
+    polygons,
 )
+from landscape.geo import Frame
+from landscape.terrain import Grid
 
 
 def test_clip_roads_cuts_crossing_drops_inside_keeps_outside():
@@ -73,3 +76,38 @@ def test_clear_trees_removes_only_those_near_the_line():
     line = LineString([(0, 0), (0, -100)])
     trees = [[4.0, -50.0, 0.0, 9.0, 1], [-6.0, -50.0, 0.0, 9.0, 1], [0.0, 20.0, 0.0, 9.0, 0]]
     assert clear_trees(trees, line, 5.0) == trees[1:]
+
+
+FRAME = Frame(0.0, 0.0)
+AS_IS = lambda lon, lat: (lon, lat)  # the "map" of these tests is in metres already
+
+
+def _corners(poly):
+    return [{"lon": x, "lat": y} for x, y in poly.exterior.coords]
+
+
+def test_a_platform_may_be_a_relation_with_holes():
+    member = lambda role, poly: {"type": "way", "role": role, "geometry": _corners(poly)}
+    osm = {"elements": [{
+        "type": "relation", "id": 1, "tags": {"type": "multipolygon", "railway": "platform", "ref": "1;2"},
+        "members": [member("outer", box(0, 0, 8, 200)), member("inner", box(2, 50, 4, 60))]}]}
+    [(tags, poly)] = polygons(osm, FRAME, AS_IS, lambda t: t.get("railway") == "platform")
+    assert tags["ref"] == "1;2" and poly.area == 1600 - 20
+    assert poly.bounds == (0, -200, 8, 0)
+
+
+def test_buildings_of_a_part_leave_out_those_already_made():
+    way = lambda poly: {"type": "way", "nodes": [1, 2, 3, 4, 1], "tags": {"building": "house"},
+                        "geometry": _corners(poly)}
+    osm = {"elements": [way(box(0, 0, 10, 10)), way(box(45, 0, 55, 10)), way(box(80, 0, 90, 10))]}
+    grid = Grid(np.zeros((50, 50)), -100.0, -100.0, 4.0)
+    first, rest = box(-20, -20, 50, 20), box(50, -20, 100, 20)
+    made = lambda *near: [b["rings"][0][0][0] // 10 for b in buildings(osm, FRAME, AS_IS, grid, *near)]
+    assert len(made(first)) == 2 and len(made(rest)) == 2
+    assert len(made(rest, first)) == 1
+
+
+def test_what_stays_keeps_its_number():
+    # The second is gone and the third was split in two.
+    out = in_place([["a"], ["b"], ["c"], ["d"]], [["a"], [], ["c1", "c2"], ["d"]], ["x", "y", "z"])
+    assert out == ["a", "z", "c1", "d", "x", "y", "c2"]

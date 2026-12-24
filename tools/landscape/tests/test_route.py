@@ -104,21 +104,42 @@ def test_edge_speeds_work_both_ways():
     assert route.edge_speeds({"elements": [way]}) == {(1, 2): 40, (2, 1): 40}
 
 
-def test_second_path_keeps_off_our_track():
-    # Our track 1-2-3-4 and the second one 11-12-13-14 beside it, with a crossover 12-3 that
-    # would be shorter.
-    coords = {k: (0.0, -100.0 * k) for k in (1, 2, 3, 4)}
+def _double_track():
+    """Our track 1-2-...-6 and the second one 11-12-13-14 beside it, which joins ours at 5. A
+    crossover 12-3 would be shorter, and a loop 6-20-21-6 further on belongs to neither."""
+    coords = {k: (0.0, -100.0 * k) for k in range(1, 8)}
     coords |= {10 + k: (5.0 + (k == 3) * 30, -100.0 * k) for k in (1, 2, 3, 4)}
+    coords |= {20: (-5.0, -620.0), 21: (-5.0, -680.0)}
     way = lambda ref, *nodes: {"type": "way", "nodes": list(nodes), "tags": {"railway:track_ref": ref}}
-    osm = {"elements": [way("2", 1, 2, 3, 4), way("1", 12, 11), way("1", 12, 13, 14), way("3", 12, 3)]}
+    osm = {"elements": [way("2", 1, 2, 3, 4, 5, 6, 7), way("1", 12, 11), way("1", 12, 13, 14, 5),
+                        way("3", 12, 3), way("1", 6, 20, 21, 7)]}
     adj = {}
     for el in osm["elements"]:
         for a, b in zip(el["nodes"], el["nodes"][1:]):
             d = float(np.hypot(*np.subtract(coords[a], coords[b])))
             adj.setdefault(a, []).append((b, d, None))
             adj.setdefault(b, []).append((a, d, None))
-    path = route.second_path(osm, coords, adj, {1, 2, 3, 4}, {4, 14})
-    assert [n for n, _ in path] == [11, 12, 13, 14]
+    return osm, coords, adj
+
+
+def test_second_path_keeps_off_our_track_and_ends_where_it_joins():
+    osm, coords, adj = _double_track()
+    # The loop has a track 1 too, but starts further south.
+    path = route.second_path(osm, coords, adj, [1, 2, 3, 4, 5, 6, 7])
+    assert [n for n, _ in path] == [11, 12, 13, 14, 5]
+
+
+def test_second_track_bends_into_ours():
+    # Ours runs straight north, with the corners of the map far apart; the other comes in at 1:15.
+    line = np.array([[0.0, 0.0], [0.0, -250.0], [0.0, -300.0], [0.0, -600.0]])
+    pts = np.array([[4.0, 0.0], [4.0, -190.0], [0.0, -250.0]])
+    out = route.run_together(pts, line, 10)
+    assert np.allclose(out[0], pts[0]) and abs(out[-1, 0]) < 0.01
+    assert -275 < out[-1, 1] < -262
+    assert (np.diff(out[:, 0]) <= 1e-9).all() and (np.diff(out[:, 1]) < 0).all()
+    # No corner: the direction changes little from each 2 m to the next.
+    heading = np.unwrap(np.arctan2(*np.diff(out, axis=0).T))
+    assert np.abs(np.diff(heading)).max() < 2 / 300
 
 
 def test_beside_line_follows_its_height_and_length():
@@ -170,3 +191,32 @@ def test_a_platform_beyond_the_other_track_is_not_ours():
     assert route.beyond(platform(1.0, 5.9), line, s, near, s)
     assert not route.beyond(platform(1.0, 1.7), line, s, far, s)  # an island between the tracks
     assert not route.beyond(platform(-1.0, 5.9), line, s, near, s)
+
+
+def test_beside_line_may_end_before_the_line():
+    line = np.array([[0.0, 1.0, 0.0], [0.0, 3.0, -100.0], [0.0, 3.0, -200.0]])
+    pts = np.stack([np.linspace(5, 0, 41), -np.linspace(0, 80, 41)], axis=1)
+    ctrl = route.beside_line(pts, line, route.chainage(line), 20.0)
+    assert np.allclose(ctrl[-1], [0, 2.6, -80], atol=1e-3)
+
+
+def test_steps_do_not_move_when_the_line_gets_longer():
+    short = np.array([[0.0, 0.0], [0.0, -95.0]])
+    long = np.concatenate([short, [[40.0, -300.0]]])
+    a, b = route.steps(short, 20.0), route.steps(long, 20.0)
+    assert np.allclose(a[:, 1], [0, -20, -40, -60, -80]) and np.allclose(b[: len(a)], a)
+
+
+def test_short_platforms_grow_about_their_middle():
+    p = {"s0": 100.0, "s1": 187.0, "side": 1.0, "inner": 1.7, "outer": 6.0}
+    assert route.lengthen(p, 130.0, []) == p | {"s0": 78.5, "s1": 208.5}
+    assert route.lengthen(p, 80.0, []) == p
+
+
+def test_a_platform_grows_away_from_a_bridge():
+    p = {"s0": 100.0, "s1": 187.0, "side": 1.0, "inner": 1.7, "outer": 6.0}
+    out = route.lengthen(p, 130.0, [(200.0, 220.0)])
+    assert out["s1"] <= 200 and out["s0"] <= 100 and out["s1"] >= 187
+    assert out["s1"] - out["s0"] == 130
+    # Bridges on both sides: nothing helps, so about the middle after all.
+    assert route.lengthen(p, 130.0, [(80.0, 95.0), (190.0, 220.0)])["s0"] == 78.5
