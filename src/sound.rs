@@ -18,6 +18,7 @@ use crate::pause;
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser, V_MAX, curve_speed_limit};
 use crate::route::Route;
 use crate::service::{Phase, Service, is_speeding};
+use crate::settings::{Menu, Settings};
 use crate::signals::{DistantAspect, Signals};
 use crate::synth::{self, SAMPLE_RATE};
 use crate::track::Track;
@@ -649,9 +650,9 @@ fn update_sound(
     time: Res<Time>,
     (track, train, step): (Res<Track>, Res<Train>, Res<Step>),
     controls: Res<Controls>,
-    (service, route): (Option<Res<Service>>, Option<Res<Route>>),
+    (service, route, choices): (Option<Res<Service>>, Option<Res<Route>>, Res<Settings>),
     (signals, conditions, wipers): (Res<Signals>, Res<Conditions>, Res<Wipers>),
-    (rig, other): (Res<CameraRig>, Option<Res<Oncoming>>),
+    (rig, other, menu): (Res<CameraRig>, Option<Res<Oncoming>>, Res<Menu>),
     shots: Res<Shots>,
     mut settings: ResMut<SoundSettings>,
     camera: Single<&Transform, With<Camera3d>>,
@@ -661,9 +662,16 @@ fn update_sound(
     mut before: Local<Option<Before>>,
     mut meeting: Local<Meeting>,
 ) {
-    if keys.just_pressed(KeyCode::KeyM) {
+    // The settings are heard at once, but have the keys to themselves.
+    let pressed = |key| !menu.took_keys && keys.just_pressed(key);
+    if pressed(KeyCode::KeyM) {
         settings.on = !settings.on;
     }
+    let master = if settings.on {
+        MASTER * choices.loudness()
+    } else {
+        0.0
+    };
 
     let input = controls.drive_input();
     let input = service.as_ref().map_or(input, |s| s.interlock(input));
@@ -691,7 +699,7 @@ fn update_sound(
     settings
         .cutoff
         .set(if in_cab { CAB_CUTOFF } else { OPEN_CUTOFF });
-    let gain = if settings.on { MASTER * place } else { 0.0 };
+    let gain = master * place;
 
     let second = route.as_ref().and_then(|r| oncoming::track(r));
     let mut passing = None;
@@ -745,11 +753,7 @@ fn update_sound(
         Weather::Rain => rain_volume(own * place + wiper, in_cab),
         _ => 0.0,
     };
-    let other_gain = if settings.on {
-        MASTER * room_for_other(own * place + wiper + rain, others)
-    } else {
-        0.0
-    };
+    let other_gain = master * room_for_other(own * place + wiper + rain, others);
 
     let ease = damp_factor(EASE_RATE, time.delta_secs());
     let mut has_output = false;
@@ -763,7 +767,7 @@ fn update_sound(
                 },
                 pitch: 1.0,
             };
-            (mix, if settings.on { MASTER } else { 0.0 })
+            (mix, master)
         } else if !sound.other {
             (loop_mix(sound.kind, &heard), gain)
         } else if let Some(passing) = &passing {
@@ -798,7 +802,7 @@ fn update_sound(
     };
     let last = before.replace(now).unwrap_or(now);
     // Without a sound device one-shots would never finish, and pile up.
-    if !has_output || !settings.on {
+    if !has_output || master == 0.0 {
         return;
     }
     // Relative to `gain`: the warnings do not depend on how far away the camera is.
@@ -823,7 +827,7 @@ fn update_sound(
     if let Some(volume) = rush {
         commands.spawn(play(&shots.rush, volume / place.max(0.01)));
     }
-    if keys.just_pressed(KeyCode::KeyH) && horns.is_empty() {
+    if pressed(KeyCode::KeyH) && horns.is_empty() {
         commands.spawn((Horn, play(&shots.horn, HORN)));
     }
 }
@@ -1177,6 +1181,8 @@ mod tests {
             .init_resource::<Signals>()
             .init_resource::<Step>()
             .init_resource::<Wipers>()
+            .init_resource::<Settings>()
+            .init_resource::<Menu>()
             .insert_resource(rig)
             .insert_resource(track)
             .insert_resource(route)
@@ -1262,6 +1268,15 @@ mod tests {
         assert_eq!(volume(&mut app), 0.0);
         app.insert_resource(Conditions::parse(None, Some("rain")));
         assert!(volume(&mut app) > 0.1);
+        // Not from within the settings.
+        app.insert_resource(Menu::opened());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        assert!(volume(&mut app) > 0.1);
+        app.insert_resource(Menu::default());
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::KeyM);

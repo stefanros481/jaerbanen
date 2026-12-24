@@ -11,6 +11,7 @@ use crate::controls::Controls;
 use crate::physics::{Reverser, V_MAX};
 use crate::route::Route;
 use crate::scenery::{Obstacles, Skyline};
+use crate::settings::Settings;
 use crate::terrain::Terrain;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
@@ -141,6 +142,15 @@ impl Default for CameraRig {
 }
 
 impl CameraRig {
+    /// Where the player has turned the view to, across and up.
+    #[cfg(test)]
+    pub fn angles(&self) -> Vec2 {
+        match self.view {
+            CameraView::Orbit => Vec2::new(self.orbit_yaw, self.orbit_pitch),
+            _ => Vec2::new(self.look_yaw, self.look_pitch),
+        }
+    }
+
     pub fn cycle_view(&mut self) {
         self.view = self.view.next();
         self.look_yaw = 0.0;
@@ -526,13 +536,14 @@ pub fn read_camera_input(
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
+    settings: Res<Settings>,
     mut rig: ResMut<CameraRig>,
 ) {
     if keys.just_pressed(KeyCode::KeyC) {
         rig.cycle_view();
     }
     let dragging = mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right);
-    rig.apply_look(motion.delta, dragging, time.delta_secs());
+    rig.apply_look(motion.delta * settings.mouse(), dragging, time.delta_secs());
     let lines = match scroll.unit {
         MouseScrollUnit::Line => scroll.delta.y,
         MouseScrollUnit::Pixel => scroll.delta.y / SCROLL_PIXELS_PER_LINE,

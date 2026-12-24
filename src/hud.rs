@@ -398,7 +398,7 @@ pub fn prompt_text(
             let last = service.stops.len() - 1;
             let time = service.stops[last].arrive - service.stops[0].depart;
             info(format!(
-                "< {} - {}, {:.0} min >   Left, Right: choose   Enter: start\nUp: {}   Down: {}   Esc: quit",
+                "< {} - {}, {:.0} min >   Left, Right: choose   Enter: start\nUp: {}   Down: {}   O: settings   Esc: quit",
                 name(0),
                 name(last),
                 time / 60.0,
@@ -977,7 +977,7 @@ mod tests {
             .map(|(_, t)| t.0.clone())
             .collect();
         assert!(shown.contains(
-            &"< STAVANGER - MARIERO, 5 min >   Left, Right: choose   Enter: start\nUp: DAY   Down: CLEAR   Esc: quit\nBest: 150 / 200 [**-]   Return: 150 / 200 [**-]"
+            &"< STAVANGER - MARIERO, 5 min >   Left, Right: choose   Enter: start\nUp: DAY   Down: CLEAR   O: settings   Esc: quit\nBest: 150 / 200 [**-]   Return: 150 / 200 [**-]"
                 .to_string()
         ));
     }

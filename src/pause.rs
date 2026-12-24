@@ -5,6 +5,7 @@ use bevy::prelude::*;
 use bevy::window::WindowFocused;
 
 use crate::service::{Phase, Service};
+use crate::settings::{Menu, read_menu};
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Paused(pub bool);
@@ -14,7 +15,7 @@ pub fn is_running(paused: Res<Paused>) -> bool {
     !paused.0
 }
 
-const TEXT: &str = "PAUSED\n\nEsc, Enter: go on\nBackspace: last station again\nShift+Backspace: whole run again\nQ: quit";
+const TEXT: &str = "PAUSED\n\nEsc, Enter: go on\nBackspace: last station again\nShift+Backspace: whole run again\nO: settings\nQ: quit";
 
 #[derive(Component)]
 struct Panel;
@@ -22,7 +23,10 @@ struct Panel;
 pub fn plugin(app: &mut App) {
     app.init_resource::<Paused>()
         .add_systems(Startup, spawn_panel)
-        .add_systems(Update, (show_panel, hold_sounds).after(read_pause));
+        .add_systems(
+            Update,
+            (show_panel.after(read_menu), hold_sounds).after(read_pause),
+        );
 }
 
 /// Pauses with Esc, or when the window loses the focus, and reads the keys of the pause. Has to
@@ -31,12 +35,17 @@ pub fn plugin(app: &mut App) {
 pub fn read_pause(
     keys: Res<ButtonInput<KeyCode>>,
     service: Option<Res<Service>>,
+    menu: Res<Menu>,
     mut focus: MessageReader<WindowFocused>,
     mut paused: ResMut<Paused>,
     mut time: ResMut<Time<Virtual>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let left = focus.read().any(|f| !f.focused);
+    // The settings are only open while the game stands still anyway.
+    if menu.took_keys {
+        return;
+    }
     let esc = keys.just_pressed(KeyCode::Escape);
     if paused.0 {
         if keys.just_pressed(KeyCode::KeyQ) {
@@ -91,8 +100,12 @@ fn spawn_panel(mut commands: Commands) {
         ));
 }
 
-fn show_panel(paused: Res<Paused>, mut panel: Single<&mut Visibility, With<Panel>>) {
-    panel.set_if_neq(if paused.0 {
+fn show_panel(
+    paused: Res<Paused>,
+    menu: Res<Menu>,
+    mut panel: Single<&mut Visibility, With<Panel>>,
+) {
+    panel.set_if_neq(if paused.0 && !menu.open {
         Visibility::Inherited
     } else {
         Visibility::Hidden

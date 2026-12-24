@@ -22,6 +22,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 
 use crate::conditions::{CLEAR_REACH, Conditions, Look};
 use crate::mesh_data::hash01;
+use crate::settings::{Picture, Settings};
 
 /// Strength of the light from the sky, 1 being what the painted sky would give.
 const SKY_LIGHT: f32 = 1.0;
@@ -335,10 +336,14 @@ fn paint(look: &Look) -> Painted {
     }
 }
 
-fn sun(look: &Look) -> (DirectionalLight, Transform) {
+fn casts_shadows(look: &Look, picture: Picture) -> bool {
+    look.shadows && picture == Picture::High
+}
+
+fn sun(look: &Look, picture: Picture) -> (DirectionalLight, Transform) {
     (
         DirectionalLight {
-            shadow_maps_enabled: look.shadows,
+            shadow_maps_enabled: casts_shadows(look, picture),
             color: look.sun_colour,
             illuminance: look.illuminance,
             ..default()
@@ -379,25 +384,50 @@ pub fn spawn_sky(
     images: &mut Assets<Image>,
     look: &Look,
 ) -> impl Bundle + use<> {
-    commands.spawn(sun(look));
+    // `draw_as_set` takes the shadows away if they are not wanted.
+    commands.spawn(sun(look, Picture::High));
     // The sky map lights everything, from the right side.
     commands.insert_resource(GlobalAmbientLight::NONE);
     seen(look, paint(look), images)
+}
+
+/// The conditions of the sky that is seen, while the next one may still be painted.
+#[derive(Resource, Default)]
+pub struct Shown(Option<Conditions>);
+
+/// Draws the picture as the settings say.
+pub fn draw_as_set(
+    settings: Res<Settings>,
+    (conditions, shown): (Res<Conditions>, Res<Shown>),
+    mut camera: Single<&mut Msaa, With<Camera3d>>,
+    mut suns: Query<&mut DirectionalLight>,
+) {
+    camera.set_if_neq(match settings.picture() {
+        Picture::High => Msaa::default(),
+        Picture::Fast => Msaa::Off,
+    });
+    let look = shown.0.unwrap_or(*conditions).look();
+    for mut sun in &mut suns {
+        let casts = casts_shadows(&look, settings.picture());
+        if sun.shadow_maps_enabled != casts {
+            sun.shadow_maps_enabled = casts;
+        }
+    }
 }
 
 /// Paints the sky anew in the background when the conditions change, and then swaps the sky, its
 /// light and the haze in one frame. A newer choice replaces one that is not ready yet.
 pub fn repaint(
     mut commands: Commands,
-    conditions: Res<Conditions>,
-    mut shown: Local<Option<Conditions>>,
+    (conditions, settings): (Res<Conditions>, Res<Settings>),
+    mut shown: ResMut<Shown>,
     mut painting: Local<Option<(Conditions, Task<Painted>)>>,
     mut images: ResMut<Assets<Image>>,
     mut camera: Single<(Entity, &mut Projection), With<Camera3d>>,
     suns: Query<Entity, With<DirectionalLight>>,
 ) {
     // The first sky was painted at the start.
-    let now = *shown.get_or_insert(*conditions);
+    let now = *shown.0.get_or_insert(*conditions);
     let wanted = painting.as_ref().map_or(now, |p| p.0);
     if wanted != *conditions {
         let look = conditions.look();
@@ -413,7 +443,7 @@ pub fn repaint(
         return;
     };
     let look = ready.look();
-    *shown = Some(*ready);
+    shown.0 = Some(*ready);
     *painting = None;
     let (camera, projection) = &mut *camera;
     commands
@@ -423,13 +453,14 @@ pub fn repaint(
         p.far = draw_distance(&look);
     }
     for id in &suns {
-        commands.entity(id).insert(sun(&look));
+        commands.entity(id).insert(sun(&look, settings.picture()));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
 
     /// Directions, and the colours that were there before there was any other weather.
     const DAY_SKY: [([f32; 3], [f32; 3]); 7] = [
@@ -571,11 +602,46 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_picture_has_no_shadows_and_high_is_as_ever() {
+        let mut world = World::new();
+        world.init_resource::<Conditions>();
+        world.init_resource::<Shown>();
+        let camera = world.spawn((Camera3d::default(), Msaa::default())).id();
+        let day = Conditions::default().look();
+        let light = world.spawn(sun(&day, Picture::High)).id();
+        for (picture, weather, shadows) in [
+            (Picture::High, "clear", true),
+            (Picture::Fast, "clear", false),
+            (Picture::High, "rain", false),
+            (Picture::High, "clear", true),
+        ] {
+            let conditions = Conditions::parse(None, Some(weather));
+            world.insert_resource(conditions);
+            world.insert_resource(Settings::with_picture(picture));
+            world.run_system_once(draw_as_set).unwrap();
+            let msaa = *world.get::<Msaa>(camera).unwrap();
+            assert_eq!(msaa == Msaa::default(), picture == Picture::High);
+            let light = world.get::<DirectionalLight>(light).unwrap();
+            assert_eq!(light.shadow_maps_enabled, shadows);
+            let new = sun(&conditions.look(), picture).0;
+            assert_eq!(new.shadow_maps_enabled, shadows);
+        }
+        // While the sky of a rainy day is still being painted, the sunny one keeps its shadows.
+        world.insert_resource(Shown(Some(Conditions::default())));
+        world.insert_resource(Conditions::parse(None, Some("rain")));
+        world.run_system_once(draw_as_set).unwrap();
+        let light = world.get::<DirectionalLight>(light).unwrap();
+        assert!(light.shadow_maps_enabled);
+    }
+
+    #[test]
     fn the_last_of_several_choices_is_shown() {
         let mut app = App::new();
         app.add_plugins(TaskPoolPlugin::default())
             .init_resource::<Assets<Image>>()
             .init_resource::<Conditions>()
+            .init_resource::<Settings>()
+            .init_resource::<Shown>()
             .add_systems(Update, repaint);
         let camera = app
             .world_mut()
@@ -586,7 +652,7 @@ mod tests {
             .id();
         let light = app
             .world_mut()
-            .spawn(sun(&Conditions::default().look()))
+            .spawn(sun(&Conditions::default().look(), Picture::High))
             .id();
         app.update();
         assert!(app.world().get::<Skybox>(camera).is_none(), "painted twice");
