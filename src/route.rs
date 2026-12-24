@@ -364,10 +364,7 @@ mod tests {
             let mut s = l.s0.max(5.0);
             while s < l.s1.min(end) {
                 let comfort = crate::physics::curve_speed_limit(track.curve_radius(s)) * 3.6;
-                // The map has two small kinks before Øksnavadporten, each about 40 m long.
-                let kink = (21_610.0..21_750.0).contains(&s);
-                let least = l.kmh - if kink { 13.0 } else { 4.0 };
-                assert!(comfort > least, "{comfort} km/h at {s}");
+                assert!(comfort > l.kmh - 4.0, "{comfort} km/h at {s}");
                 if l.kmh == 100.0 {
                     tightest = tightest.min(comfort);
                 }

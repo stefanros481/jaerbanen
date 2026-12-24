@@ -6,6 +6,7 @@ import math
 import numpy as np
 
 SAMPLES_PER_SEGMENT = 64  # must match src/track.rs
+EVENNESS = 0.5  # how much an even bend counts against staying in place, in `even_out`
 
 
 def rail_graph(osm: dict, to_utm):
@@ -186,6 +187,21 @@ def smooth(pts: np.ndarray, half_window: int) -> np.ndarray:
     for i in range(1, n - 1):
         h = min(half_window, i, n - 1 - i)
         out[i] = pts[i - h : i + h + 1].mean(axis=0)
+    return out
+
+
+def even_out(ctrl: np.ndarray, s: np.ndarray, stretch: tuple[float, float]) -> np.ndarray:
+    """Moves the control points within `stretch` a little, so that the curve there bends evenly.
+    `s` is the chainage of each point. The others stay exactly where they are."""
+    inside = np.nonzero((s >= stretch[0]) & (s <= stretch[1]))[0]
+    around = np.arange(inside[0] - 3, inside[-1] + 4)
+    free, fixed = slice(3, -3), np.r_[0:3, len(around) - 3 : len(around)]
+    # Least squares: near the old places, but with small third differences.
+    change = np.diff(np.eye(len(around)), 3, axis=0)
+    a = (np.eye(len(around)) + EVENNESS * change.T @ change)[free]
+    old = ctrl[around]
+    out = ctrl.copy()
+    out[inside] = np.linalg.solve(a[:, free], old[free] - a[:, fixed] @ old[fixed])
     return out
 
 
