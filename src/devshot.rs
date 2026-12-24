@@ -26,7 +26,7 @@
 //! `TRAIN_SIM_WIPERS` (`off`, `slow`, `fast`) switches the wiper on the windscreen.
 //!
 //! `TRAIN_SIM_STATE=start` shows the choice of run before the start, and `paused` a pause under
-//! way. `TRAIN_SIM_BEST=431` makes this the best result of every run; none is read or saved.
+//! way; `settings` and `paused-settings` open the settings there. `TRAIN_SIM_BEST=431` makes this the best result of every run; none is read or saved.
 //!
 //! `TRAIN_SIM_BENCH=1` with the settings above takes no picture, but prints how long the game
 //! took to start and the mean time per frame without a frame limit.
@@ -52,6 +52,7 @@ use crate::passengers::Ahead;
 use crate::pause::Paused;
 use crate::route::Route;
 use crate::service::{Leg, Phase, Service, StopResult, score};
+use crate::settings::Menu;
 use crate::signal_masts::ForcedAspect;
 use crate::signals::{DistantAspect, MainAspect, Signals, Situation, varying};
 use crate::track::Track;
@@ -235,7 +236,7 @@ pub fn plugin(app: &mut App) {
 
 /// Puts the service and the train in the requested situation.
 fn set_scene(state: &str, service: &mut Service, train: &mut Train) {
-    if state == "start" {
+    if matches!(state, "start" | "settings") {
         return;
     }
     let (at, phase, doors) = match state {
@@ -337,8 +338,12 @@ fn take_shot(
     if benchmark() {
         return;
     }
-    if req.frame == SETTLE_FRAMES - 5 && req.state.as_deref() == Some("paused") {
+    let state = req.state.as_deref().unwrap_or_default();
+    if req.frame == SETTLE_FRAMES - 5 && state.starts_with("paused") {
         commands.insert_resource(Paused(true));
+    }
+    if req.frame == SETTLE_FRAMES - 5 && state.ends_with("settings") {
+        commands.insert_resource(Menu::opened());
     }
     if req.frame == SETTLE_FRAMES {
         info!(

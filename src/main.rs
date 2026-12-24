@@ -21,6 +21,7 @@ mod route;
 mod saved;
 mod scenery;
 mod service;
+mod settings;
 mod shadows;
 mod signal_masts;
 mod signals;
@@ -51,16 +52,19 @@ fn main() {
         }
         return;
     }
+    let settings = settings::Settings::of_user();
     App::new()
         .add_plugins(devshot::default_plugins(Window {
             title: "Train Sim".into(),
+            mode: settings.window_mode(),
             ..default()
         }))
         .init_resource::<controls::Controls>()
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
-        .init_resource::<conditions::Conditions>()
+        .insert_resource(settings.conditions())
+        .insert_resource(settings)
         .init_resource::<service::LastDeparture>()
         .add_plugins((
             devshot::plugin,
@@ -69,6 +73,7 @@ fn main() {
             shadows::plugin,
             lamps::plugin,
             rain::plugin,
+            settings::plugin,
             pause::plugin,
             best::plugin,
             wipers::plugin,
@@ -91,7 +96,7 @@ fn main() {
         .run();
 }
 
-/// The game itself, step by step. It stands still during a pause.
+/// The game itself, step by step. It stands still during a pause and in the settings.
 fn play(app: &mut App) {
     app.add_systems(Update, pause::read_pause).add_systems(
         Update,
@@ -122,7 +127,8 @@ fn play(app: &mut App) {
         )
             .chain()
             .after(pause::read_pause)
-            .run_if(pause::is_running),
+            .run_if(pause::is_running)
+            .run_if(settings::keys_are_free),
     );
 }
 
@@ -132,8 +138,9 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut ground: ResMut<Assets<ground_textures::GroundMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    conditions: Res<conditions::Conditions>,
+    (conditions, settings): (Res<conditions::Conditions>, Res<settings::Settings>),
 ) {
+    let mut train = None;
     let dir = Path::new(route::ASSET_DIR);
     let loaded = route::load_route(dir).and_then(|(track, route)| {
         Ok((
@@ -173,8 +180,13 @@ fn setup(
             );
             // Without the timetable's stations the line can still be driven freely.
             if let Some(service) =
-                service::Service::new(&route, service::Section::default(), service::Leg::Outbound)
+                service::Service::new(&route, settings.section(), service::Leg::Outbound)
             {
+                let at_start = train::Train {
+                    head_s: service.stop().head_s,
+                    speed: 0.0,
+                };
+                train = Some(at_start);
                 if let Some(timetable) = oncoming::Timetable::new(&route, &track, service.section) {
                     let oncoming = timetable.at(&service);
                     if let Some(second) = oncoming::track(&route) {
@@ -221,9 +233,11 @@ fn setup(
         &mut images,
         &tracks,
     );
-    // Start with the tail 10 m from the buffer stop at Stavanger S, facing Mariero.
-    let head_s = train::head_limits(&track).map_or(130.0, |_| train::start_head());
-    let train = train::Train { head_s, speed: 0.0 };
+    // Without a service, start with the tail 10 m from the buffer stop at Stavanger S.
+    let train = train.unwrap_or_else(|| train::Train {
+        head_s: train::head_limits(&track).map_or(130.0, |_| train::start_head()),
+        speed: 0.0,
+    });
     train::spawn_train(&mut commands, &mut meshes, &mut materials, &track, &train);
 
     let look = conditions.look();
@@ -280,7 +294,8 @@ mod tests {
             .init_resource::<service::LastDeparture>()
             .init_resource::<best::BestResults>()
             .init_resource::<wipers::Wipers>()
-            .add_plugins((play, pause::plugin))
+            .init_resource::<settings::Settings>()
+            .add_plugins((play, pause::plugin, settings::plugin))
             .add_systems(
                 Startup,
                 (cab::spawn_cab, hud::spawn_hud, hud::spawn_service_hud),
@@ -374,6 +389,105 @@ mod tests {
         app.update();
         assert!(!paused(&app));
         assert_ne!(state(&app), before);
+    }
+
+    #[test]
+    fn the_settings_keep_all_keys_to_themselves() {
+        use settings::Menu;
+        let open = |app: &App| app.world().resource::<Menu>().open;
+        for on_start_screen in [true, false] {
+            let mut app = game();
+            press(&mut app, &[KeyCode::KeyO]);
+            assert!(!open(&app), "while driving");
+            app.world_mut().resource_mut::<Service>().phase = Phase::Finished;
+            press(&mut app, &[KeyCode::KeyO]);
+            assert!(!open(&app), "in the results");
+            if on_start_screen {
+                app.world_mut().resource_mut::<Service>().phase = Phase::Briefing;
+            } else {
+                app.world_mut().resource_mut::<Service>().phase = Phase::Running;
+                press(&mut app, &[KeyCode::Escape]);
+            }
+            app.update();
+            let before = state(&app);
+            for close in [KeyCode::Escape, KeyCode::Enter, KeyCode::KeyO] {
+                press(&mut app, &[KeyCode::KeyO]);
+                for key in [
+                    KeyCode::KeyW,
+                    KeyCode::Backspace,
+                    KeyCode::KeyQ,
+                    KeyCode::KeyC,
+                    KeyCode::KeyR,
+                    KeyCode::ArrowUp,
+                    KeyCode::ArrowDown,
+                    KeyCode::ArrowDown,
+                    KeyCode::ArrowLeft,
+                    KeyCode::ArrowRight,
+                ] {
+                    press(&mut app, &[key]);
+                    assert!(open(&app), "{key:?}");
+                }
+                press(&mut app, &[close]);
+                assert!(!open(&app), "{close:?}");
+                assert_eq!(paused(&app), !on_start_screen, "{close:?}");
+                assert!(app.should_exit().is_none(), "{close:?}");
+                assert_eq!(state(&app), before);
+            }
+            // The keys are back.
+            press(&mut app, &[KeyCode::Escape]);
+            assert!(!paused(&app) && app.should_exit().is_some() == on_start_screen);
+        }
+    }
+
+    #[test]
+    fn every_run_starts_at_a_station_of_its_own_with_its_signals_untouched() {
+        let (track, route) = route::load_route(Path::new(route::ASSET_DIR)).unwrap();
+        for (section, station) in [
+            (Section::North, 0),
+            (Section::South, 2),
+            (Section::Whole, 0),
+        ] {
+            let service = Service::new(&route, section, Leg::Outbound).unwrap();
+            let train = Train {
+                head_s: service.stop().head_s,
+                speed: 0.0,
+            };
+            assert_eq!(service.stop().name, route.stations[station].name);
+            let (low, high) = train::head_limits(&track).unwrap();
+            assert!((low..=high).contains(&train.head_s));
+            let events = signals::Signals::default().update(&service, &train, &default());
+            assert_eq!(
+                format!("{events:?}"),
+                format!("{:?}", signals::SignalEvents::default())
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_run_is_remembered_when_it_starts() {
+        use conditions::{Conditions, Weather};
+        let mut app = game();
+        let route = app.world().resource::<route::Route>();
+        let fresh = Service::new(route, Section::South, Leg::Outbound).unwrap();
+        app.insert_resource(Train {
+            head_s: fresh.stop().head_s,
+            speed: 0.0,
+        });
+        app.insert_resource(fresh);
+        let foggy = Conditions {
+            weather: Weather::Fog,
+            ..default()
+        };
+        app.insert_resource(foggy);
+        app.update();
+        let kept = |app: &App| {
+            let s = app.world().resource::<settings::Settings>();
+            (s.section(), s.conditions())
+        };
+        assert_eq!(kept(&app), (Section::Whole, Conditions::default()));
+        press(&mut app, &[KeyCode::Enter]);
+        assert_ne!(app.world().resource::<Service>().phase, Phase::Briefing);
+        assert_eq!(kept(&app), (Section::South, foggy));
     }
 
     #[test]

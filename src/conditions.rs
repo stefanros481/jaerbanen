@@ -3,11 +3,12 @@
 //! See `docs/plan-weather.md`.
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::physics::Grip;
 use crate::service::{Phase, Service};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeOfDay {
     #[default]
     Day,
@@ -15,7 +16,7 @@ pub enum TimeOfDay {
     Night,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Weather {
     #[default]
     Clear,

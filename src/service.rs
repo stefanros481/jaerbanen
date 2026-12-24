@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::camera::CameraRig;
 use crate::conditions::TimeOfDay;
@@ -81,7 +82,7 @@ pub enum Leg {
 }
 
 /// The part of the line that is driven, there and back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Section {
     /// Stavanger - Mariero.
     North,
