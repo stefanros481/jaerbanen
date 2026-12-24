@@ -23,6 +23,8 @@
 //! `TRAIN_SIM_TIME` (`day`, `dusk`, `night`) and `TRAIN_SIM_WEATHER` (`clear`, `rain`, `fog`)
 //! set the conditions.
 //!
+//! `TRAIN_SIM_QUALITY=fast` draws the picture as that setting does.
+//!
 //! `TRAIN_SIM_WIPERS` (`off`, `slow`, `fast`) switches the wiper on the windscreen.
 //!
 //! `TRAIN_SIM_STATE=start` shows the choice of run before the start, and `paused` a pause under
@@ -52,7 +54,7 @@ use crate::passengers::Ahead;
 use crate::pause::Paused;
 use crate::route::Route;
 use crate::service::{Leg, Phase, Service, StopResult, score};
-use crate::settings::Menu;
+use crate::settings::{Menu, Picture, Settings};
 use crate::signal_masts::ForcedAspect;
 use crate::signals::{DistantAspect, MainAspect, Signals, Situation, varying};
 use crate::track::Track;
@@ -203,6 +205,9 @@ pub fn plugin(app: &mut App) {
     ));
     if let Some(setting) = env("TRAIN_SIM_WIPERS").and_then(|v| Setting::parse(&v)) {
         app.insert_resource(Wipers::switched(setting));
+    }
+    if env("TRAIN_SIM_QUALITY").as_deref() == Some("fast") {
+        app.insert_resource(Settings::with_picture(Picture::Fast));
     }
     if let Some(points) = env("TRAIN_SIM_BEST").and_then(|v| v.parse().ok()) {
         app.insert_resource(BestResults::sample(points));

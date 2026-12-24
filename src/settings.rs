@@ -18,6 +18,15 @@ const VERSION: u32 = 1;
 const VOLUME: (u32, u32, u32) = (0, 100, 10);
 const MOUSE_SPEED: (u32, u32, u32) = (50, 200, 25);
 
+/// How the picture is drawn. Fast is without shadows of the sun and without smooth edges, which
+/// together save the most time; coarser shadows or textures save next to nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Picture {
+    #[default]
+    High,
+    Fast,
+}
+
 /// What is in the file. The names of the fields and of their choices are those in the file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +36,7 @@ struct Saved {
     full_screen: bool,
     mouse_speed: u32,
     mouse_swapped: bool,
+    picture: Picture,
     section: Section,
     time: TimeOfDay,
     weather: Weather,
@@ -40,6 +50,7 @@ impl Default for Saved {
             full_screen: false,
             mouse_speed: 100,
             mouse_swapped: false,
+            picture: Picture::High,
             section: Section::default(),
             time: TimeOfDay::default(),
             weather: Weather::default(),
@@ -109,6 +120,17 @@ impl Settings {
         )
     }
 
+    pub fn picture(&self) -> Picture {
+        self.now.picture
+    }
+
+    /// For screenshots, as these settings are never saved.
+    pub fn with_picture(picture: Picture) -> Self {
+        let mut settings = Self::default();
+        settings.now.picture = picture;
+        settings
+    }
+
     pub fn section(&self) -> Section {
         self.now.section
     }
@@ -139,13 +161,15 @@ enum Line {
     FullScreen,
     MouseSpeed,
     MouseSwapped,
+    Picture,
 }
 
-const LINES: [Line; 4] = [
+const LINES: [Line; 5] = [
     Line::Volume,
     Line::FullScreen,
     Line::MouseSpeed,
     Line::MouseSwapped,
+    Line::Picture,
 ];
 
 impl Line {
@@ -155,6 +179,7 @@ impl Line {
             Line::FullScreen => "Full screen",
             Line::MouseSpeed => "Mouse speed",
             Line::MouseSwapped => "Mouse up and down",
+            Line::Picture => "Picture",
         }
     }
 
@@ -165,6 +190,7 @@ impl Line {
             Line::FullScreen => word(s.full_screen, "on", "off"),
             Line::MouseSpeed => format!("{}%", s.mouse_speed),
             Line::MouseSwapped => word(s.mouse_swapped, "swapped", "normal"),
+            Line::Picture => word(s.picture == Picture::High, "high", "fast"),
         }
     }
 
@@ -175,6 +201,7 @@ impl Line {
             Line::FullScreen => s.full_screen = up,
             Line::MouseSpeed => s.mouse_speed = stepped(s.mouse_speed, up, MOUSE_SPEED),
             Line::MouseSwapped => s.mouse_swapped = up,
+            Line::Picture => s.picture = if up { Picture::High } else { Picture::Fast },
         }
     }
 
@@ -418,6 +445,7 @@ mod tests {
         settings.change(|s| {
             LINES.iter().for_each(|l| l.step(s, true));
             s.volume = 30;
+            s.picture = Picture::Fast;
             (s.section, s.time, s.weather) = (Section::South, TimeOfDay::Dusk, Weather::Fog);
         });
         let again = Settings::load(path.clone());

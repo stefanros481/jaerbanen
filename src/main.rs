@@ -92,7 +92,15 @@ fn main() {
             Update,
             signal_masts::light_lamps.after(service::update_service),
         )
-        .add_systems(Update, sky::repaint.after(conditions::choose))
+        .add_systems(
+            Update,
+            (
+                sky::repaint.after(conditions::choose),
+                sky::draw_as_set
+                    .after(settings::read_menu)
+                    .run_if(resource_changed::<settings::Settings>),
+            ),
+        )
         .run();
 }
 
