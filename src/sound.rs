@@ -25,6 +25,7 @@ use crate::train::{
     CARRIAGE_BOGIE_HALF, CARRIAGE_LENGTH, LOCO_BOGIE_HALF, LOCO_LENGTH, Step, Train, Vehicle,
     WHEELBASE, train_length,
 };
+use crate::wipers::Wipers;
 
 // Volumes, all relative to `MASTER`. The loops' maxima are chosen so that they never add up
 // to more than the output can take.
@@ -32,6 +33,8 @@ const MASTER: f32 = 0.7;
 /// Rain is as loud wherever the train is; in the cab it drums on the roof.
 const RAIN: f32 = 0.24;
 const RAIN_CAB: f32 = 0.36;
+/// The wiper at its fastest, heard in the cab only.
+const WIPER: f32 = 0.16;
 const HUM: f32 = 0.08;
 const MOTOR: f32 = 0.34;
 const ROLLING: f32 = 0.45;
@@ -210,6 +213,8 @@ pub enum LoopKind {
     Slip,
     /// Not made by the train: see [`rain_volume`].
     Rain,
+    /// See [`wiper_volume`].
+    Wiper,
 }
 
 const LOOPS: [LoopKind; 7] = [
@@ -281,7 +286,7 @@ pub fn loop_mix(kind: LoopKind, h: &Heard) -> Mix {
             let band = ((7.0 - v) / 4.0).clamp(0.0, 1.0) * (v / 1.5).min(1.0);
             (BRAKE_SQUEAL * h.brake * band, 0.94 + 0.02 * v.min(7.0))
         }
-        LoopKind::Rain => (0.0, 1.0),
+        LoopKind::Rain | LoopKind::Wiper => (0.0, 1.0),
         LoopKind::CurveSqueal => {
             let excess = ((h.curve_load - 1.0) / 0.2).clamp(0.0, 1.0);
             (CURVE_SQUEAL * excess, 0.95 + 0.1 * excess)
@@ -360,6 +365,12 @@ pub fn room_for_other(own: f32, other: f32) -> f32 {
 pub fn rain_volume(own: f32, in_cab: bool) -> f32 {
     let full = if in_cab { RAIN_CAB } else { RAIN };
     full * room_for_other(own, full)
+}
+
+/// Volume of the wiper, which moves at `pace` (0..=1), next to our own loops and the horn. The
+/// rain gives way to it.
+pub fn wiper_volume(own: f32, pace: f32) -> f32 {
+    WIPER * pace * room_for_other(own, WIPER)
 }
 
 /// Volume of the rush of air when trains meet at this speed (m/s).
@@ -576,7 +587,7 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
     };
     let own = LOOPS.map(|kind| (kind, false));
     let others = OTHER_LOOPS.map(|kind| (kind, true));
-    let rain = [(LoopKind::Rain, false)];
+    let rain = [(LoopKind::Rain, false), (LoopKind::Wiper, false)];
     for (kind, other) in own.into_iter().chain(others).chain(rain) {
         let mut samples = match kind {
             LoopKind::Hum => synth::hum(),
@@ -587,6 +598,7 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
             LoopKind::CurveSqueal => synth::curve_squeal(),
             LoopKind::Slip => synth::slip(),
             LoopKind::Rain => synth::rain(),
+            LoopKind::Wiper => synth::wiper(),
         };
         if other {
             // Out of step with the same clip of our own train, which would sound hollow.
@@ -638,7 +650,7 @@ fn update_sound(
     (track, train, step): (Res<Track>, Res<Train>, Res<Step>),
     controls: Res<Controls>,
     (service, route): (Option<Res<Service>>, Option<Res<Route>>),
-    (signals, conditions): (Res<Signals>, Res<Conditions>),
+    (signals, conditions, wipers): (Res<Signals>, Res<Conditions>, Res<Wipers>),
     (rig, other): (Res<CameraRig>, Option<Res<Oncoming>>),
     shots: Res<Shots>,
     mut settings: ResMut<SoundSettings>,
@@ -724,12 +736,17 @@ fn update_sound(
     let others = passing.map_or(0.0, |h| {
         OTHER_LOOPS.iter().map(|&k| other_mix(k, &h).volume).sum()
     });
+    let wiper = if in_cab {
+        wiper_volume(own * place, wipers.pace())
+    } else {
+        0.0
+    };
     let rain = match conditions.weather {
-        Weather::Rain => rain_volume(own * place, in_cab),
+        Weather::Rain => rain_volume(own * place + wiper, in_cab),
         _ => 0.0,
     };
     let other_gain = if settings.on {
-        MASTER * room_for_other(own * place + rain, others)
+        MASTER * room_for_other(own * place + wiper + rain, others)
     } else {
         0.0
     };
@@ -737,9 +754,13 @@ fn update_sound(
     let ease = damp_factor(EASE_RATE, time.delta_secs());
     let mut has_output = false;
     for (mut sound, sink) in &mut loops {
-        let (want, gain) = if sound.kind == LoopKind::Rain {
+        let (want, gain) = if matches!(sound.kind, LoopKind::Rain | LoopKind::Wiper) {
             let mix = Mix {
-                volume: rain,
+                volume: if sound.kind == LoopKind::Rain {
+                    rain
+                } else {
+                    wiper
+                },
                 pitch: 1.0,
             };
             (mix, if settings.on { MASTER } else { 0.0 })
@@ -941,7 +962,14 @@ mod tests {
             .sum();
         for i in 0..=100 {
             let own = worst * i as f32 / 100.0;
-            for rain in [0.0, rain_volume(own, false), rain_volume(own, true)] {
+            let wiper = wiper_volume(own, 1.0);
+            for rain in [
+                0.0,
+                rain_volume(own, false),
+                rain_volume(own, true),
+                wiper,
+                wiper + rain_volume(own + wiper, true),
+            ] {
                 let both = own + rain + other * room_for_other(own + rain, other);
                 let peak = synth::PEAK * MASTER * (both + HORN.max(RUSH));
                 assert!(peak <= 1.0001, "{peak} with our own at {own}, rain {rain}");
@@ -1148,6 +1176,7 @@ mod tests {
             .init_resource::<Controls>()
             .init_resource::<Signals>()
             .init_resource::<Step>()
+            .init_resource::<Wipers>()
             .insert_resource(rig)
             .insert_resource(track)
             .insert_resource(route)
@@ -1241,6 +1270,30 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .clear();
         assert!(volume(&mut app) < 1e-4);
+    }
+
+    #[test]
+    fn the_wiper_is_heard_while_it_moves_and_only_in_the_cab() {
+        use crate::wipers::Setting;
+        let mut app = quiet_app();
+        app.world_mut().resource_mut::<Train>().speed = 0.0;
+        app.add_systems(Update, crate::wipers::run.before(update_sound));
+        // The loudest over two seconds.
+        let volume = |app: &mut App| {
+            settled(app, false);
+            (0..125).fold(0.0_f32, |most, _| {
+                app.update();
+                let world = app.world_mut();
+                let mut loops = world.query::<&SoundLoop>();
+                let mut wiper = loops.iter(world).filter(|l| l.kind == LoopKind::Wiper);
+                most.max(wiper.next().unwrap().now.volume)
+            })
+        };
+        assert_eq!(volume(&mut app), 0.0);
+        app.insert_resource(Wipers::switched(Setting::Fast));
+        assert!(volume(&mut app) > 0.05);
+        app.world_mut().resource_mut::<CameraRig>().view = CameraView::Chase;
+        assert!(volume(&mut app) < 1e-3);
     }
 
     #[test]
