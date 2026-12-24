@@ -279,7 +279,8 @@ fn remember_start(
     mut settings: ResMut<Settings>,
 ) {
     let briefing = service.phase == Phase::Briefing;
-    if *was_briefing && !briefing {
+    let kept = settings.section() == service.section && settings.conditions() == *conditions;
+    if *was_briefing && !briefing && !kept {
         settings.change(|s| {
             (s.section, s.time, s.weather) = (service.section, conditions.time, conditions.weather);
         });
@@ -363,7 +364,7 @@ fn show_panel(
     }
 }
 
-/// The settings themselves are inserted before the window is made.
+/// The settings themselves are inserted by `main`, as the first run depends on them.
 pub fn plugin(app: &mut App) {
     app.init_resource::<Menu>()
         .add_systems(Startup, spawn_panel)

@@ -93,3 +93,23 @@ Run in auto mode, without stopping between commits.
 
 ## Not included
 Choosing your own keys, separate volumes for different sounds, resolution, language, settings in the results table, and a menu for the mouse.
+
+## Built: results and what differs from the plan
+- **Picture: fast** is without shadows of the sun and without MSAA. Each option alone at 2880 x 1864, 1300 m, clear day (chase is the mean of two runs):
+
+  | | Chase | Cab |
+  |---|---|---|
+  | As before | 13.2 ms | 12.2 ms |
+  | MSAA 2x | 12.4 ms | 11.6 ms |
+  | No MSAA | 11.5 ms | 10.9 ms |
+  | No sun shadows | 9.1 ms | 8.6 ms |
+  | Less texture filtering | 13.1 ms | 12.2 ms |
+  | No MSAA and no sun shadows | 7.9 ms | 7.7 ms |
+
+- **Shadows do cost time after all,** about 4 ms. Earlier only shorter and smaller ones were tried, which saved nothing.
+- **In rain, in fog and at night** there are no sun shadows anyway, so "fast" saves less there.
+- **The window always starts small** and then fills the screen, if that is set. Started in full screen, Bevy would not tell the window its normal size.
+- **Volume is squared,** as hearing is not linear: 50% is a quarter of the amplitude.
+- **The menu and remembering the last run** are one commit instead of two.
+- **The review** found four things, all fixed: H and M got through the menu on the start screen, the window size above, warnings about a bad file that were never shown, and shadows that could change before the new sky was ready.
+- **Not checked:** full screen, how the volume sounds, and the mouse settings by hand.

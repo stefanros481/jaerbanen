@@ -52,19 +52,21 @@ fn main() {
         }
         return;
     }
+    let mut app = App::new();
+    app.add_plugins(devshot::default_plugins(Window {
+        title: "Train Sim".into(),
+        ..default()
+    }));
+    // After the log is there, for trouble with the file. The window starts small even if it is
+    // to fill the screen, or it would not know its size when it leaves that again.
     let settings = settings::Settings::of_user();
-    App::new()
-        .add_plugins(devshot::default_plugins(Window {
-            title: "Train Sim".into(),
-            mode: settings.window_mode(),
-            ..default()
-        }))
-        .init_resource::<controls::Controls>()
+    app.init_resource::<controls::Controls>()
         .init_resource::<camera::CameraRig>()
         .init_resource::<train::Step>()
         .init_resource::<signals::Signals>()
         .insert_resource(settings.conditions())
         .insert_resource(settings)
+        .init_resource::<sky::Shown>()
         .init_resource::<service::LastDeparture>()
         .add_plugins((
             devshot::plugin,

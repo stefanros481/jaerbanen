@@ -391,10 +391,14 @@ pub fn spawn_sky(
     seen(look, paint(look), images)
 }
 
+/// The conditions of the sky that is seen, while the next one may still be painted.
+#[derive(Resource, Default)]
+pub struct Shown(Option<Conditions>);
+
 /// Draws the picture as the settings say.
 pub fn draw_as_set(
     settings: Res<Settings>,
-    conditions: Res<Conditions>,
+    (conditions, shown): (Res<Conditions>, Res<Shown>),
     mut camera: Single<&mut Msaa, With<Camera3d>>,
     mut suns: Query<&mut DirectionalLight>,
 ) {
@@ -402,8 +406,9 @@ pub fn draw_as_set(
         Picture::High => Msaa::default(),
         Picture::Fast => Msaa::Off,
     });
+    let look = shown.0.unwrap_or(*conditions).look();
     for mut sun in &mut suns {
-        let casts = casts_shadows(&conditions.look(), settings.picture());
+        let casts = casts_shadows(&look, settings.picture());
         if sun.shadow_maps_enabled != casts {
             sun.shadow_maps_enabled = casts;
         }
@@ -415,14 +420,14 @@ pub fn draw_as_set(
 pub fn repaint(
     mut commands: Commands,
     (conditions, settings): (Res<Conditions>, Res<Settings>),
-    mut shown: Local<Option<Conditions>>,
+    mut shown: ResMut<Shown>,
     mut painting: Local<Option<(Conditions, Task<Painted>)>>,
     mut images: ResMut<Assets<Image>>,
     mut camera: Single<(Entity, &mut Projection), With<Camera3d>>,
     suns: Query<Entity, With<DirectionalLight>>,
 ) {
     // The first sky was painted at the start.
-    let now = *shown.get_or_insert(*conditions);
+    let now = *shown.0.get_or_insert(*conditions);
     let wanted = painting.as_ref().map_or(now, |p| p.0);
     if wanted != *conditions {
         let look = conditions.look();
@@ -438,7 +443,7 @@ pub fn repaint(
         return;
     };
     let look = ready.look();
-    *shown = Some(*ready);
+    shown.0 = Some(*ready);
     *painting = None;
     let (camera, projection) = &mut *camera;
     commands
@@ -600,6 +605,7 @@ mod tests {
     fn a_fast_picture_has_no_shadows_and_high_is_as_ever() {
         let mut world = World::new();
         world.init_resource::<Conditions>();
+        world.init_resource::<Shown>();
         let camera = world.spawn((Camera3d::default(), Msaa::default())).id();
         let day = Conditions::default().look();
         let light = world.spawn(sun(&day, Picture::High)).id();
@@ -620,6 +626,12 @@ mod tests {
             let new = sun(&conditions.look(), picture).0;
             assert_eq!(new.shadow_maps_enabled, shadows);
         }
+        // While the sky of a rainy day is still being painted, the sunny one keeps its shadows.
+        world.insert_resource(Shown(Some(Conditions::default())));
+        world.insert_resource(Conditions::parse(None, Some("rain")));
+        world.run_system_once(draw_as_set).unwrap();
+        let light = world.get::<DirectionalLight>(light).unwrap();
+        assert!(light.shadow_maps_enabled);
     }
 
     #[test]
@@ -629,6 +641,7 @@ mod tests {
             .init_resource::<Assets<Image>>()
             .init_resource::<Conditions>()
             .init_resource::<Settings>()
+            .init_resource::<Shown>()
             .add_systems(Update, repaint);
         let camera = app
             .world_mut()
