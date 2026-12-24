@@ -104,3 +104,19 @@ Then a pull request. It is not merged until you have driven it.
 
 ## Not included
 Nærbø and further south, switches, sidings and passing loops, meetings on single track, freight trains, real tunnels, and loading the landscape bit by bit.
+
+## Built: what became different
+- **Our track keeps 100 km/h from Sandnes to 15.6 km.** The 80 in the table above is only on the other track.
+- **Nothing beyond the haze is drawn** (`within_haze` in `src/sky.rs`). Bevy leaves out what is beside the view, but not what is too far ahead, so the longer line first made today's stretch 45-50% slower. Now it is faster than before. In turn with the old game, chase view at 1300 m: 16.5 ms before, 12.9 ms now. The slowest place found was 15.0 ms, at 14 km. The game starts in 2.0-2.5 s.
+- **All return legs start 40 minutes later** on the clock than before, so that it goes on forward even if the player reaches Bryne ten minutes late.
+- **The next speed limit shows from 850 m** instead of 500 m, as slowing from 130 to 80 km/h takes 810 m. Warning boards stand further ahead for the same reason.
+- **On Sandnes - Bryne the other train always stands at Skeiane** while the player passes.
+- **A held signal south of Sandnes moves the timetable 65 s,** not 50, as the train has to stop from a higher speed.
+- **The results table is at the bottom,** and the driving panel is hidden meanwhile. Ten stops do not fit below it.
+- **A gradient post goes on the right** where it would hide a signal on the left.
+- **Two kinks in the map at 21.6 km are smoothed,** by up to 8 cm. They were too sharp for 115 km/h.
+- **Distances now follow the map exactly** (`from_segments` in `src/track.rs`). The length was added up with rounding, and came out 4 m too long at Bryne. Stops on the old line move by at most 0.6 m, at Sandnes, more than the 0.1 m planned but to the right place.
+- **New trees stop 3 km from the line.** That left out about 90,000 that nobody would notice.
+- **Data:** 53 MB instead of 18.
+
+Left as it is: bridges have no deck or beams, roads near them have ragged edges, and a road at 23.4 km meets the rails without a crossing. The distant signal for Skeiane is behind a building when seen from Sandnes, until about 110 m before it.

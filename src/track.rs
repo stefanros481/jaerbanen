@@ -57,7 +57,9 @@ impl Track {
         closed: bool,
     ) -> Self {
         let mut table = Vec::with_capacity(segments * SAMPLES_PER_SEGMENT + 1);
-        let mut s = 0.0;
+        // Added up more finely than it is kept: over a long line, rounding every small step would
+        // make it metres too long.
+        let mut s = 0.0_f64;
         let mut prev = points(0).1;
         table.push((0.0, prev));
         for i in 0..segments {
@@ -65,8 +67,8 @@ impl Track {
             for k in 1..=SAMPLES_PER_SEGMENT {
                 let t = k as f32 / SAMPLES_PER_SEGMENT as f32;
                 let p = catmull_rom(p0, p1, p2, p3, t);
-                s += p.distance(prev);
-                table.push((s, p));
+                s += f64::from(p.distance(prev));
+                table.push((s as f32, p));
                 prev = p;
             }
         }
@@ -74,7 +76,7 @@ impl Track {
         Self {
             corners: corners.map(|(_, p)| p.xz()).collect(),
             table,
-            length: s,
+            length: s as f32,
             closed,
         }
     }

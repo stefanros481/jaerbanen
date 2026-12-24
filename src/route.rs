@@ -297,8 +297,9 @@ mod tests {
         assert!(limits.windows(2).all(|w| w[0].s1 == w[1].s0));
         assert!((limits[0].s1 - 513.0).abs() < 3.0, "{limits:?}");
         assert!((limits[1].s1 - 15_636.0).abs() < 3.0, "{limits:?}");
-        // The curves make the track itself a little longer than its points.
-        assert!((limits[7].s1 - track.length()).abs() < 5.0, "{limits:?}");
+        // Distances along the track are those of the map, all the way.
+        let off = limits[7].s1 - track.length();
+        assert!(off.abs() < 0.05, "{off} m");
     }
 
     fn train_at(head_s: f32) -> Train {
