@@ -8,6 +8,7 @@ use crate::lamps::{Glow, Switched};
 use crate::mesh_data::{MeshData, hash01};
 use crate::route::Building;
 use crate::scenery::{chunk_key, merge_by_chunk, srgb};
+use crate::sky::within_haze;
 use crate::terrain::Terrain;
 use crate::textures::{Content, repeating_image, repeating_image_with_alpha};
 
@@ -397,6 +398,7 @@ pub fn spawn_buildings(
     });
     for chunk in building_chunks(buildings, terrain) {
         commands.spawn((
+            within_haze(&chunk),
             Mesh3d(meshes.add(chunk.into_mesh())),
             MeshMaterial3d(material.clone()),
         ));

@@ -1,6 +1,6 @@
 # Jærbanen
 
-A train game named after Jærbanen, the railway south from Stavanger in Norway. Drive a passenger train between Stavanger and Sandnes, on a landscape made from real map data. Stop at the platforms on time, watch the signals, and mind the slippery rails when it rains.
+A train game named after Jærbanen, the railway south from Stavanger in Norway. Drive a passenger train between Stavanger, Sandnes and Bryne, on a landscape made from real map data. Stop at the platforms on time, watch the signals, and mind the slippery rails when it rains.
 
 ![The train at Paradis](docs/images/chase.jpg)
 ![From the cab in the rain](docs/images/cab.jpg)

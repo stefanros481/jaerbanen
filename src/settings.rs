@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::conditions::{Conditions, TimeOfDay, Weather};
 use crate::devshot;
@@ -37,9 +37,17 @@ struct Saved {
     mouse_speed: u32,
     mouse_swapped: bool,
     picture: Picture,
+    #[serde(deserialize_with = "known_section")]
     section: Section,
     time: TimeOfDay,
     weather: Weather,
+}
+
+/// The usual run for one that this game does not know, perhaps from a newer one. The other
+/// settings must not be lost for that.
+fn known_section<'de, D: Deserializer<'de>>(from: D) -> Result<Section, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(Section::deserialize(value).unwrap_or_default())
 }
 
 impl Default for Saved {
@@ -125,12 +133,13 @@ impl Settings {
     }
 
     /// For screenshots, as these settings are never saved.
-    pub fn with_picture(picture: Picture) -> Self {
+    pub fn for_shot(picture: Picture, section: Section) -> Self {
         let mut settings = Self::default();
-        settings.now.picture = picture;
+        (settings.now.picture, settings.now.section) = (picture, section);
         settings
     }
 
+    /// The run that was started last. It may not be offered on this route.
     pub fn section(&self) -> Section {
         self.now.section
     }
@@ -464,6 +473,33 @@ mod tests {
             ..default()
         };
         assert_eq!(Settings::load(path).now, want);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_run_is_remembered_and_an_unknown_one_costs_no_other_setting() {
+        let dir = folder("runs-settings");
+        let path = dir.join("settings.json");
+        let section = |name: &str| {
+            let text = format!(r#"{{"version": 1, "volume": 30, "section": {name}}}"#);
+            std::fs::write(&path, text).unwrap();
+            let settings = Settings::load(path.clone());
+            assert_eq!(settings.now.volume, 30, "{name}");
+            assert!(path.exists(), "{name} was put aside");
+            settings.section()
+        };
+        for (name, want) in [
+            (r#""North""#, Section::North),
+            (r#""South""#, Section::South),
+            (r#""Whole""#, Section::Whole),
+            (r#""Far""#, Section::Far),
+            (r#""Full""#, Section::Full),
+            (r#""Egersund""#, Section::Whole),
+            ("null", Section::Whole),
+            ("7", Section::Whole),
+        ] {
+            assert_eq!(section(name), want);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

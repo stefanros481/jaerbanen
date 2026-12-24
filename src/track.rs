@@ -2,7 +2,7 @@
 //! pre-sampled into an arc-length table so position/tangent can be queried by distance `s`
 //! (metres). On an open line `s` runs from 0 (first control point) to `length()`.
 
-use bevy::math::{Vec3, Vec3Swizzles};
+use bevy::math::{Vec2, Vec3, Vec3Swizzles};
 use bevy::prelude::Resource;
 
 const SAMPLES_PER_SEGMENT: usize = 64;
@@ -11,6 +11,9 @@ const SAMPLES_PER_SEGMENT: usize = 64;
 pub struct Track {
     /// (cumulative arc length, position) pairs; first entry is (0, p0), last is (length, p0).
     table: Vec<(f32, Vec3)>,
+    /// The first and every [`SAMPLES_PER_SEGMENT`]th place of the table from above, side by
+    /// side in memory, as [`Track::nearest`] goes through all of them.
+    corners: Vec<Vec2>,
     length: f32,
     closed: bool,
 }
@@ -54,7 +57,9 @@ impl Track {
         closed: bool,
     ) -> Self {
         let mut table = Vec::with_capacity(segments * SAMPLES_PER_SEGMENT + 1);
-        let mut s = 0.0;
+        // Added up more finely than it is kept: over a long line, rounding every small step would
+        // make it metres too long.
+        let mut s = 0.0_f64;
         let mut prev = points(0).1;
         table.push((0.0, prev));
         for i in 0..segments {
@@ -62,14 +67,16 @@ impl Track {
             for k in 1..=SAMPLES_PER_SEGMENT {
                 let t = k as f32 / SAMPLES_PER_SEGMENT as f32;
                 let p = catmull_rom(p0, p1, p2, p3, t);
-                s += p.distance(prev);
-                table.push((s, p));
+                s += f64::from(p.distance(prev));
+                table.push((s as f32, p));
                 prev = p;
             }
         }
+        let corners = table.iter().step_by(SAMPLES_PER_SEGMENT);
         Self {
+            corners: corners.map(|(_, p)| p.xz()).collect(),
             table,
-            length: s,
+            length: s as f32,
             closed,
         }
     }
@@ -137,17 +144,22 @@ impl Track {
     /// the track, and how far to the right of it `p` lies (negative to the left). Beyond the
     /// end of an open line that is the end itself.
     pub fn nearest(&self, p: Vec3) -> (f32, f32) {
-        let away = |i: usize| self.table[i].1.xz().distance_squared(p.xz());
-        let closest = |it: &mut dyn Iterator<Item = usize>| {
-            it.min_by(|&a, &b| away(a).total_cmp(&away(b))).unwrap_or(0)
-        };
-        let last = self.table.len() - 1;
-        let coarse = closest(&mut (0..=last).step_by(SAMPLES_PER_SEGMENT));
-        let around = coarse.saturating_sub(SAMPLES_PER_SEGMENT)..=coarse + SAMPLES_PER_SEGMENT;
-        let near = closest(&mut around.filter(|&i| i <= last));
+        let at = p.xz();
+        let coarse = closest(self.corners.iter().copied(), at) * SAMPLES_PER_SEGMENT;
+        let from = coarse.saturating_sub(SAMPLES_PER_SEGMENT);
+        let to = (coarse + SAMPLES_PER_SEGMENT + 1).min(self.table.len());
+        let near = from + closest(self.table[from..to].iter().map(|(_, q)| q.xz()), at);
         let s = self.table[near].0 + (p - self.table[near].1).dot(self.tangent(self.table[near].0));
         let s = self.wrap(s);
         (s, (p - self.position(s)).dot(self.right(s)))
+    }
+
+    /// The same as [`Track::nearest`], but `None` where `p` lies beyond an end of an open line.
+    pub fn alongside(&self, p: Vec3) -> Option<(f32, f32)> {
+        let (s, right) = self.nearest(p);
+        let ahead = (p - self.position(s)).dot(self.tangent(s));
+        let beyond = (s <= 0.0 && ahead < 0.0) || (s >= self.length && ahead > 0.0);
+        (self.closed || !beyond).then_some((s, right))
     }
 
     /// Radius of curvature in metres at distance `s` (circumradius of the points at
@@ -203,6 +215,18 @@ impl Track {
         };
         (a, b, f.clamp(0.0, 1.0))
     }
+}
+
+/// Index of the first of the `places` that is closest to `p`.
+fn closest(places: impl Iterator<Item = Vec2>, p: Vec2) -> usize {
+    let mut best = (0, f32::INFINITY);
+    for (i, q) in places.enumerate() {
+        let away = q.distance_squared(p);
+        if away < best.1 {
+            best = (i, away);
+        }
+    }
+    best.0
 }
 
 fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
@@ -273,6 +297,17 @@ mod tests {
         }
         // Continuity across the closing seam.
         assert!(track.tangent(l - 0.01).dot(track.tangent(0.01)) > 0.999);
+    }
+
+    #[test]
+    fn beyond_the_ends_nothing_is_alongside() {
+        let track = Track::open_line(&[Vec3::ZERO, Vec3::Z * -50.0, Vec3::Z * -100.0]);
+        for (z, beside) in [(5.0, false), (-1.0, true), (-99.0, true), (-105.0, false)] {
+            let p = Vec3::new(3.0, 0.0, z);
+            assert_eq!(track.alongside(p).is_some(), beside, "{z}");
+        }
+        let (s, right) = track.alongside(Vec3::new(3.0, 0.0, -40.0)).unwrap();
+        assert!((s - 40.0).abs() < 1e-3 && (right - 3.0).abs() < 1e-3);
     }
 
     #[test]

@@ -57,7 +57,10 @@ const fn main_signal(s: f32, leg: Leg, exit: bool, distant: Option<f32>) -> Main
 }
 
 /// Every main signal, in the order a train meets them on each leg.
-pub const SIGNALS: [MainSignal; 18] = [
+///
+/// The ones from Sandnes to Bryne are made up like the rest. A distant signal stands far enough
+/// ahead to stop from the speed there: 772 m from 100 km/h, 1304 m from 130.
+pub const SIGNALS: [MainSignal; 34] = [
     main_signal(255.0, Leg::Outbound, true, None),
     main_signal(1460.0, Leg::Outbound, false, Some(690.0)),
     main_signal(2700.0, Leg::Outbound, false, Some(1900.0)),
@@ -67,7 +70,27 @@ pub const SIGNALS: [MainSignal; 18] = [
     main_signal(9280.0, Leg::Outbound, false, Some(8200.0)),
     main_signal(11350.0, Leg::Outbound, false, Some(10500.0)),
     main_signal(14810.0, Leg::Outbound, false, Some(13900.0)),
-    main_signal(14455.0, Leg::Return, false, None),
+    // Skeiane, whose distant signal shares the mast at Sandnes.
+    main_signal(15430.0, Leg::Outbound, false, Some(14810.0)),
+    main_signal(16900.0, Leg::Outbound, false, Some(15700.0)),
+    // Ganddal, with its distant signal on the mast of the block signal.
+    main_signal(18192.0, Leg::Outbound, false, Some(16900.0)),
+    main_signal(20220.0, Leg::Outbound, false, Some(19000.0)),
+    main_signal(22620.0, Leg::Outbound, false, Some(21250.0)),
+    main_signal(24790.0, Leg::Outbound, false, Some(23350.0)),
+    main_signal(27000.0, Leg::Outbound, false, Some(25700.0)),
+    main_signal(29620.0, Leg::Outbound, false, Some(28300.0)),
+    main_signal(29290.0, Leg::Return, false, None),
+    main_signal(27400.0, Leg::Return, false, Some(28600.0)),
+    main_signal(24465.0, Leg::Return, false, Some(25820.0)),
+    main_signal(22330.0, Leg::Return, false, Some(23700.0)),
+    main_signal(20900.0, Leg::Return, false, Some(22150.0)),
+    main_signal(17955.0, Leg::Return, false, Some(19290.0)),
+    main_signal(16420.0, Leg::Return, false, Some(17600.0)),
+    // Skeiane, with its distant signal on the mast of the block signal.
+    main_signal(15180.0, Leg::Return, false, Some(16420.0)),
+    // Sandnes, whose distant signal shares the mast at Skeiane.
+    main_signal(14455.0, Leg::Return, false, Some(15180.0)),
     main_signal(10790.0, Leg::Return, false, Some(11800.0)),
     main_signal(8730.0, Leg::Return, false, Some(9600.0)),
     main_signal(7035.0, Leg::Return, false, Some(7850.0)),
@@ -100,6 +123,22 @@ const WORKING: [(Control, MainAspect); SIGNALS.len()] = [
     (Control::Departure(4), MainAspect::Go),
     (Control::Block, MainAspect::Go),
     (Control::Departure(5), MainAspect::Go),
+    (Control::Departure(6), MainAspect::Go),
+    (Control::Block, MainAspect::Go),
+    (Control::Departure(7), MainAspect::Go),
+    (Control::Block, MainAspect::Go),
+    (Control::Departure(8), MainAspect::Go),
+    (Control::Departure(9), MainAspect::Go),
+    (Control::Block, MainAspect::Go),
+    (Control::Departure(10), MainAspect::Go),
+    (Control::Departure(10), MainAspect::Go),
+    (Control::Block, MainAspect::Go),
+    (Control::Departure(9), MainAspect::Go),
+    (Control::Departure(8), MainAspect::Go),
+    (Control::Block, MainAspect::Go),
+    (Control::Departure(7), MainAspect::Go),
+    (Control::Block, MainAspect::Go),
+    (Control::Departure(6), MainAspect::Go),
     (Control::Departure(5), MainAspect::Go),
     (Control::Block, MainAspect::Go),
     (Control::Departure(4), MainAspect::Go),
@@ -122,7 +161,7 @@ const APPROACH_SPEED: f32 = 60.0 / 3.6;
 const HOLD_TIME: f32 = 10.0;
 const HOLD_DISTANCE: f32 = 200.0;
 
-/// Which signal is against the train on one side of Mariero, by index in [`SIGNALS`].
+/// Which signal is against the train on one part of the line, by index in [`SIGNALS`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Situation {
     #[default]
@@ -136,38 +175,46 @@ pub enum Situation {
 /// The signals that are red on some runs.
 pub fn varying(leg: Leg) -> &'static [usize] {
     match leg {
-        Leg::Outbound => &[2, 4, 7],
-        Leg::Return => &[10, 13, 15, 17],
+        Leg::Outbound => &[2, 4, 7, 10, 12, 15],
+        Leg::Return => &[18, 21, 23, 26, 29, 31, 33],
     }
 }
 
-/// The signals nearer to Stavanger than this are on the north side of Mariero (m).
-const MARIERO: f32 = 4100.0;
+/// Where one part of the line ends and the next begins (m): Mariero and Sandnes.
+const PART_ENDS: [f32; 2] = [4100.0, 14_600.0];
+/// The number of parts: north of Mariero, from there to Sandnes, and south of Sandnes.
+pub const PARTS: usize = PART_ENDS.len() + 1;
 
-fn is_south(signal: usize) -> bool {
-    SIGNALS[signal].s > MARIERO
+/// The part of the line that a signal is on.
+pub fn part_of(signal: usize) -> usize {
+    PART_ENDS.partition_point(|end| *end < SIGNALS[signal].s)
 }
 
-/// The situations of a leg north and south of Mariero: at most one signal is against the train
-/// on either side.
+/// How much longer a leg takes for a held signal (s). Beyond Sandnes the train has to stop from
+/// a higher speed, and to get back to it.
+pub fn hold_delay(signal: usize) -> f32 {
+    if part_of(signal) < 2 { 50.0 } else { 65.0 }
+}
+
+/// The situations of a leg: at most one signal is against the train on each part of the line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Situations(pub [Situation; 2]);
+pub struct Situations(pub [Situation; PARTS]);
 
 impl From<Situation> for Situations {
-    /// Only this one, and all clear on the other side.
+    /// Only this one, and all clear on the other parts.
     fn from(situation: Situation) -> Self {
-        let mut both = Self::default();
+        let mut all = Self::default();
         if let Situation::OpensOnApproach(i) | Situation::Held(i) = situation {
-            both.0[usize::from(is_south(i))] = situation;
+            all.0[part_of(i)] = situation;
         }
-        both
+        all
     }
 }
 
 impl Situations {
     /// The situations for a seed.
     pub fn draw(leg: Leg, seed: u32) -> Self {
-        Self([0, 1].map(|side| Situation::draw(leg, side, seed)))
+        Self(std::array::from_fn(|part| Situation::draw(leg, part, seed)))
     }
 
     fn is_held(&self, signal: usize) -> bool {
@@ -180,12 +227,12 @@ impl Situations {
 }
 
 impl Situation {
-    /// The situation north (0) or south (1) of Mariero for a seed; each kind comes up about
-    /// equally often.
-    fn draw(leg: Leg, side: u32, seed: u32) -> Self {
+    /// The situation on a part of the line for a seed; each kind comes up about equally often.
+    fn draw(leg: Leg, part: usize, seed: u32) -> Self {
         // Salt 2 is taken by the other train.
-        let pick = |n: usize, salt: u32| (hash01(seed, salt + 3 * side, 7) * n as f32) as usize % n;
-        let here = |i: &usize| u32::from(is_south(*i)) == side;
+        let salted = |salt: u32| hash01(seed, salt + 3 * part as u32, 7);
+        let pick = |n: usize, salt: u32| (salted(salt) * n as f32) as usize % n;
+        let here = |i: &usize| part_of(*i) == part;
         let signals: Vec<usize> = varying(leg).iter().copied().filter(here).collect();
         let signal = signals[pick(signals.len(), 1)];
         match pick(3, 0) {
@@ -197,18 +244,18 @@ impl Situation {
 }
 
 /// What the train did to the signals, for the service and the brakes to act on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SignalEvents {
     /// Passed a red signal.
     pub passed_red: bool,
     /// ... and it is the first time on this leg that it was this one.
     pub penalty: bool,
-    /// Passed the distant signal of a held signal: the leg will take longer.
-    pub delayed: bool,
+    /// Passed the distant signal of a held signal: the leg will take this much longer (s).
+    pub delay: Option<f32>,
 }
 
 /// What every signal shows now, by index in [`SIGNALS`].
-#[derive(Resource, Clone, Debug, Default, PartialEq)]
+#[derive(Resource, Clone, Debug, PartialEq)]
 pub struct Signals {
     pub main: [MainAspect; SIGNALS.len()],
     /// The distant signal of each main signal; dark where there is none.
@@ -227,6 +274,12 @@ pub struct Signals {
     front: Option<f32>,
 }
 
+impl Default for Signals {
+    fn default() -> Self {
+        Self::new(Situations::default())
+    }
+}
+
 /// What a distant signal shows for its main signal.
 fn expectation(main: MainAspect) -> DistantAspect {
     match main {
@@ -241,8 +294,14 @@ impl Signals {
     /// Signals at the start of a leg. `update` sets what they show.
     pub fn new(situations: impl Into<Situations>) -> Self {
         Self {
+            main: [MainAspect::Dark; SIGNALS.len()],
+            distant: [DistantAspect::Dark; SIGNALS.len()],
             situations: situations.into(),
-            ..default()
+            opened: [false; SIGNALS.len()],
+            overrun: [false; SIGNALS.len()],
+            delayed: [false; SIGNALS.len()],
+            stood: 0.0,
+            front: None,
         }
     }
 
@@ -275,7 +334,7 @@ impl Signals {
             if self.situations.is_held(i) && !self.delayed[i] && signal.distant.is_some_and(crossed)
             {
                 self.delayed[i] = true;
-                events.delayed = true;
+                events.delay = Some(hold_delay(i));
             }
 
             let distance = (signal.s - front) * dir;
@@ -340,9 +399,21 @@ impl Signals {
 }
 
 #[cfg(test)]
+pub mod test_util {
+    use super::*;
+
+    /// Index of the main signal of a leg that stands at `s`.
+    pub fn signal_at(leg: Leg, s: f32) -> usize {
+        let here = |signal: &MainSignal| signal.leg == leg && signal.s == s;
+        SIGNALS.iter().position(here).expect("a signal there")
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
 
+    use super::test_util::signal_at;
     use super::*;
     use crate::route::{ASSET_DIR, load_route};
     use crate::service::Phase;
@@ -402,6 +473,18 @@ mod tests {
         (0..SIGNALS.len()).filter(move |&i| SIGNALS[i].leg == leg)
     }
 
+    /// Some of the [`varying`] signals, at least one for each leg.
+    fn some_varying() -> [(Leg, usize); 5] {
+        [
+            (Leg::Outbound, 2700.0),
+            (Leg::Outbound, 20_220.0),
+            (Leg::Return, 16_420.0),
+            (Leg::Return, 2650.0),
+            (Leg::Return, 620.0),
+        ]
+        .map(|(leg, s)| (leg, signal_at(leg, s)))
+    }
+
     #[test]
     fn varying_signals_are_the_block_signals_of_their_leg() {
         for leg in LEGS {
@@ -411,6 +494,17 @@ mod tests {
             assert_eq!(blocks, varying(leg));
             // Each can be announced in time.
             assert!(blocks.iter().all(|&i| SIGNALS[i].distant.is_some()));
+        }
+    }
+
+    #[test]
+    fn signals_come_in_the_order_of_their_leg() {
+        for leg in LEGS {
+            let along: Vec<f32> = of(leg).map(|i| SIGNALS[i].s * leg.dir()).collect();
+            assert!(along.is_sorted(), "{along:?}");
+            let parts = |i: &usize| part_of(*i);
+            let found: std::collections::HashSet<_> = varying(leg).iter().map(parts).collect();
+            assert_eq!(found.len(), PARTS);
         }
     }
 
@@ -432,11 +526,12 @@ mod tests {
     #[test]
     fn departure_signals_clear_before_the_doors_can_close() {
         for (leg, stop, i, open) in [
-            (Leg::Outbound, 0, 0, MainAspect::Reduced),
-            (Leg::Outbound, 1, 1, MainAspect::Go),
-            (Leg::Return, 0, 14, MainAspect::Go),
-            (Leg::Return, 1, 16, MainAspect::Go),
+            (Leg::Outbound, 0, 255.0, MainAspect::Reduced),
+            (Leg::Outbound, 1, 1460.0, MainAspect::Go),
+            (Leg::Return, 0, 4005.0, MainAspect::Go),
+            (Leg::Return, 1, 1215.0, MainAspect::Go),
         ] {
+            let i = signal_at(leg, i);
             let mut scene = Scene::new(leg, stop, Situation::Clear);
             scene.service.phase = Phase::Boarding;
             let front = train_front(&scene.service, stop);
@@ -474,20 +569,23 @@ mod tests {
                 for kmh in [40.0, 80.0] {
                     let mut scene = Scene::new(leg, 0, situation);
                     let (_, route) = load_route(Path::new(ASSET_DIR)).unwrap();
-                    scene.service = Service::new(&route, Section::Whole, leg).unwrap();
+                    scene.service = Service::new(&route, Section::Full, leg).unwrap();
                     scene.service.phase = Phase::Running;
                     scene.service.clock = scene.service.stops[0].depart - 20.0;
-                    for m in 0..7250 {
+                    for m in 0..9800 {
                         let front = match leg {
-                            Leg::Outbound => 130.0 + 2.0 * m as f32,
-                            Leg::Return => 14550.0 - 2.0 * m as f32,
+                            Leg::Outbound => 130.0 + 3.0 * m as f32,
+                            Leg::Return => 29380.0 - 3.0 * m as f32,
                         };
-                        scene.service.clock += 0.2;
+                        scene.service.clock += 0.3;
                         scene.at(front, kmh, 0.1);
                         for i in of(leg) {
                             let (main, distant) = (scene.signals.main[i], scene.signals.distant[i]);
-                            let shared = i == 17 && scene.signals.main[16] == MainAspect::Stop;
-                            if SIGNALS[i].distant.is_none() || shared {
+                            let on_red_mast = of(leg).any(|k| {
+                                SIGNALS[i].distant == Some(SIGNALS[k].s)
+                                    && scene.signals.main[k] == MainAspect::Stop
+                            });
+                            if SIGNALS[i].distant.is_none() || on_red_mast {
                                 assert_eq!(distant, DistantAspect::Dark);
                             } else {
                                 assert_eq!(distant, expectation(main));
@@ -506,15 +604,16 @@ mod tests {
     #[test]
     fn end_signal_is_always_red() {
         let mut scene = Scene::new(Leg::Outbound, 2, Situation::Clear);
+        let end = signal_at(Leg::Outbound, 4215.0);
         for front in [3300.0, 4166.0, 4214.0, 4216.0, 4214.0] {
             scene.at(front, 0.0, 60.0);
-            assert_eq!(scene.signals.main[3], MainAspect::Stop);
+            assert_eq!(scene.signals.main[end], MainAspect::Stop);
         }
     }
 
     #[test]
     fn opens_on_approach_when_near_and_slow() {
-        for (leg, i) in [(Leg::Outbound, 2), (Leg::Return, 15), (Leg::Return, 17)] {
+        for (leg, i) in some_varying() {
             let open = WORKING[i].1;
             let mut scene = Scene::new(leg, 2, Situation::OpensOnApproach(i));
             let before = |d: f32| SIGNALS[i].s - d * leg.dir();
@@ -535,7 +634,7 @@ mod tests {
 
     #[test]
     fn held_signal_clears_after_ten_seconds_within_200_m() {
-        for (leg, i) in [(Leg::Outbound, 2), (Leg::Return, 15), (Leg::Return, 17)] {
+        for (leg, i) in some_varying() {
             let mut scene = Scene::new(leg, 2, Situation::Held(i));
             let before = |d: f32| SIGNALS[i].s - d * leg.dir();
             scene.at(before(250.0), 0.0, 60.0);
@@ -552,29 +651,30 @@ mod tests {
 
     #[test]
     fn delay_is_announced_once_at_the_distant_signal() {
-        for (leg, i) in [(Leg::Outbound, 2), (Leg::Return, 15), (Leg::Return, 17)] {
+        for (leg, i) in some_varying() {
             let distant = SIGNALS[i].distant.unwrap();
             let delays = |situation| {
                 let mut scene = Scene::new(leg, 2, situation);
                 // Over it, back, and over it again.
                 [-5.0, 5.0, 10.0, -5.0, 5.0]
-                    .map(|d| scene.at(distant + d * leg.dir(), 30.0, 0.1).delayed)
+                    .map(|d| scene.at(distant + d * leg.dir(), 30.0, 0.1).delay)
             };
-            let held = [false, true, false, false, false];
+            let held = [None, Some(hold_delay(i)), None, None, None];
             assert_eq!(delays(Situation::Held(i)), held);
-            assert_eq!(delays(Situation::OpensOnApproach(i)), [false; 5]);
-            assert_eq!(delays(Situation::Clear), [false; 5]);
+            assert_eq!(delays(Situation::OpensOnApproach(i)), [None; 5]);
+            assert_eq!(delays(Situation::Clear), [None; 5]);
         }
     }
 
     #[test]
     fn passing_red_counts_once_and_only_in_the_direction_of_the_leg() {
         for (leg, i, end) in [
-            (Leg::Outbound, 2, false),
-            (Leg::Outbound, 3, true),
-            (Leg::Return, 15, false),
-            (Leg::Return, 17, false),
+            (Leg::Outbound, 2700.0, false),
+            (Leg::Outbound, 4215.0, true),
+            (Leg::Return, 2650.0, false),
+            (Leg::Return, 620.0, false),
         ] {
+            let i = signal_at(leg, i);
             let situation = if end {
                 Situation::Clear
             } else {
@@ -585,7 +685,7 @@ mod tests {
             let red = |penalty| SignalEvents {
                 passed_red: true,
                 penalty,
-                delayed: false,
+                delay: None,
             };
             let nothing = SignalEvents::default();
             assert_eq!(scene.at(at(-1.0), 30.0, 0.1), nothing);
@@ -642,24 +742,26 @@ mod tests {
             let drawn: Vec<Situations> = (0..3000)
                 .map(|i| Situations::draw(leg, 1_790_000_000 + i))
                 .collect();
-            for side in 0..2 {
+            for part in 0..PARTS {
                 let count = |want: &dyn Fn(&Situation) -> bool| {
-                    drawn.iter().filter(|s| want(&s.0[side])).count() as f32 / drawn.len() as f32
+                    drawn.iter().filter(|s| want(&s.0[part])).count() as f32 / drawn.len() as f32
                 };
                 let third = |share: f32| (0.28..0.39).contains(&share);
                 assert!(third(count(&|s| *s == Situation::Clear)));
                 assert!(third(count(&|s| matches!(s, Situation::Held(_)))));
-                for &i in varying(leg).iter().filter(|i| is_south(**i) == (side == 1)) {
+                let here = varying(leg).iter().filter(|i| part_of(**i) == part);
+                let third = 1.0 / 3.0 / here.clone().count() as f32;
+                for &i in here {
                     let share = count(&|s| *s == Situation::Held(i));
-                    assert!(share > 0.12, "{share}");
+                    assert!(share > 0.7 * third, "{share}");
                 }
             }
-            // The two sides do not depend on each other.
-            let clear = drawn
-                .iter()
-                .filter(|s| s.0 == [Situation::Clear; 2])
-                .count();
-            assert!((250..420).contains(&clear), "{clear}");
+            // The parts do not depend on each other.
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                let both = |s: &&Situations| [s.0[a], s.0[b]] == [Situation::Clear; 2];
+                let clear = drawn.iter().filter(both).count();
+                assert!((250..420).contains(&clear), "{clear}");
+            }
             assert_eq!(Situations::draw(leg, 5), Situations::draw(leg, 5));
         }
     }

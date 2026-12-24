@@ -54,6 +54,8 @@ fn key(section: Section, leg: Leg, weather: Weather) -> String {
         Section::North => "stavanger-mariero",
         Section::South => "mariero-sandnes",
         Section::Whole => "stavanger-sandnes",
+        Section::Far => "sandnes-bryne",
+        Section::Full => "stavanger-bryne",
     };
     let leg = match leg {
         Leg::Outbound => "outbound",
@@ -86,11 +88,9 @@ impl BestResults {
     /// The same best result everywhere, for screenshots.
     pub fn sample(points: u32) -> Self {
         let mut results = Self::default();
-        for (section, stops) in [
-            (Section::North, 2),
-            (Section::South, 3),
-            (Section::Whole, 5),
-        ] {
+        for section in Section::ALL {
+            // One less than its stations, as every leg starts at one.
+            let stops = section.stations().count() as u32 - 1;
             for leg in [Leg::Outbound, Leg::Return] {
                 for weather in [Weather::Clear, Weather::Rain, Weather::Fog] {
                     let max = stops * MAX_POINTS;
@@ -181,6 +181,7 @@ mod tests {
     use crate::conditions::TimeOfDay;
     use crate::route::{ASSET_DIR, load_route};
     use crate::saved::test_util::folder;
+    use crate::service::test_util::long_service;
     use crate::service::{StopResult, score};
     use bevy::ecs::system::RunSystemOnce;
 
@@ -223,6 +224,60 @@ mod tests {
         assert_eq!(get(Leg::Return, Weather::Fog), None);
         // Not from a run with another number of stops.
         assert_eq!(results.get(Section::North, Leg::Outbound, clear, 300), None);
+    }
+
+    #[test]
+    fn results_of_the_shorter_line_are_still_found() {
+        let dir = folder("older");
+        let path = dir.join("results.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "best": {
+                "stavanger-mariero outbound clear": {"points": 180, "max": 200},
+                "mariero-sandnes return rain": {"points": 270, "max": 300},
+                "stavanger-sandnes outbound fog": {"points": 431, "max": 500}
+            }}"#,
+        )
+        .unwrap();
+        let (out, back) = (Leg::Outbound, Leg::Return);
+        let old = [
+            (Section::North, out, Weather::Clear, 200, 180),
+            (Section::South, back, Weather::Rain, 300, 270),
+            (Section::Whole, out, Weather::Fog, 500, 431),
+        ];
+        let mut results = BestResults::load(path.clone());
+        // Results of the longer runs are kept beside them.
+        for (section, max) in [(Section::Far, 500), (Section::Full, 1000)] {
+            let mut service = long_service(section, back);
+            assert_eq!(most_points(&service), max);
+            for stop in &service.stops[1..] {
+                service.results.push(StopResult {
+                    name: stop.name.clone(),
+                    missed: false,
+                    error_m: 0.0,
+                    late: 0.0,
+                    points: score(0.0, Some(0.0), 0.0, 0.0),
+                });
+            }
+            results.enter(&service, Weather::Clear);
+        }
+        let again = BestResults::load(path);
+        for (section, leg, weather, max, points) in old {
+            assert_eq!(again.get(section, leg, weather, max), Some(points));
+        }
+        for (name, points) in [("sandnes-bryne", 500), ("stavanger-bryne", 1000)] {
+            let entry = again.best[&format!("{name} return clear")];
+            assert_eq!((entry.points, entry.max), (points, points));
+        }
+        assert_eq!(again.best.len(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_run_has_a_name_of_its_own_in_the_file() {
+        let names = Section::ALL.map(|s| key(s, Leg::Outbound, Weather::Clear));
+        let different: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(different.len(), names.len());
     }
 
     #[test]

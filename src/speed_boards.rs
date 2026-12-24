@@ -1,6 +1,7 @@
-//! Speed boards: yellow triangles with the new limit in tens of km/h. Point up is a higher
-//! limit, which starts at the board; point down warns of a lower one, whose start is marked
-//! by a blank triangle. Larger than real ones, to be read in time on a small screen.
+//! Speed boards: yellow triangles with the new limit in tens of km/h, and a small 5 after it
+//! for a limit such as 85. Point up is a higher limit, which starts at the board; point down
+//! warns of a lower one, whose start is marked by a blank triangle. Larger than real ones, to
+//! be read in time on a small screen.
 
 use bevy::prelude::*;
 
@@ -10,8 +11,9 @@ use crate::route::SpeedLimit;
 use crate::scenery::srgb;
 use crate::track::Track;
 
-/// How far ahead of a lower limit its warning stands (m): at 1000 m for the 40 km/h into
-/// Stavanger. Slowing down from 80 km/h takes 370 m at a gentle 0.5 m/s^2.
+/// The warning of a lower limit stands where slowing down this gently is enough (m/s^2), but
+/// never closer than this (m).
+const WARNING_DECEL: f32 = 0.5;
 const WARNING_DISTANCE: f32 = 487.0;
 
 /// Distance of the pole from the centreline (m).
@@ -31,6 +33,9 @@ const LAYER: f32 = 0.03;
 pub const DIGIT_HEIGHT: f32 = 0.95;
 const DIGIT_WIDTH: f32 = 0.5;
 const STROKE: f32 = 0.16;
+/// Size of the 5 for half of ten km/h, next to the other digits, and of its strokes.
+const FIVE_SCALE: f32 = 0.55;
+const FIVE_STROKE: f32 = 0.75;
 /// Space between two digits (m).
 const DIGIT_GAP: f32 = 0.15;
 /// Distance of the middle of the digits from the horizontal edge of the triangle (m).
@@ -57,6 +62,12 @@ pub struct Board {
     pub kind: BoardKind,
 }
 
+/// How far ahead of a limit of `to` its warning stands, where it was `from` (km/h).
+fn warning_distance(from: f32, to: f32) -> f32 {
+    let slowing = (from * from - to * to) / (3.6 * 3.6) / (2.0 * WARNING_DECEL);
+    slowing.max(WARNING_DISTANCE)
+}
+
 /// The boards for the given limits, which are in order of `s`, in both directions.
 pub fn speed_boards(limits: &[SpeedLimit]) -> Vec<Board> {
     let mut boards = Vec::new();
@@ -67,7 +78,8 @@ pub fn speed_boards(limits: &[SpeedLimit]) -> Vec<Board> {
             if to > from {
                 push(change, BoardKind::Higher(to));
             } else if to < from {
-                push(change - dir * WARNING_DISTANCE, BoardKind::LowerAhead(to));
+                let ahead = warning_distance(from, to);
+                push(change - dir * ahead, BoardKind::LowerAhead(to));
                 push(change, BoardKind::LowerStarts);
             }
         }
@@ -155,39 +167,81 @@ pub fn push_number(m: &mut MeshData, view: &View, number: u32, centre: Vec2, fro
         .chars()
         .filter_map(|c| c.to_digit(10))
         .collect();
-    let width = |d: &u32| {
-        if *d == 1 {
-            DIGIT_WIDTH * 0.6
-        } else {
-            DIGIT_WIDTH
-        }
-    };
-    let total = digits.iter().map(width).sum::<f32>() + DIGIT_GAP * (digits.len() - 1) as f32;
-    let mut left = centre.x - total / 2.0;
+    let mut left = centre.x - number_width(&digits) / 2.0;
     for d in &digits {
-        // The lines run along the middle of the strokes.
-        let size = Vec2::new(width(d), DIGIT_HEIGHT) - STROKE;
-        let corner = Vec2::new(left, centre.y - DIGIT_HEIGHT / 2.0) + STROKE / 2.0;
-        for line in strokes(*d) {
-            for ends in line.windows(2) {
-                let at = |(x, y): (f32, f32)| corner + Vec2::new(x, y) * size;
-                let (a, b) = (at(ends[0]), at(ends[1]));
-                let along = (b - a).normalize();
-                // Lengthened so that the strokes close the corner between them; less for
-                // slanted ones, whose corners would otherwise stick out.
-                let half = a.distance(b) / 2.0
-                    + STROKE / 2.0 * if along.x * along.y == 0.0 { 1.0 } else { 0.4 };
-                let mid = (a + b) / 2.0;
-                let u = view.right * along.x + Vec3::Y * along.y;
-                m.push_oriented_box(
-                    view.at(mid.x, mid.y, front - LAYER / 2.0),
-                    [u, view.towards.cross(u), view.towards],
-                    Vec3::new(half, STROKE / 2.0, LAYER / 2.0),
-                );
-            }
-        }
-        left += width(d) + DIGIT_GAP;
+        let corner = Vec2::new(left, centre.y - DIGIT_HEIGHT / 2.0);
+        let size = Vec2::new(digit_width(*d), DIGIT_HEIGHT);
+        push_digit(m, view, *d, corner, size, STROKE, front);
+        left += digit_width(*d) + DIGIT_GAP;
     }
+}
+
+fn digit_width(digit: u32) -> f32 {
+    if digit == 1 {
+        DIGIT_WIDTH * 0.6
+    } else {
+        DIGIT_WIDTH
+    }
+}
+
+fn number_width(digits: &[u32]) -> f32 {
+    digits.iter().map(|d| digit_width(*d)).sum::<f32>() + DIGIT_GAP * (digits.len() - 1) as f32
+}
+
+/// Adds one digit with its lower left corner at `corner`.
+fn push_digit(
+    m: &mut MeshData,
+    view: &View,
+    digit: u32,
+    corner: Vec2,
+    size: Vec2,
+    stroke: f32,
+    front: f32,
+) {
+    // The lines run along the middle of the strokes.
+    let (corner, size) = (corner + stroke / 2.0, size - stroke);
+    for line in strokes(digit) {
+        for ends in line.windows(2) {
+            let at = |(x, y): (f32, f32)| corner + Vec2::new(x, y) * size;
+            let (a, b) = (at(ends[0]), at(ends[1]));
+            let along = (b - a).normalize();
+            // Lengthened so that the strokes close the corner between them; less for
+            // slanted ones, whose corners would otherwise stick out.
+            let half = a.distance(b) / 2.0
+                + stroke / 2.0 * if along.x * along.y == 0.0 { 1.0 } else { 0.4 };
+            let mid = (a + b) / 2.0;
+            let u = view.right * along.x + Vec3::Y * along.y;
+            m.push_oriented_box(
+                view.at(mid.x, mid.y, front - LAYER / 2.0),
+                [u, view.towards.cross(u), view.towards],
+                Vec3::new(half, stroke / 2.0, LAYER / 2.0),
+            );
+        }
+    }
+}
+
+/// Adds a limit (km/h) in tens, with the small 5 at the wide side of the triangle, where
+/// there is room for it.
+fn push_limit(m: &mut MeshData, view: &View, kmh: f32, point_up: bool, line: f32, front: f32) {
+    let fives = (kmh / 5.0).round() as u32;
+    let tens = fives / 2;
+    if fives.is_multiple_of(2) {
+        push_number(m, view, tens, Vec2::new(0.0, line), front);
+        return;
+    }
+    let five = Vec2::new(DIGIT_WIDTH, DIGIT_HEIGHT) * FIVE_SCALE;
+    let digits: Vec<u32> = if tens < 10 {
+        vec![tens]
+    } else {
+        vec![tens / 10, tens % 10]
+    };
+    let width = number_width(&digits);
+    let gap = DIGIT_GAP / 2.0;
+    let left = -(width + gap + five.x) / 2.0;
+    push_number(m, view, tens, Vec2::new(left + width / 2.0, line), front);
+    let bottom = line - DIGIT_HEIGHT / 2.0 + if point_up { 0.0 } else { DIGIT_HEIGHT - five.y };
+    let corner = Vec2::new(left + width + gap, bottom);
+    push_digit(m, view, 5, corner, five, STROKE * FIVE_STROKE, front);
 }
 
 /// Corners of the triangle around its middle, `inset` in from the edge.
@@ -243,8 +297,7 @@ fn push_board(m: &mut BoardsData, kind: BoardKind, view: &View, ground: f32) {
         } else {
             middle + r - DIGIT_LINE
         };
-        let tens = (kmh / 10.0).round() as u32;
-        push_number(&mut m.faces, view, tens, Vec2::new(0.0, line), 4.0 * LAYER);
+        push_limit(&mut m.faces, view, kmh, point_up, line, 4.0 * LAYER);
         m.faces.fill_color(black);
     }
     let pole = view.at(0.0, 0.0, -0.06);
@@ -299,7 +352,11 @@ mod tests {
             speed_boards(&limits(&[40.0, 100.0, 70.0])),
             [
                 board(1000.0, 1.0, Higher(100.0)),
-                board(1000.0 + WARNING_DISTANCE, -1.0, LowerAhead(40.0)),
+                board(
+                    1000.0 + warning_distance(100.0, 40.0),
+                    -1.0,
+                    LowerAhead(40.0)
+                ),
                 board(1000.0, -1.0, LowerStarts),
                 board(2000.0 - WARNING_DISTANCE, 1.0, LowerAhead(70.0)),
                 board(2000.0, 1.0, LowerStarts),
@@ -312,6 +369,7 @@ mod tests {
 
     #[test]
     fn real_boards_stand_free_and_apart() {
+        use BoardKind::*;
         with_real(|around, route| {
             let taken = post_points(around.track, &around.placed_posts());
             let boards = placed_boards(around, &route.speed_limits, &taken);
@@ -319,12 +377,31 @@ mod tests {
             assert_eq!(
                 kinds,
                 [
-                    BoardKind::Higher(100.0),
-                    BoardKind::LowerAhead(40.0),
-                    BoardKind::LowerStarts
+                    Higher(100.0),
+                    LowerAhead(40.0),
+                    LowerStarts,
+                    Higher(130.0),
+                    LowerAhead(100.0),
+                    LowerStarts,
+                    LowerAhead(115.0),
+                    LowerStarts,
+                    Higher(130.0),
+                    Higher(130.0),
+                    LowerAhead(115.0),
+                    LowerStarts,
+                    LowerAhead(100.0),
+                    LowerStarts,
+                    Higher(130.0),
+                    Higher(125.0),
+                    LowerAhead(100.0),
+                    LowerStarts,
+                    LowerAhead(85.0),
+                    LowerStarts,
+                    Higher(125.0),
                 ]
             );
-            assert!((boards[1].0.s - 1000.0).abs() < 5.0);
+            // 40 km/h into Stavanger, from 100.
+            assert!((boards[1].0.s - 1161.0).abs() < 5.0);
             let points = board_points(around.track, &boards);
             for (i, p) in points.iter().enumerate() {
                 assert!(points[..i].iter().all(|q| p.distance(*q) >= SPACING - 0.01));
@@ -336,7 +413,9 @@ mod tests {
                 assert_eq!(m.frame.colors.len(), m.frame.positions.len());
                 assert_eq!(m.faces.colors.len(), m.faces.positions.len());
                 assert_well_placed(around, spot, board.s, &[&m.frame, &m.faces]);
-                assert_eq!(spot.side, -1.0, "not on the left: {spot:?}");
+                // Beyond the second track there is room on the right too.
+                let left = spot.side == -1.0 || spot.s > 15_600.0;
+                assert!(left, "not on the left: {spot:?}");
                 let foot = spot.view(around.track).origin;
                 assert!(taken.iter().all(|p| p.xz().distance(foot.xz()) >= SPACING));
                 // The face is on the driver's side of the back.
@@ -377,11 +456,13 @@ mod tests {
 
     #[test]
     fn numbers_fit_inside_the_edge() {
-        for (number, up) in [(10, true), (13, true), (4, false), (8, false), (12, false)] {
+        // Every limit there can be, on both kinds of board.
+        for (i, up) in (4..=27).flat_map(|i| [(i, true), (i, false)]) {
+            let number = 5.0 * i as f32;
             let mut m = MeshData::default();
             let r = SIDE / 12f32.sqrt();
             let line = if up { DIGIT_LINE - r } else { r - DIGIT_LINE };
-            push_number(&mut m, &VIEW, number, Vec2::new(0.0, line), 0.0);
+            push_limit(&mut m, &VIEW, number, up, line, 0.0);
             assert_valid(&m, "number");
             let (lo, hi) = m.bounds();
             assert!(hi.y - lo.y > 0.9 * DIGIT_HEIGHT, "{number}: {lo} {hi}");

@@ -1,7 +1,7 @@
 """Coordinate handling: WGS84 <-> UTM 32N (EPSG:25832) <-> the game's local frame.
 
-Local frame: origin at the Stavanger S buffer stop, +X east, -Z north, Y up (metres above
-sea level, so the sea sits at Y = 0).
+Local frame: origin about the middle of the line (`ORIGIN` in build.py), +X east, -Z north, Y up
+(metres above sea level, so the sea sits at Y = 0).
 """
 
 from dataclasses import dataclass

@@ -18,27 +18,66 @@ use crate::signals::{Signals, Situations};
 use crate::track::Track;
 use crate::train::{Step, Train, start_head, train_length};
 
-/// (arrive, depart) at every station from Stavanger to Sandnes, seconds after the
-/// full hour at which the clock of the chosen time of day starts.
-const OUTBOUND_TIMES: [(f32, f32); 6] = [
+/// (arrive, depart) at every station from Stavanger on, seconds after the full hour at which
+/// the clock of the chosen time of day starts. A run past the end of either list is not offered.
+const OUTBOUND_TIMES: [(f32, f32); 11] = [
     (0.0, 0.0),
     (125.0, 150.0),
     (315.0, 340.0),
     (520.0, 545.0),
     (670.0, 695.0),
-    (975.0, 975.0),
+    (975.0, 1000.0),
+    (1080.0, 1105.0),
+    (1265.0, 1290.0),
+    (1505.0, 1530.0),
+    (1665.0, 1690.0),
+    (1920.0, 1920.0),
 ];
 /// The same for the way back, in the same order of stations.
-const RETURN_TIMES: [(f32, f32); 6] = [
-    (2310.0, 2310.0),
-    (2160.0, 2185.0),
-    (1955.0, 1980.0),
-    (1735.0, 1760.0),
-    (1580.0, 1605.0),
-    (1260.0, 1260.0),
+const RETURN_TIMES: [(f32, f32); 11] = [
+    (2240.0, 2240.0),
+    (2090.0, 2115.0),
+    (1900.0, 1925.0),
+    (1695.0, 1720.0),
+    (1545.0, 1570.0),
+    (1235.0, 1260.0),
+    (1130.0, 1155.0),
+    (955.0, 980.0),
+    (720.0, 745.0),
+    (560.0, 585.0),
+    (330.0, 330.0),
 ];
 /// A leg starts this long before its first departure (s).
 const LEAD_IN: f32 = 20.0;
+/// Added to all of [`RETURN_TIMES`] (s), so that every return leg starts after its outbound leg
+/// has arrived, even ten minutes late.
+const RETURN_LATER: f32 = 2400.0;
+
+/// When the trains are at the stations, by index along the line.
+#[derive(Clone, Copy)]
+struct Times<'a> {
+    outbound: &'a [(f32, f32)],
+    back: &'a [(f32, f32)],
+    /// Added to all times on the way back.
+    back_later: f32,
+}
+
+const TIMES: Times = Times {
+    outbound: &OUTBOUND_TIMES,
+    back: &RETURN_TIMES,
+    back_later: RETURN_LATER,
+};
+
+impl Times<'_> {
+    fn at(&self, leg: Leg, station: usize) -> Option<(f32, f32)> {
+        let (times, later) = match leg {
+            Leg::Outbound => (self.outbound, 0.0),
+            Leg::Return => (self.back, self.back_later),
+        };
+        let (arrive, depart) = *times.get(station)?;
+        Some((arrive + later, depart + later))
+    }
+}
 
 const DOOR_OPEN_TIME: f32 = 2.0;
 const DOOR_CLOSE_TIME: f32 = 3.0;
@@ -66,8 +105,6 @@ const BUFFER_PENALTY: f32 = 10.0;
 const WRONG_DOOR_PENALTY: f32 = 5.0;
 const MAX_OVERSPEED_PENALTY: f32 = 10.0;
 const RED_SIGNAL_PENALTY: f32 = 30.0;
-/// The timetable allows this much for a held signal (s).
-const HOLD_DELAY: f32 = 50.0;
 /// Exceeding the speed limit costs points from this much over it (km/h).
 const SPEEDING_MARGIN: f32 = 5.0;
 
@@ -81,33 +118,71 @@ pub enum Leg {
     Return,
 }
 
-/// The part of the line that is driven, there and back.
+/// The part of the line that is driven, there and back. The names are those in the settings file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Section {
     /// Stavanger - Mariero.
     North,
     /// Mariero - Sandnes.
     South,
+    /// Stavanger - Sandnes, which was the whole line once.
     #[default]
     Whole,
+    /// Sandnes - Bryne.
+    Far,
+    /// Stavanger - Bryne.
+    Full,
 }
 
 impl Section {
-    /// In the order in which the player can choose them.
-    const ALL: [Section; 3] = [Section::North, Section::South, Section::Whole];
+    /// In the order in which the player can choose them: the parts along the line, then the
+    /// long runs.
+    pub const ALL: [Section; 5] = [
+        Section::North,
+        Section::South,
+        Section::Far,
+        Section::Whole,
+        Section::Full,
+    ];
 
-    /// The one `by` places further on in the list, which goes round.
-    fn step(self, by: usize) -> Self {
+    /// Those that can be driven both ways on this route.
+    pub fn offered(route: &Route) -> Vec<Self> {
+        Self::offered_at(route, &TIMES)
+    }
+
+    fn offered_at(route: &Route, times: &Times) -> Vec<Self> {
+        let both = [Leg::Outbound, Leg::Return];
+        let runs =
+            |s: &Self| (both.iter()).all(|l| Service::at_times(route, *s, *l, times).is_some());
+        Self::ALL.into_iter().filter(runs).collect()
+    }
+
+    /// The next one of these to the right or left in the list, which goes round.
+    fn next(self, offered: &[Self], right: bool) -> Self {
+        let n = Self::ALL.len();
         let now = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
-        Self::ALL[(now + by) % Self::ALL.len()]
+        (1..=n)
+            .map(|by| Self::ALL[(now + if right { by } else { n - by }) % n])
+            .find(|s| offered.contains(s))
+            .unwrap_or(self)
+    }
+
+    /// This one if it is among these, or else the usual one, or else any.
+    fn or_usual(self, offered: &[Self]) -> Option<Self> {
+        [self, Self::default()]
+            .into_iter()
+            .find(|s| offered.contains(s))
+            .or(offered.first().copied())
     }
 
     /// Its stations, by index along the line.
-    fn stations(self) -> std::ops::RangeInclusive<usize> {
+    pub fn stations(self) -> std::ops::RangeInclusive<usize> {
         match self {
             Section::North => 0..=2,
             Section::South => 2..=5,
             Section::Whole => 0..=5,
+            Section::Far => 5..=10,
+            Section::Full => 0..=10,
         }
     }
 }
@@ -289,6 +364,8 @@ pub struct Service {
     pub door_side: f32,
     /// Seconds after 12:00:00, or the hour of another time of day.
     pub clock: f32,
+    /// What rounding has left out of the clock (s).
+    clock_rest: f32,
     pub results: Vec<StopResult>,
     pub notice: Option<(Notice, f32)>,
     /// The leg has gone back to a station, for another try from there.
@@ -301,10 +378,11 @@ pub struct Service {
 }
 
 /// The stops along the route with their platforms, in order of increasing `s` (times unset).
+/// A station without a platform that is long enough is left out, and the others keep their index.
 pub fn stop_points(route: &Route) -> Vec<StopPoint> {
     let length = train_length();
     let mut stops = Vec::new();
-    for st in &route.stations {
+    for (station, st) in route.stations.iter().enumerate() {
         let mut fits: Vec<&Platform> = route
             .platforms
             .iter()
@@ -316,14 +394,14 @@ pub fn stop_points(route: &Route) -> Vec<StopPoint> {
             continue;
         };
         // Centred on the platform, except at the start of the line where the train begins.
-        let head_s = if stops.is_empty() {
+        let head_s = if station == 0 {
             start_head()
         } else {
             (platform.s0 + platform.s1 + length) / 2.0
         };
         stops.push(StopPoint {
             name: st.name.clone(),
-            station: stops.len(),
+            station,
             platform: platform.clone(),
             both_sides: fits.iter().any(|p| p.side != platform.side),
             head_s,
@@ -335,20 +413,28 @@ pub fn stop_points(route: &Route) -> Vec<StopPoint> {
 }
 
 impl Service {
-    /// The service for one leg, or `None` if the route lacks the stations of the timetable.
+    /// The service for one leg, or `None` if the route lacks a station of the section or the
+    /// timetable has no times for it.
     pub fn new(route: &Route, section: Section, leg: Leg) -> Option<Self> {
+        Self::at_times(route, section, leg, &TIMES)
+    }
+
+    /// The first leg of the game. Another run than the `wanted` one if that is not offered, and
+    /// `None` if none is.
+    pub fn first(route: &Route, wanted: Section) -> Option<Self> {
+        let section = wanted.or_usual(&Section::offered(route))?;
+        Self::new(route, section, Leg::Outbound)
+    }
+
+    fn at_times(route: &Route, section: Section, leg: Leg, times: &Times) -> Option<Self> {
         let mut stops = stop_points(route);
-        let times = match leg {
-            Leg::Outbound => OUTBOUND_TIMES,
-            Leg::Return => RETURN_TIMES,
-        };
-        if stops.len() != times.len() {
+        stops.retain(|stop| section.stations().contains(&stop.station));
+        if stops.len() != section.stations().count() {
             return None;
         }
-        for (stop, (arrive, depart)) in stops.iter_mut().zip(times) {
-            (stop.arrive, stop.depart) = (arrive, depart);
+        for stop in &mut stops {
+            (stop.arrive, stop.depart) = times.at(leg, stop.station)?;
         }
-        let mut stops = stops[section.stations()].to_vec();
         if leg == Leg::Return {
             stops.reverse();
         }
@@ -356,6 +442,7 @@ impl Service {
             section,
             leg,
             clock: stops[0].depart - LEAD_IN,
+            clock_rest: 0.0,
             door_side: stops[0].platform.side,
             stops,
             at: 0,
@@ -393,6 +480,20 @@ impl Service {
             self.phase,
             Phase::Briefing | Phase::Finished | Phase::Failed
         )
+    }
+
+    /// Moves the clock on. After half an hour it goes in steps of 0.2 ms, and losing a part of
+    /// that in every frame would make it slow. What rounding leaves out is kept for the next one.
+    fn tick(&mut self, dt: f32) {
+        let time = dt + self.clock_rest;
+        let clock = self.clock + time;
+        self.clock_rest = time - (clock - self.clock);
+        self.clock = clock;
+    }
+
+    /// Seconds since the clock showed `time`, finer than the steps of the clock.
+    pub fn since(&self, time: f32) -> f32 {
+        self.clock - time + self.clock_rest
     }
 
     /// The driver's input as the train gets it: brakes on, no traction while it is held.
@@ -454,7 +555,7 @@ impl Service {
         if matches!(self.phase, Phase::Finished | Phase::Failed) {
             return;
         }
-        self.clock += step.dt;
+        self.tick(step.dt);
         if let Some((_, left)) = &mut self.notice {
             *left -= step.dt;
             if *left <= 0.0 {
@@ -521,11 +622,11 @@ impl Service {
         self.notify(Notice::PassedRed);
     }
 
-    /// Moves the rest of the timetable, so that waiting at a signal costs no points.
-    fn delay(&mut self) {
+    /// Moves the rest of the timetable by `time` (s), so that waiting at a signal costs no points.
+    fn delay(&mut self, time: f32) {
         for stop in &mut self.stops[self.at..] {
-            stop.arrive += HOLD_DELAY;
-            stop.depart += HOLD_DELAY;
+            stop.arrive += time;
+            stop.depart += time;
         }
         self.notify(Notice::Delayed);
     }
@@ -621,8 +722,8 @@ fn advance(
 ) {
     service.update(input, route, train, step);
     let events = signals.update(service, train, step);
-    if events.delayed {
-        service.delay();
+    if let Some(time) = events.delay {
+        service.delay(time);
     }
     if events.passed_red {
         service.passed_red(events.penalty);
@@ -701,15 +802,9 @@ pub fn update_service(
         }
         return;
     }
-    let choice = if keys.just_pressed(KeyCode::ArrowRight) {
-        1
-    } else if keys.just_pressed(KeyCode::ArrowLeft) {
-        Section::ALL.len() - 1
-    } else {
-        0
-    };
-    if service.phase == Phase::Briefing && choice > 0 {
-        let section = service.section.step(choice);
+    let right = keys.just_pressed(KeyCode::ArrowRight);
+    if service.phase == Phase::Briefing && (right || keys.just_pressed(KeyCode::ArrowLeft)) {
+        let section = service.section.next(&Section::offered(&route), right);
         if let Some(chosen) = Service::new(&route, section, service.leg) {
             *service = chosen;
             *train = Train {
@@ -792,16 +887,78 @@ pub fn clock_text(time: TimeOfDay, clock: f32) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod test_util {
     use std::path::Path;
 
+    use super::*;
+    use crate::route::{ASSET_DIR, Station, load_route};
+
+    pub const FAR_STATIONS: [&str; 5] = ["Skeiane", "Ganddal", "Øksnavadporten", "Klepp", "Bryne"];
+
+    /// The real route as far as Sandnes, whatever comes after it.
+    pub fn short_route() -> Route {
+        let (_, mut route) = load_route(Path::new(ASSET_DIR)).expect("route data");
+        route.stations.truncate(6);
+        let end = route.stations[5].s + 300.0;
+        route.platforms.retain(|p| p.s0 < end);
+        route
+    }
+
+    /// With made-up stations from Sandnes to Bryne, 2 km apart.
+    pub fn long_route() -> Route {
+        let mut route = short_route();
+        for (i, name) in FAR_STATIONS.into_iter().enumerate() {
+            let s = 17_000.0 + 2000.0 * i as f32;
+            let name = name.to_string();
+            route.stations.push(Station { name, s });
+            route.platforms.push(Platform {
+                s0: s - 80.0,
+                s1: s + 80.0,
+                side: if i % 2 == 0 { 1.0 } else { -1.0 },
+                inner: 1.7,
+                outer: 5.0,
+            });
+        }
+        route
+    }
+
+    /// Made-up times for all of them: 200 s from one station to the next, with 25 s of stop.
+    pub(super) fn long_times(test: impl FnOnce(&Times)) {
+        let outbound: Vec<_> = (0..11).map(|i| 200.0 * i as f32).collect();
+        let back: Vec<_> = outbound.iter().map(|t| 2000.0 - t).collect();
+        let stop = |t: Vec<f32>| t.iter().map(|t| (*t, t + 25.0)).collect::<Vec<_>>();
+        test(&Times {
+            outbound: &stop(outbound),
+            back: &stop(back),
+            back_later: 3000.0,
+        });
+    }
+
+    /// A leg on the made-up line.
+    pub fn long_service(section: Section, leg: Leg) -> Service {
+        let mut service = None;
+        long_times(|times| service = Service::at_times(&long_route(), section, leg, times));
+        service.expect("all stations and times are there")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::LazyLock;
+
+    use super::test_util::{long_route, long_service, long_times, short_route};
     use super::*;
     use crate::controls::Inputs;
     use crate::oncoming::{Oncoming, departures};
     use crate::passengers::test_util::real_areas;
-    use crate::physics::{Grip, Reverser, TRACTION_ACCEL, V_MAX, V_MAX_REVERSE, WET_GRIP};
+    use crate::physics::{Grip, Reverser, WET_GRIP, full_traction};
     use crate::route::{ASSET_DIR, load_route};
-    use crate::signals::{DistantAspect, MainAspect, SIGNALS, Situation, varying};
+    use crate::signals::test_util::signal_at;
+    use crate::signals::{
+        DistantAspect, MainAspect, MainSignal, PARTS, SIGNALS, Situation, hold_delay, part_of,
+        varying,
+    };
     use crate::track::Track;
     use crate::train::step_train;
 
@@ -845,13 +1002,15 @@ mod tests {
     #[test]
     fn stops_fit_their_platforms_in_both_directions() {
         let (_, route) = real();
-        let out = Service::new(&route, Section::Whole, Leg::Outbound).unwrap();
-        let back = Service::new(&route, Section::Whole, Leg::Return).unwrap();
+        let out = Service::new(&route, Section::Full, Leg::Outbound).unwrap();
+        let back = Service::new(&route, Section::Full, Leg::Return).unwrap();
         let heads: Vec<f32> = out.stops.iter().map(|s| s.head_s).collect();
-        for (h, want) in heads
-            .iter()
-            .zip([130.5, 1390.25, 4166.65, 7261.1, 8959.7, 14673.2])
-        {
+        let wanted = [
+            130.5, 1390.25, 4166.65, 7261.1, 8959.7, 14673.2, 15368.0, 18122.7, 22541.8, 24674.1,
+            29505.0,
+        ];
+        assert_eq!(heads.len(), wanted.len());
+        for (h, want) in heads.iter().zip(wanted) {
             assert!((h - want).abs() < 0.1, "{h} vs {want}");
         }
         let mut back_heads: Vec<f32> = back.stops.iter().map(|s| s.head_s).collect();
@@ -872,14 +1031,205 @@ mod tests {
         let stops = stop_points(&route);
         assert_eq!(stops[0].platform.side, 1.0);
         assert!(stops[0].both_sides && stops[1..].iter().all(|s| !s.both_sides));
-        // Right at Paradis and Gausel, left at the others.
+        // Right at Paradis, Gausel, Skeiane and Klepp, left at the others.
         let sides: Vec<f32> = stops[1..].iter().map(|s| s.platform.side).collect();
-        assert_eq!(sides, [1.0, -1.0, -1.0, 1.0, -1.0]);
+        assert_eq!(
+            sides,
+            [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0]
+        );
     }
 
     #[test]
     fn no_service_without_stations() {
         assert!(Service::new(&Route::default(), Section::Whole, Leg::Outbound).is_none());
+    }
+
+    #[test]
+    fn a_run_is_offered_once_its_stations_and_times_are_there() {
+        use Section::{Far, Full, North, South, Whole};
+        let (short, long) = (short_route(), long_route());
+        assert_eq!(Section::offered(&short), [North, South, Whole]);
+        long_times(|times| {
+            assert_eq!(Section::offered_at(&short, times), [North, South, Whole]);
+            let all = [North, South, Far, Whole, Full];
+            assert_eq!(Section::offered_at(&long, times), all);
+            // Times for one direction only, or not all the way.
+            let few = Times {
+                back: &times.back[..10],
+                ..*times
+            };
+            assert_eq!(Section::offered_at(&long, &few), [North, South, Whole]);
+            // One platform that is too short stops only the runs past it, and moves no times.
+            let mut gap = long_route();
+            let ganddal = gap.stations[7].s;
+            let platform = gap.platforms.iter_mut().find(|p| p.s1 > ganddal).unwrap();
+            platform.s1 = platform.s0 + 87.0;
+            assert_eq!(Section::offered_at(&gap, times), [North, South, Whole]);
+            assert_eq!(stop_points(&gap)[7].station, 8);
+        });
+        assert!(Section::offered(&Route::default()).is_empty());
+        assert!(Service::first(&Route::default(), Whole).is_none());
+    }
+
+    #[test]
+    fn all_five_runs_are_offered_in_order_on_the_real_line() {
+        let (_, route) = real();
+        assert_eq!(Section::offered(&route), Section::ALL);
+        for section in Section::ALL {
+            assert_eq!(Service::first(&route, section).unwrap().section, section);
+        }
+    }
+
+    #[test]
+    fn the_clock_keeps_time_at_any_frame_rate() {
+        let (_, route) = real();
+        for fps in [30.0_f32, 60.0, 144.0, 240.0] {
+            let mut s = Service::new(&route, Section::Full, Leg::Return).unwrap();
+            let (begin, dt) = (s.clock, 1.0 / fps);
+            // Here one frame is so few steps of the clock that rounding shows.
+            assert!(begin > 2048.0);
+            let frames = (2000.0 * fps) as usize;
+            (0..frames).for_each(|_| s.tick(dt));
+            let passed = frames as f64 * f64::from(dt);
+            let shown = f64::from(s.clock) - f64::from(begin);
+            assert!((shown - passed).abs() < 0.01, "{shown} s for {passed} s");
+            // The other train goes by a finer time than the steps of the clock.
+            let before = s.since(begin);
+            s.tick(dt);
+            assert!((s.since(begin) - before - dt).abs() < 0.2 * dt, "{fps}");
+        }
+    }
+
+    #[test]
+    fn a_saved_run_that_is_not_offered_gives_the_usual_one() {
+        let route = short_route();
+        let first = |wanted| Service::first(&route, wanted).unwrap().section;
+        assert_eq!(first(Section::South), Section::South);
+        assert_eq!(first(Section::Far), Section::Whole);
+        assert_eq!(first(Section::Full), Section::Whole);
+        let only = [Section::North];
+        assert_eq!(Section::Full.or_usual(&only), Some(Section::North));
+    }
+
+    #[test]
+    fn choosing_goes_round_the_offered_runs_both_ways() {
+        use Section::{Far, Full, North, South, Whole};
+        let three = vec![North, South, Whole];
+        for offered in [Section::ALL.to_vec(), three] {
+            let n = offered.len();
+            for (i, run) in offered.iter().enumerate() {
+                assert_eq!(run.next(&offered, true), offered[(i + 1) % n]);
+                assert_eq!(run.next(&offered, false), offered[(i + n - 1) % n]);
+            }
+        }
+        assert_eq!(Far.next(&[North, South, Whole], true), Whole);
+        assert_eq!(Full.next(&[Full], false), Full);
+    }
+
+    #[test]
+    fn every_run_of_the_long_line_has_its_stops_both_ways() {
+        let names: Vec<String> = long_route().stations.into_iter().map(|s| s.name).collect();
+        for (section, first, last) in [
+            (Section::North, "Stavanger", "Mariero"),
+            (Section::South, "Mariero", "Sandnes sentrum"),
+            (Section::Far, "Sandnes sentrum", "Bryne"),
+            (Section::Whole, "Stavanger", "Sandnes sentrum"),
+            (Section::Full, "Stavanger", "Bryne"),
+        ] {
+            let index = |name| names.iter().position(|n| n == name).unwrap();
+            let mut want = names[index(first)..=index(last)].to_vec();
+            for leg in [Leg::Outbound, Leg::Return] {
+                let service = long_service(section, leg);
+                let stops: Vec<_> = service.stops.iter().map(|s| s.name.clone()).collect();
+                assert_eq!(stops, want, "{section:?} {leg:?}");
+                for stop in &service.stops {
+                    assert_eq!(names[stop.station], stop.name);
+                }
+                // Always forward in time, and from a stop before the leg's first departure.
+                assert_eq!(service.clock, service.stops[0].depart - LEAD_IN);
+                let on = |w: &[StopPoint]| w[0].depart < w[1].arrive;
+                assert!(service.stops.windows(2).all(on));
+                want.reverse();
+            }
+        }
+        // Sandnes is on the way now.
+        let sandnes = &long_service(Section::Full, Leg::Outbound).stops[5];
+        assert_eq!((sandnes.arrive, sandnes.depart), (1000.0, 1025.0));
+        // The way back is later as a whole.
+        let bryne = &long_service(Section::Far, Leg::Return).stops[0];
+        assert_eq!((bryne.arrive, bryne.depart), (3000.0, 3025.0));
+    }
+
+    #[test]
+    fn ten_stops_give_up_to_a_thousand_points() {
+        let route = long_route();
+        for (leg, missed) in [(Leg::Outbound, None), (Leg::Return, Some(8))] {
+            let mut s = long_service(Section::Full, leg);
+            s.phase = Phase::Running;
+            for at in 1..=10 {
+                s.at = at;
+                s.phase = Phase::Running;
+                s.ride = Ride::default();
+                s.clock = s.stop().arrive;
+                let mark = s.stop().head_s;
+                if missed == Some(at) {
+                    let past = Train {
+                        head_s: mark + 300.0 * leg.dir(),
+                        speed: 20.0 * leg.dir(),
+                    };
+                    s.update(&NONE, &route, &past, &still(DT));
+                    assert_eq!(s.notice.unwrap().0, Notice::Missed(at));
+                    continue;
+                }
+                let halt = Step {
+                    stopped: true,
+                    ..still(DT)
+                };
+                let input = if s.platform_side() > 0.0 { RIGHT } else { LEFT };
+                s.update(&input, &route, &standing(mark), &halt);
+                assert_eq!(s.phase, Phase::Opening, "{at}");
+            }
+            assert!(s.at_terminus());
+            while s.phase != Phase::Finished {
+                let there = standing(s.stop().head_s);
+                s.update(&NONE, &route, &there, &still(DT));
+            }
+            let points = if missed.is_some() { 900 } else { 1000 };
+            assert_eq!(s.total(), (points, 1000));
+            assert_eq!(s.results.len(), 10);
+        }
+    }
+
+    #[test]
+    fn the_real_timetable_has_room_for_every_run() {
+        let (_, route) = real();
+        for section in Section::offered(&route) {
+            let out = Service::new(&route, section, Leg::Outbound).unwrap();
+            let back = Service::new(&route, section, Leg::Return).unwrap();
+            for leg in [&out, &back] {
+                let on = |w: &[StopPoint]| w[0].depart < w[1].arrive;
+                assert!(leg.stops.windows(2).all(on), "{section:?}");
+                assert!(leg.stops.iter().all(|s| s.arrive <= s.depart));
+            }
+            // The clock must not go back, even after some held signals.
+            let most = |part| {
+                let here = varying(Leg::Outbound)
+                    .iter()
+                    .filter(|i| part_of(**i) == part);
+                here.map(|i| hold_delay(*i)).fold(0.0, f32::max)
+            };
+            let held: f32 = parts(section).map(most).sum();
+            let arrived = out.stops[out.stops.len() - 1].arrive + held + 600.0;
+            assert!(
+                back.clock > arrived,
+                "{section:?}: {} {arrived}",
+                back.clock
+            );
+            // The other train's departures have been chosen.
+            for leg in [Leg::Outbound, Leg::Return] {
+                assert_ne!(departures(section, leg), [0.0; 3], "{section:?}");
+            }
+        }
     }
 
     #[test]
@@ -1191,7 +1541,10 @@ mod tests {
         world.insert_resource(service);
         world.insert_resource(route);
         world.insert_resource(track);
-        world.insert_resource(Signals::new(Situation::Held(13)));
+        world.insert_resource(Signals::new(Situation::Held(signal_at(
+            Leg::Return,
+            5500.0,
+        ))));
         world.insert_resource(standing(head_s));
         world.insert_resource(still(DT));
         world.insert_resource(Controls {
@@ -1300,11 +1653,14 @@ mod tests {
             (ends.0, ends.1, s.phase)
         };
         let run = |a: &str, b: &str, phase| (a.to_string(), b.to_string(), phase);
-        let (sta, mar, san) = ("Stavanger", "Mariero", "Sandnes sentrum");
+        let (sta, mar, san, bry) = ("Stavanger", "Mariero", "Sandnes sentrum", "Bryne");
         for (key, want) in [
+            (KeyCode::ArrowRight, run(sta, bry, Phase::Briefing)),
             (KeyCode::ArrowRight, run(sta, mar, Phase::Briefing)),
             (KeyCode::ArrowRight, run(mar, san, Phase::Briefing)),
+            (KeyCode::ArrowRight, run(san, bry, Phase::Briefing)),
             (KeyCode::ArrowRight, run(sta, san, Phase::Briefing)),
+            (KeyCode::ArrowLeft, run(san, bry, Phase::Briefing)),
             (KeyCode::ArrowLeft, run(mar, san, Phase::Briefing)),
             (KeyCode::Enter, run(mar, san, Phase::Boarding)),
             // Too late to change.
@@ -1377,14 +1733,15 @@ mod tests {
 
     /// Drives a whole leg.
     fn drive(driver: Driver) -> Run {
-        let (track, route) = real();
+        static REAL: LazyLock<(Track, Route)> = LazyLock::new(real);
+        let (track, route) = &*REAL;
         let Driver {
             section, leg, dt, ..
         } = driver;
         let dir = leg.dir();
-        let mut service = Service::new(&route, section, leg).unwrap();
+        let mut service = Service::new(route, section, leg).unwrap();
         let mut signals = Signals::new(driver.situations);
-        let mut crowd = Crowd::new(real_areas(), &service, &track, 4);
+        let mut crowd = Crowd::new(real_areas(), &service, track, 4);
         let mut controls = Controls::default();
         let mut train = standing(service.stop().head_s);
         let mut notices = Vec::new();
@@ -1393,7 +1750,8 @@ mod tests {
         let mut halted = None;
         let mut trace = Vec::new();
         let mut slipped = false;
-        for _ in 0..(2000.0 / dt) as usize {
+        let mut rest = 0.0;
+        for _ in 0..(4000.0 / dt) as usize {
             if matches!(service.phase, Phase::Finished | Phase::Failed) {
                 break;
             }
@@ -1441,14 +1799,8 @@ mod tests {
             let (throttle, brake) = match driver.grip {
                 Grip::Dry => (throttle, brake),
                 Grip::Wet => {
-                    let top = if leg == Leg::Outbound {
-                        V_MAX
-                    } else {
-                        V_MAX_REVERSE
-                    };
-                    let full = TRACTION_ACCEL * (1.0 - (v / top).min(0.99).powi(2));
                     let most = 0.98 * WET_GRIP;
-                    (throttle.min(most / full), brake.min(most))
+                    (throttle.min(most / full_traction(v)), brake.min(most))
                 }
             };
             // Ease off just before the halt.
@@ -1464,13 +1816,13 @@ mod tests {
                     Reverser::Reverse
                 },
             });
-            let step = step_train(&track, &mut train, &input, driver.grip, dt);
+            let step = step_train(track, &mut train, &input, driver.grip, &mut rest, dt);
             slipped |= step.slips;
             let at_mark = train.speed == 0.0 && service.distance_to_mark(&train) < 2.0;
             let right = service.platform_side() > 0.0;
             let ready = service.phase == Phase::Ready
                 && (service.at > 0 || service.clock >= service.stop().depart + driver.late);
-            let doors = ready || at_mark && !skips;
+            let doors = ready || at_mark && !skips && service.phase == Phase::Running;
             let input = ServiceInput {
                 left: doors && !right,
                 right: doors && right,
@@ -1483,11 +1835,11 @@ mod tests {
                 &mut signals,
                 &mut controls,
                 &input,
-                &route,
+                route,
                 &train,
                 &step,
             );
-            crowd.step(&service, &train, &track, dt, &|_| false);
+            crowd.step(&service, &train, track, dt, &|_| false);
             service.holding = crowd.holding();
             if matches!(service.phase, Phase::Closing | Phase::Running) {
                 assert_eq!(service.holding, 0, "somebody in a closing door");
@@ -1508,24 +1860,39 @@ mod tests {
         }
     }
 
-    /// Every situation of a leg.
+    /// The parts of the line that a section covers.
+    fn parts(section: Section) -> std::ops::Range<usize> {
+        match section {
+            Section::North => 0..1,
+            Section::South => 1..2,
+            Section::Whole => 0..2,
+            Section::Far => 2..3,
+            Section::Full => 0..PARTS,
+        }
+    }
+
+    /// Every situation of a leg. There are too many on the whole line, so that has each one
+    /// alone, and those with a held signal on every part.
     fn situations(section: Section, leg: Leg) -> Vec<Situations> {
-        let mut both = [vec![Situation::Clear], vec![Situation::Clear]];
-        for &i in varying(leg) {
-            let south = SIGNALS[i].s > 4100.0;
-            let driven = match section {
-                Section::North => !south,
-                Section::South => south,
-                Section::Whole => true,
-            };
-            if driven {
-                both[usize::from(south)]
-                    .extend([Situation::OpensOnApproach(i), Situation::Held(i)]);
+        let mut all = vec![Situations::default()];
+        for part in parts(section) {
+            let here = varying(leg).iter().filter(|i| part_of(**i) == part);
+            let red = here.flat_map(|&i| [Situation::OpensOnApproach(i), Situation::Held(i)]);
+            for situation in red.collect::<Vec<_>>() {
+                let before = all.iter().filter(|s| s.0[part] == Situation::Clear);
+                let more = before.map(|s| {
+                    let mut with = *s;
+                    with.0[part] = situation;
+                    with
+                });
+                all.extend(more.collect::<Vec<_>>());
             }
         }
-        let [north, south] = &both;
-        let pairs = north.iter().flat_map(|n| south.iter().map(|s| [*n, *s]));
-        pairs.map(Situations).collect()
+        if section == Section::Full {
+            let red = |s: &Situations| s.0.iter().filter(|s| **s != Situation::Clear).count();
+            all.retain(|s| red(s) < 2 || held(*s) == PARTS);
+        }
+        all
     }
 
     fn held(situations: Situations) -> usize {
@@ -1632,6 +1999,78 @@ mod tests {
         check_leg(Section::South, Leg::Return, Grip::Wet);
     }
 
+    #[test]
+    fn complete_outbound_run_to_bryne() {
+        check_leg(Section::Far, Leg::Outbound, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_return_run_from_bryne() {
+        check_leg(Section::Far, Leg::Return, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_outbound_run_in_rain_to_bryne() {
+        check_leg(Section::Far, Leg::Outbound, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_return_run_in_rain_from_bryne() {
+        check_leg(Section::Far, Leg::Return, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_outbound_run_all_the_way_to_bryne() {
+        check_leg(Section::Full, Leg::Outbound, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_return_run_all_the_way_from_bryne() {
+        check_leg(Section::Full, Leg::Return, Grip::Dry);
+    }
+
+    #[test]
+    fn complete_outbound_run_in_rain_all_the_way_to_bryne() {
+        check_leg(Section::Full, Leg::Outbound, Grip::Wet);
+    }
+
+    #[test]
+    fn complete_return_run_in_rain_all_the_way_from_bryne() {
+        check_leg(Section::Full, Leg::Return, Grip::Wet);
+    }
+
+    #[test]
+    fn distant_signals_stand_far_enough_ahead_for_the_speed_there() {
+        for leg in [Leg::Outbound, Leg::Return] {
+            let run = drive(Driver {
+                section: Section::Full,
+                ..Driver::new(leg, Situation::Clear, 30.0)
+            });
+            // The end signal at Mariero has 695 m, as a hill hides it from further away. All
+            // trains have to stop at Mariero before it.
+            let mariero = |s: &MainSignal| s.leg == Leg::Outbound && s.s == 4215.0;
+            for signal in (SIGNALS.iter()).filter(|s| s.leg == leg && !mariero(s)) {
+                let Some(distant) = signal.distant else {
+                    continue;
+                };
+                let passes = |&&(_, head_s, _): &&(f32, f32, f32)| {
+                    let front = standing(head_s).leading_s(leg.dir());
+                    (front - distant) * leg.dir() >= 0.0
+                };
+                let speed = run.trace.iter().find(passes).unwrap().2.abs();
+                // This driver stays 5 % below the limit, others may not.
+                let way = (speed / 0.95).powi(2) / (2.0 * 0.5);
+                let room = (signal.s - distant).abs();
+                println!(
+                    "{:.0}: {:.0} km/h, {way:.0} of {room:.0} m",
+                    signal.s,
+                    speed * 3.6
+                );
+                assert!(way < room, "{signal:?}: {way} m from {speed} m/s");
+            }
+        }
+    }
+
     /// Runs `driver` at both frame rates and checks that the leg could be finished.
     fn finish(driver: Driver) -> [Run; 2] {
         [30.0, 144.0].map(|fps| {
@@ -1648,10 +2087,11 @@ mod tests {
     #[test]
     fn ignoring_a_held_signal_costs_30_points_once() {
         for (leg, signal, stop) in [
-            (Leg::Outbound, 2, 1),
-            (Leg::Return, 15, 0),
-            (Leg::Return, 17, 1),
+            (Leg::Outbound, 2700.0, 1),
+            (Leg::Return, 2650.0, 0),
+            (Leg::Return, 620.0, 1),
         ] {
+            let signal = signal_at(leg, signal);
             let mut driver = Driver::new(leg, Situation::Held(signal), 30.0);
             driver.ignores = Some(signal);
             for run in finish(driver) {
@@ -1669,7 +2109,7 @@ mod tests {
     #[test]
     fn a_held_signal_waits_for_a_train_that_stops_short_to_move_up() {
         for leg in [Leg::Outbound, Leg::Return] {
-            for &signal in varying(leg).iter().filter(|i| SIGNALS[**i].s < 4100.0) {
+            for &signal in varying(leg).iter().filter(|i| part_of(**i) == 0) {
                 let mut driver = Driver::new(leg, Situation::Held(signal), 30.0);
                 driver.first_halt = 250.0;
                 for run in finish(driver) {
@@ -1700,7 +2140,8 @@ mod tests {
 
     #[test]
     fn a_missed_paradis_never_leaves_the_train_at_a_red_signal() {
-        for (leg, signal) in [(Leg::Outbound, 1), (Leg::Return, 16)] {
+        for (leg, signal) in [(Leg::Outbound, 1460.0), (Leg::Return, 1215.0)] {
+            let signal = signal_at(leg, signal);
             for situation in situations(Section::North, leg) {
                 let mut driver = Driver::new(leg, situation, 30.0);
                 driver.skips_paradis = true;
@@ -1736,6 +2177,7 @@ mod tests {
                 speed: 12.0,
             };
             let mut furthest: f32 = 0.0;
+            let mut rest = 0.0;
             for _ in 0..(120.0 / dt) as usize {
                 let mark = service.distance_to_mark(&train);
                 let stood = train.speed == 0.0;
@@ -1751,7 +2193,7 @@ mod tests {
                 };
                 controls.update(&keys, dt, train.speed);
                 let drive = service.interlock(controls.drive_input());
-                let step = step_train(&track, &mut train, &drive, Grip::Dry, dt);
+                let step = step_train(&track, &mut train, &drive, Grip::Dry, &mut rest, dt);
                 furthest = furthest.max(train.head_s);
                 let doors = stood && backing && mark > -10.0;
                 let input = ServiceInput {
@@ -1783,7 +2225,7 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(running(&route, Leg::Outbound, 2));
         world.insert_resource(route);
-        let held = Situation::Held(2);
+        let held = Situation::Held(signal_at(Leg::Outbound, 2700.0));
         world.insert_resource(Signals::new(held));
         world.init_resource::<LastDeparture>();
         world.insert_resource(standing(1890.0));
@@ -1925,13 +2367,53 @@ mod tests {
     }
 
     #[test]
+    fn the_trains_meet_once_on_the_way_to_bryne() {
+        check_meetings(Section::Full);
+    }
+
+    #[test]
+    fn the_other_train_stands_at_skeiane_while_ours_passes() {
+        let (track, route) = real();
+        let section = Section::Far;
+        let mut times = Timetable::new(&route, &track, section).unwrap();
+        for leg in [Leg::Outbound, Leg::Return] {
+            for (situation, grip) in situations(section, leg)
+                .into_iter()
+                .flat_map(|s| [(s, Grip::Dry), (s, Grip::Wet)])
+            {
+                let run = drive(Driver {
+                    section,
+                    grip,
+                    ..Driver::new(leg, situation, 30.0)
+                });
+                let mut service = Service::new(&route, section, leg).unwrap();
+                service.phase = Phase::Running;
+                for departure in departures(section, leg) {
+                    times.departure = departure;
+                    let mut stood = 0;
+                    for &(clock, head_s, _) in run.trace.iter().step_by(6) {
+                        service.clock = clock;
+                        let other = times.at(&service);
+                        let (front, tail) = beside(&track, &route, &other);
+                        if head_s > front && head_s - train_length() < tail {
+                            assert_eq!(other.speed, 0.0, "{leg:?} {situation:?} {departure}");
+                            assert!((front - 15_248.0).abs() < 10.0, "{front}");
+                            stood += 1;
+                        }
+                    }
+                    assert!(stood > 100, "{leg:?} {situation:?} {departure}: {stood}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_other_train_never_jumps_in_view() {
         let (track, route) = real();
         let mut times = Timetable::new(&route, &track, Section::North).unwrap();
         let mut closest = f32::INFINITY;
-        let sections = [Section::North, Section::South, Section::Whole];
         let legs = [Leg::Outbound, Leg::Return];
-        for (section, leg) in sections.into_iter().flat_map(|s| legs.map(|l| (s, l))) {
+        for (section, leg) in Section::ALL.into_iter().flat_map(|s| legs.map(|l| (s, l))) {
             let next = Service::new(&route, section, leg.other()).unwrap();
             for situation in situations(section, leg) {
                 let run = drive(Driver {
@@ -1944,13 +2426,17 @@ mod tests {
                     let gap = (front - stands.head_s).max(stands.leading_s(-1.0) - tail);
                     closest = closest.min(gap);
                 };
-                for departure in departures(section, leg) {
-                    times.departure = departure;
-                    away(times.at(&run.service));
+                let mut places = Vec::new();
+                for (service, leg) in [(&run.service, leg), (&next, leg.other())] {
+                    for departure in departures(section, leg) {
+                        times.departure = departure;
+                        places.push(times.at(service));
+                    }
                 }
-                for departure in departures(section, leg.other()) {
-                    times.departure = departure;
-                    away(times.at(&next));
+                // It may be near if it just goes on standing there.
+                let stays = |p: &Oncoming| (p.front_s - places[0].front_s).abs() < 0.01;
+                if !places.iter().all(stays) {
+                    places.into_iter().for_each(&mut away);
                 }
             }
         }
@@ -1979,7 +2465,7 @@ mod tests {
             world.run_system_once(update_service).unwrap();
             world.resource::<Timetable>().departure
         };
-        assert_eq!(press(&mut world, KeyCode::Backspace), -470.0);
+        assert_eq!(press(&mut world, KeyCode::Backspace), -565.0);
         // New legs, some milliseconds apart.
         let mut seen = Vec::new();
         for _ in 0..200 {

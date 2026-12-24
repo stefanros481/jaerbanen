@@ -18,7 +18,7 @@ use crate::rain::{Soaks, WET_ASPHALT, WET_PAVING};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Section, Service};
 use crate::signal_masts::{Mast, masts_data, placed_masts, sight_lines, spawn_lamps};
-use crate::sky::HAZE_END;
+use crate::sky::{HAZE_END, within_haze};
 use crate::speed_boards::{BoardsData, board_points, boards_data, placed_boards};
 use crate::terrain::Terrain;
 use crate::track::Track;
@@ -268,10 +268,28 @@ pub fn platform_data(p: &Platform, track: &Track) -> MeshData {
     platform_mesh(p, track, |_| p.outer)
 }
 
-/// The same for a platform between its track and the `other` one: where that comes closer, at
+/// One of the platforms along our `track`, which may lie between that and the `second` one.
+pub fn own_platform_data(p: &Platform, track: &Track, second: Option<&Track>) -> MeshData {
+    let middle = track.position((p.s0.max(0.0) + p.s1.min(track.length())) / 2.0);
+    match second {
+        Some(second) if p.side > 0.0 && second.alongside(middle).is_some() => {
+            platform_between_data(p, track, second)
+        }
+        _ => platform_data(p, track),
+    }
+}
+
+/// Like [`platform_data`], between its track and the `other` one: where that comes closer, as at
 /// the end at Stavanger, the platform gets narrower instead of reaching into it.
-pub fn platform_between_data(p: &Platform, track: &Track, other: &Track) -> MeshData {
+fn platform_between_data(p: &Platform, track: &Track, other: &Track) -> MeshData {
     platform_mesh(p, track, |s| {
+        // Where the other track has ended, there is room again.
+        if other
+            .alongside(beside(track, p.side, s, p.inner, 0.0))
+            .is_none()
+        {
+            return p.outer;
+        }
         // Less wide in small steps, until the edge is as far away as from its own track.
         let steps = ((p.outer - p.inner) / 0.05) as u32;
         (0..steps)
@@ -283,7 +301,7 @@ pub fn platform_between_data(p: &Platform, track: &Track, other: &Track) -> Mesh
                 let out = (centre - edge).dot(track.right(s)) * p.side;
                 out > 0.0 && centre.xz().distance(edge.xz()) >= p.inner
             })
-            .unwrap_or(p.outer)
+            .unwrap_or(p.inner + 0.05)
     })
 }
 
@@ -550,7 +568,7 @@ pub fn road_chunks(roads: &[Road], terrain: &Terrain) -> Vec<MeshData> {
 fn stop_marks(route: &Route) -> Vec<(Platform, f32)> {
     let mut marks = Vec::new();
     for leg in [Leg::Outbound, Leg::Return] {
-        let stops = Service::new(route, Section::Whole, leg).map_or(Vec::new(), |s| s.stops);
+        let stops = Service::new(route, Section::Full, leg).map_or(Vec::new(), |s| s.stops);
         for stop in stops.into_iter().skip(1) {
             let lead_s = match leg {
                 Leg::Outbound => stop.head_s,
@@ -665,6 +683,7 @@ pub fn spawn_scenery(
     });
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
         commands.spawn((
+            within_haze(&m),
             Mesh3d(meshes.add(m.into_mesh())),
             MeshMaterial3d(mat.clone()),
         ));
@@ -693,11 +712,10 @@ pub fn spawn_scenery(
         spawn(chunk, &road_mat);
     }
     for p in &route.platforms {
-        let data = match &route.second_track {
-            Some(second) if p.side > 0.0 => platform_between_data(p, track, second),
-            _ => platform_data(p, track),
-        };
-        spawn(data, &paving_mat);
+        spawn(
+            own_platform_data(p, track, route.second_track.as_ref()),
+            &paving_mat,
+        );
     }
     if let Some(second) = &route.second_track {
         for p in &route.other_platforms {
@@ -885,6 +903,39 @@ mod tests {
         let (lo, hi) = mark.bounds();
         let edge = track.position(150.0).x - p.inner;
         assert!(hi.x <= edge && lo.x > edge - 2.0, "{lo} {hi} {edge}");
+    }
+
+    #[test]
+    fn a_platform_beside_the_joining_tracks_never_reaches_into_the_other() {
+        let track = Track::open_line(&[Vec3::ZERO, Vec3::Z * -500.0, Vec3::Z * -1000.0]);
+        let second = Track::open_line(&[
+            Vec3::new(9.0, 0.0, 0.0),
+            Vec3::new(9.0, 0.0, -400.0),
+            Vec3::new(0.0, 0.0, -500.0),
+        ]);
+        let platform = |s0: f32, s1: f32| Platform {
+            s0,
+            s1,
+            side: 1.0,
+            inner: 1.7,
+            outer: 6.0,
+        };
+        let joining = own_platform_data(&platform(300.0, 520.0), &track, Some(&second));
+        assert_valid(&joining, "joining platform");
+        let mut beyond_it = 0;
+        for v in joining.positions.iter().map(|v| Vec3::from_array(*v)) {
+            if let Some((_, right)) = second.alongside(v) {
+                // A narrow strip where nothing fits between the tracks any more.
+                assert!(right < -1.6 || v.x < 1.8, "{right} at {v}");
+            } else {
+                beyond_it += usize::from((v.x - 6.0).abs() < 1e-3);
+            }
+        }
+        assert!(beyond_it > 0);
+        // On the single track it is a platform like any other.
+        let alone = platform(700.0, 900.0);
+        let data = own_platform_data(&alone, &track, Some(&second));
+        assert_eq!(data.positions, platform_data(&alone, &track).positions);
     }
 
     #[test]

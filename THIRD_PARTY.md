@@ -26,4 +26,4 @@ SOFTWARE.
 
 The libraries in `Cargo.lock` and `tools/landscape/uv.lock` are not part of this repository and have licences of their own. A built program contains the Rust ones, so their licence texts have to come with it.
 
-The map data in `assets/` is not code: see [ATTRIBUTION.md](assets/stavanger_sandnes/ATTRIBUTION.md).
+The map data in `assets/` is not code: see [ATTRIBUTION.md](assets/stavanger_bryne/ATTRIBUTION.md).

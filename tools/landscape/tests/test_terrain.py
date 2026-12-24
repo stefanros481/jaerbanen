@@ -3,9 +3,10 @@ from pathlib import Path
 
 import numpy as np
 
+from landscape import build, route
 from landscape.terrain import Bed, Grid, carve, fill_sea
 
-ASSETS = Path(__file__).resolve().parents[3] / "assets" / "stavanger_sandnes"
+ASSETS = Path(__file__).resolve().parents[3] / "assets" / "stavanger_bryne"
 
 
 def test_fill_sea():
@@ -54,8 +55,9 @@ def test_generated_assets_load():
     assert raw.size == meta["cols"] * meta["rows"]
     track = json.loads((ASSETS / "track.json").read_text())
     names = [st["name"] for st in track["stations"]]
-    assert names[0] == "Stavanger" and names[-1] == "Sandnes sentrum"
-    assert 14000 < track["length"] < 16000
+    assert names[0] == "Stavanger" and names[-1] == "Bryne" and len(names) == 11
+    assert 29000 < track["length"] < 30500
+    assert track["origin"] == list(build.ORIGIN)
     feats = json.loads((ASSETS / "features.json").read_text())
     assert {"water", "buildings", "roads", "trees"} <= feats.keys()
 
@@ -73,3 +75,71 @@ def test_carve_reaches_every_cell_near_a_winding_line():
     bed = (d < 4.5) & ~((at > 298) & (at < 402))
     assert bed.sum() > 500 and np.allclose(out.h[bed], at[bed] / 500, atol=0.01)
     assert (out.h[d > 23.5] == grid.h[d > 23.5]).all()
+
+
+def _track():
+    track = json.loads((ASSETS / "track.json").read_text())
+    line = route.catmull_rom_open(np.array(track["points"]))
+    return track, line, route.chainage(line)
+
+
+def test_generated_line_starts_at_the_buffer_stop():
+    track, line, _ = _track()
+    # From there to the origin it is whole squares, which the ground keeps to as well.
+    assert np.allclose(line[0, [0, 2]], -np.array(build.ORIGIN), atol=1e-3)
+    assert all(v % 256 == 0 for v in build.ORIGIN)
+    meta = json.loads((ASSETS / "terrain.json").read_text())
+    # Today's ground had its first cell at (-2128.609, -1498) from the buffer stop.
+    assert abs((meta["x0"] + 2128.609 + 128) % 256 - 128) < 0.01
+    assert abs((meta["z0"] + 1498 + 128) % 256 - 128) < 0.01
+
+
+def test_every_station_has_a_level_platform_for_the_train():
+    track, line, s = _track()
+    y = lambda at: np.interp(at, s, line[:, 1])
+    for st in track["stations"]:
+        ours = [p for p in track["platforms"] if p["s0"] - 50 <= st["s"] <= p["s1"] + 50]
+        assert len(ours) == (2 if st["name"] == "Stavanger" else 1), st
+        for p in ours:
+            assert p["s1"] - p["s0"] >= 130 - 0.05, st
+            at = np.arange(p["s0"], p["s1"] - 20, 5.0)
+            assert np.abs(y(at + 20) - y(at)).max() < 0.009 * 20, st
+
+
+def test_second_track_ends_on_ours_after_skeiane():
+    track, line, s = _track()
+    second = np.array(track["second_track"])
+    at, away, _ = route.project(line[:, [0, 2]], s, second[-1, [0, 2]])
+    skeiane = next(p for p in track["platforms"] if p["s0"] > 15000)
+    assert skeiane["s1"] + 130 < at < 15700 and away < 0.05
+    assert abs(second[-1, 1] - np.interp(at, s, line[:, 1])) < 0.05
+
+
+def test_ground_meets_the_track_away_from_bridges():
+    track, line, s = _track()
+    meta = json.loads((ASSETS / "terrain.json").read_text())
+    raw = np.frombuffer((ASSETS / "terrain.bin").read_bytes(), dtype="<u2")
+    h = raw.reshape(meta["rows"], meta["cols"]) * meta["scale"] + meta["offset"]
+    off = np.abs(Grid(h, meta["x0"], meta["z0"], meta["cell"]).sample(line[:, 0], line[:, 2]) - line[:, 1])
+    for st in track["structures"]:
+        if st["kind"] == "bridge":
+            off[(s > st["s0"] - 30) & (s < st["s1"] + 30)] = 0
+    assert off.max() < 0.5, s[off.argmax()]
+
+
+def test_curves_after_sandnes_are_comfortable_at_the_limit():
+    # As in src/route.rs, with the acceleration and the points 5 m apart from src/physics.rs
+    # and src/track.rs.
+    track, line, s = _track()
+    at = lambda x: np.stack([np.interp(x, s, line[:, k]) for k in range(3)], axis=1)
+    length = lambda v: np.linalg.norm(v, axis=1)
+    end = max(p["s1"] for p in track["platforms"])
+    for limit in track["speed_limits"]:
+        x = np.arange(max(limit["s0"], build.FIRST_END), min(limit["s1"], end), 1.0)
+        if not len(x):
+            continue
+        a, b, c = at(x - 5), at(x), at(x + 5)
+        area = np.maximum(length(np.cross(b - a, c - a)) / 2, 1e-6)
+        radius = length(b - a) * length(c - b) * length(c - a) / (4 * area)
+        comfort = np.sqrt(2.2 * radius) * 3.6
+        assert comfort.min() > limit["kmh"] - 4, x[comfort.argmin()]

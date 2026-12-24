@@ -65,6 +65,8 @@ const SPEEDING_INTERVAL: f32 = 1.0;
 
 /// Speed at which the motor clip plays at its own pitch (m/s).
 const MOTOR_SPEED: f32 = 20.0;
+/// Rolling and joints are at full volume from this speed on (m/s).
+const FULL_SPEED: f32 = 120.0 / 3.6;
 /// Rail length, i.e. distance between joints (m).
 const RAIL_LENGTH: f32 = 25.0;
 /// Volume and pitch follow their targets at this rate (1/s), so steps are not heard.
@@ -272,7 +274,8 @@ pub fn applied(input: &DriveInput) -> (f32, f32) {
 /// How a loop should sound right now, before distance and master volume.
 pub fn loop_mix(kind: LoopKind, h: &Heard) -> Mix {
     let v = h.speed;
-    let fast = v / V_MAX;
+    // The pitch goes on rising beyond the speed at which the volume is full.
+    let fast = v / FULL_SPEED;
     let (volume, pitch) = match kind {
         LoopKind::Hum => (HUM, 1.0),
         LoopKind::Motor => (
@@ -280,7 +283,7 @@ pub fn loop_mix(kind: LoopKind, h: &Heard) -> Mix {
             MOTOR * (0.8 * h.traction + 0.2 * (v / 10.0).min(1.0)),
             (v / MOTOR_SPEED).clamp(0.2, 2.0),
         ),
-        LoopKind::Rolling => (ROLLING * fast.powf(1.2), 0.6 + 0.6 * fast),
+        LoopKind::Rolling => (ROLLING * fast.min(1.0).powf(1.2), 0.6 + 0.6 * fast),
         LoopKind::Brake => (BRAKE * h.brake * (v / 8.0).min(1.0), 0.8 + 0.4 * fast),
         LoopKind::BrakeSqueal => {
             // Between a crawl and 25 km/h, strongest at about 10 km/h.
@@ -509,7 +512,7 @@ pub fn events(before: &Before, now: &Before, train: &Train, step: &Step) -> Vec<
     let is = leading_bogies(now.head_s, train, train.speed);
     for (from, to) in was.into_iter().zip(is) {
         for _ in 0..joints_passed(from, to) {
-            let volume = JOINT * (0.35 + 0.65 * speed / V_MAX);
+            let volume = JOINT * (0.35 + 0.65 * (speed / FULL_SPEED).min(1.0));
             out.push(Shot::Joint(joint_clip(speed), volume));
         }
     }
@@ -915,6 +918,27 @@ mod tests {
     }
 
     #[test]
+    fn beyond_120_the_train_gets_higher_but_not_louder() {
+        let (full, top) = (FULL_SPEED, V_MAX);
+        let coast = |speed: f32| Heard { speed, ..default() };
+        for kind in [LoopKind::Motor, LoopKind::Rolling] {
+            let (a, b) = (loop_mix(kind, &coast(full)), loop_mix(kind, &coast(top)));
+            assert!(b.volume == a.volume && b.pitch > 1.05 * a.pitch, "{kind:?}");
+        }
+        let joint = |speed: f32| {
+            let shots = events(
+                &at(2510.0),
+                &at(2511.0),
+                &train_at(2511.0, speed),
+                &Step::default(),
+            );
+            assert!(shots.len() <= 1);
+            shots
+        };
+        assert_eq!(joint(full), joint(top));
+    }
+
+    #[test]
     fn squeals_need_their_cause() {
         let h = |speed: f32, brake: f32, curve_load: f32| Heard {
             speed,
@@ -1074,7 +1098,8 @@ mod tests {
         let second = oncoming::track(&route).unwrap();
         // The train is beside the driver at every place along the line.
         let mut s = 200.0;
-        while s < track.length() - 200.0 {
+        // It never comes further than Skeiane.
+        while s < 15_400.0 {
             let ear = Listener {
                 at: track.position(s) + Vec3::Y * 3.0,
                 velocity: track.tangent(s) * OURS,
@@ -1423,7 +1448,8 @@ mod tests {
             let mut out = Vec::new();
             for _ in 0..200 {
                 let was = at(train.head_s);
-                let step = step_train(&track, &mut train, &full_throttle(), Grip::Dry, 0.02);
+                let input = full_throttle();
+                let step = step_train(&track, &mut train, &input, Grip::Dry, &mut 0.0, 0.02);
                 for shot in events(&was, &at(train.head_s), &train, &step) {
                     if let Shot::Buffer(v) = shot {
                         out.push(v);

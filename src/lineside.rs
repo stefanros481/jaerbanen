@@ -233,26 +233,57 @@ impl Surroundings<'_> {
 pub mod test_util {
     use super::*;
     use crate::mesh_data::MeshData;
-    use crate::route::{ASSET_DIR, Route, load_features, load_route};
+    use crate::route::{ASSET_DIR, Features, Route, load_features, load_route};
     use std::path::Path;
+    use std::sync::LazyLock;
 
-    /// Runs `check` with the committed route and everything around it.
+    /// Runs `check` with the committed route and everything around it, which is loaded once.
     pub fn with_real(check: impl Fn(&Surroundings, &Route)) {
-        let dir = Path::new(ASSET_DIR);
-        let (track, route) = load_route(dir).expect("route");
-        let features = load_features(dir).expect("features");
-        check(
-            &Surroundings {
-                track: &track,
+        static REAL: LazyLock<(Surroundings, &Route)> = LazyLock::new(|| {
+            let dir = Path::new(ASSET_DIR);
+            let (track, route) = load_route(dir).expect("route");
+            let features: &Features = Box::leak(Box::new(load_features(dir).expect("features")));
+            let route: &Route = Box::leak(Box::new(route));
+            let around = Surroundings {
+                track: Box::leak(Box::new(track)),
                 second: route.second_track.as_ref(),
                 platforms: &route.platforms,
                 other_platforms: &route.other_platforms,
-                terrain: &Terrain::load(dir).expect("terrain"),
-                skyline: &Skyline::from_buildings(&features.buildings, 2.0),
-                near: &Nearby::new(&features),
-            },
-            &route,
-        );
+                terrain: Box::leak(Box::new(Terrain::load(dir).expect("terrain"))),
+                skyline: Box::leak(Box::new(Skyline::from_buildings(&features.buildings, 2.0))),
+                near: Box::leak(Box::new(Nearby::new(features))),
+            };
+            (around, route)
+        });
+        let (around, route) = &*REAL;
+        check(around, route);
+    }
+
+    /// Where the shortened second track ends, along ours: some way beyond Gausel (m).
+    pub const JOIN: f32 = 9330.0;
+    /// The tracks come together over this distance (m).
+    const JOINING: f32 = 100.0;
+
+    /// The committed route with a second track that runs into ours at `join`.
+    pub fn short_second_track(join: f32) -> (Track, Route) {
+        let (track, mut route) = load_route(Path::new(ASSET_DIR)).expect("route");
+        let whole = route.second_track.take().expect("second track");
+        let beside = |s: f32| whole.nearest(track.position(s)).0;
+        let apart = beside(join - JOINING);
+        let mut points: Vec<Vec3> = (0..)
+            .map(|i| i as f32 * 10.0)
+            .take_while(|s| *s < apart - 5.0)
+            .map(|s| whole.position(s))
+            .collect();
+        points.extend((0..=10).map(|i| {
+            let (u, s) = (i as f32 / 10.0, join - JOINING * (1.0 - i as f32 / 10.0));
+            let nearer = u * u * (3.0 - 2.0 * u);
+            whole.position(beside(s)).lerp(track.position(s), nearer)
+        }));
+        let second = Track::open_line(&points);
+        route.other_platforms.retain(|p| p.s1 < second.length());
+        route.second_track = Some(second);
+        (track, route)
     }
 
     /// Asserts that `p`, part of something beside the track, is clear of the second track.

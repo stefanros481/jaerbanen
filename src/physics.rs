@@ -1,12 +1,15 @@
 //! Arcade longitudinal dynamics for the train, plus the comfortable speed in curves.
 //! Pure functions in SI units (metres, seconds) so everything is unit tested.
 
-/// Forward top speed: 120 km/h.
-pub const V_MAX: f32 = 120.0 / 3.6;
-/// Top speed with the carriages leading: 80 km/h, as with a driving trailer.
-pub const V_MAX_REVERSE: f32 = 80.0 / 3.6;
+/// Top speed: 140 km/h, whichever end leads.
+pub const V_MAX: f32 = 140.0 / 3.6;
 /// Traction acceleration at full throttle from standstill (m/s^2).
 pub const TRACTION_ACCEL: f32 = 0.9;
+/// Up to `POWER_SPEED`, traction falls as if it were to reach zero here (m/s).
+const FADE_SPEED: f32 = 120.0 / 3.6;
+/// From here on the motors keep their power, and traction falls only as speed rises (m/s).
+/// On the falling curve alone the train would never get to 130 km/h.
+const POWER_SPEED: f32 = 100.0 / 3.6;
 const DRAG_BASE: f32 = 0.02;
 const DRAG_QUAD: f32 = 0.000_03;
 /// Full service brake deceleration (m/s^2).
@@ -101,15 +104,20 @@ pub fn slope_accel(gradient: f32) -> f32 {
     -GRAVITY * SLOPE_EFFECT * gradient
 }
 
+/// Acceleration at full throttle (m/s^2), whichever way the train goes.
+pub fn full_traction(speed: f32) -> f32 {
+    let v = speed.abs();
+    let x = v.min(POWER_SPEED) / FADE_SPEED;
+    TRACTION_ACCEL * (1.0 - x * x) * (POWER_SPEED / v.max(POWER_SPEED))
+}
+
 /// Acceleration that the motors ask of the wheels (m/s^2), whichever way they turn.
 fn wanted_traction(speed: f32, input: &DriveInput) -> f32 {
-    let dir = input.reverser.direction();
-    if input.emergency || input.brake > BRAKE_INTERLOCK || dir == 0.0 {
+    let neutral = input.reverser == Reverser::Neutral;
+    if input.emergency || input.brake > BRAKE_INTERLOCK || neutral {
         return 0.0;
     }
-    let limit = if dir < 0.0 { V_MAX_REVERSE } else { V_MAX };
-    let x = (speed.abs() / limit).min(1.0);
-    input.throttle.clamp(0.0, 1.0) * TRACTION_ACCEL * (1.0 - x * x)
+    input.throttle.clamp(0.0, 1.0) * full_traction(speed)
 }
 
 fn wanted_brake(input: &DriveInput) -> f32 {
@@ -150,7 +158,7 @@ pub fn step_speed(speed: f32, input: &DriveInput, slope: f32, grip: Grip, dt: f3
     } else {
         v -= v.signum() * resist;
     }
-    v.clamp(-V_MAX_REVERSE, V_MAX)
+    v.clamp(-V_MAX, V_MAX)
 }
 
 /// Highest comfortable speed (m/s) through a curve of the given radius.
@@ -207,12 +215,34 @@ mod tests {
     }
 
     #[test]
-    fn full_throttle_reaches_ninety_percent_in_a_minute_or_so() {
-        let (t, _, v) = run(0.0, input(1.0, 0.0, Reverser::Forward), DT, 200.0, |v| {
-            v >= 0.9 * V_MAX
-        });
-        assert!(v >= 0.9 * V_MAX, "never reached 90%: {v}");
-        assert!((40.0..=90.0).contains(&t), "took {t} s");
+    fn it_pulls_away_to_100_the_same_both_ways_and_goes_on_to_130() {
+        let full = |rev| input(1.0, 0.0, rev);
+        for (rev, dir) in [(Reverser::Forward, 1.0), (Reverser::Reverse, -1.0)] {
+            // As before the top speed was raised from 120 km/h.
+            let to = |kmh: f32| run(0.0, full(rev), DT, 300.0, |v| v * dir >= kmh / 3.6);
+            let (t, d, _) = to(100.0);
+            assert!((t - 47.3).abs() < 0.2, "100 km/h took {t} s");
+            assert!((d.abs() - 794.0).abs() < 5.0, "100 km/h took {d} m");
+            let (t, _, v) = to(130.0);
+            assert!(v * dir >= 130.0 / 3.6 && t < 120.0, "{v} after {t} s");
+        }
+        // 130 km/h can be held on a climb of 10 per mille.
+        let v = 130.0 / 3.6;
+        let climbing = step_speed(v, &full(Reverser::Forward), UP, Grip::Dry, DT);
+        assert!(climbing >= v, "{climbing}");
+    }
+
+    #[test]
+    fn traction_falls_steadily_without_a_jump() {
+        let mut last = full_traction(0.0);
+        assert_eq!(last, TRACTION_ACCEL);
+        for i in 1..=1400 {
+            let v = i as f32 / 36.0;
+            let now = full_traction(v);
+            assert!(now < last && last - now < 0.002, "{last} to {now} at {v}");
+            assert_eq!(now, full_traction(-v));
+            last = now;
+        }
     }
 
     #[test]
@@ -227,7 +257,7 @@ mod tests {
     fn coasting_slows_monotonically_and_never_goes_negative() {
         let inp = input(0.0, 0.0, Reverser::Forward);
         let mut v = V_MAX;
-        // Rolling resistance is small, so coasting from 120 km/h takes about 20 minutes.
+        // Rolling resistance is small, so coasting from top speed takes about 20 minutes.
         for _ in 0..(1500 * 60) {
             let next = step_speed(v, &inp, 0.0, Grip::Dry, DT);
             assert!(next <= v && next >= 0.0);
@@ -236,11 +266,17 @@ mod tests {
         assert_eq!(v, 0.0, "should have rolled to a stop");
     }
 
+    const FROM_120: f32 = 120.0 / 3.6;
+
     #[test]
     fn service_brake_stops_in_450_to_650_m() {
-        let (_, d, v) = run(V_MAX, input(0.0, 1.0, Reverser::Forward), DT, 120.0, |v| {
-            v == 0.0
-        });
+        let (_, d, v) = run(
+            FROM_120,
+            input(0.0, 1.0, Reverser::Forward),
+            DT,
+            120.0,
+            |v| v == 0.0,
+        );
         assert_eq!(v, 0.0);
         assert!((450.0..=650.0).contains(&d), "stopped in {d} m");
     }
@@ -249,7 +285,7 @@ mod tests {
     fn emergency_brake_stops_in_300_to_420_m() {
         let mut inp = input(0.0, 1.0, Reverser::Forward);
         inp.emergency = true;
-        let (_, d, v) = run(V_MAX, inp, DT, 120.0, |v| v == 0.0);
+        let (_, d, v) = run(FROM_120, inp, DT, 120.0, |v| v == 0.0);
         assert_eq!(v, 0.0);
         assert!((300.0..=420.0).contains(&d), "stopped in {d} m");
     }
@@ -279,10 +315,7 @@ mod tests {
             false
         });
         assert!(v < 0.0);
-        assert!(
-            (-V_MAX_REVERSE..-0.9 * V_MAX_REVERSE).contains(&v),
-            "reverse speed {v}"
-        );
+        assert!((-V_MAX..-0.9 * V_MAX).contains(&v), "reverse speed {v}");
     }
 
     #[test]
@@ -351,7 +384,7 @@ mod tests {
     fn top_speeds_hold_downhill() {
         for (rev, slope, top) in [
             (Reverser::Forward, DOWN, V_MAX),
-            (Reverser::Reverse, UP, -V_MAX_REVERSE),
+            (Reverser::Reverse, UP, -V_MAX),
         ] {
             let (_, _, v) = run_on(slope, 0.0, input(1.0, 0.0, rev), DT, 600.0, |_| false);
             assert_eq!(v, top);
@@ -418,13 +451,11 @@ mod tests {
     fn step_without_grip(speed: f32, input: &DriveInput, slope: f32, dt: f32) -> f32 {
         let dt = dt.clamp(0.0, MAX_DT);
         let dir = input.reverser.direction();
-        let limit = if dir < 0.0 { V_MAX_REVERSE } else { V_MAX };
         let braking = input.emergency || input.brake > BRAKE_INTERLOCK;
         let traction = if braking || dir == 0.0 {
             0.0
         } else {
-            let x = (speed.abs() / limit).min(1.0);
-            dir * input.throttle.clamp(0.0, 1.0) * TRACTION_ACCEL * (1.0 - x * x)
+            dir * (input.throttle.clamp(0.0, 1.0) * full_traction(speed))
         };
         let pull = traction + slope;
         if speed == 0.0 && (traction == 0.0 || pull * dir <= 0.0) {
@@ -442,7 +473,7 @@ mod tests {
         } else {
             v -= v.signum() * resist;
         }
-        v.clamp(-V_MAX_REVERSE, V_MAX)
+        v.clamp(-V_MAX, V_MAX)
     }
 
     #[test]
@@ -457,7 +488,7 @@ mod tests {
                         emergency,
                         reverser,
                     };
-                    for speed in (-22..=33).map(|v| v as f32) {
+                    for speed in (-38..=38).map(|v| v as f32) {
                         for slope in [UP, 0.0, DOWN] {
                             let now = step_speed(speed, &inp, slope, Grip::Dry, DT);
                             let then = step_without_grip(speed, &inp, slope, DT);

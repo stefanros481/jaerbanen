@@ -6,6 +6,7 @@ import math
 import numpy as np
 
 SAMPLES_PER_SEGMENT = 64  # must match src/track.rs
+EVENNESS = 0.5  # how much an even bend counts against staying in place, in `even_out`
 
 
 def rail_graph(osm: dict, to_utm):
@@ -112,14 +113,36 @@ def shortest_path(adj, start: int, goal, coords=None, max_turn_deg: float = 45.0
     return path[::-1]
 
 
-def second_path(osm: dict, coords, adj, own: set[int], goal: set[int]):
+def second_path(osm: dict, coords, adj, own: list[int]):
     """The path of the line's second track: from the outer platform track at Stavanger (the
-    northern end of track 1) to `goal`, never touching the nodes in `own`, our track."""
+    northern end of track 1) to the last place where it joins our track, whose nodes are `own`
+    in order. It touches none of the others."""
+    ours = set(own)
     outer = {n for el in osm["elements"]
              if el.get("tags", {}).get("railway:track_ref") == "1" for n in el["nodes"] if n in adj}
-    free = {n: [e for e in edges if e[0] not in own] for n, edges in adj.items() if n not in own}
-    start = max(outer - own, key=lambda n: coords[n][1])
-    return shortest_path(free, start, goal - own, coords)
+    start = max(outer - ours, key=lambda n: coords[n][1])
+    beside, todo = {start}, [start]
+    while todo:
+        for n, _, _ in adj[todo.pop()]:
+            if n not in beside and n not in ours:
+                beside.add(n)
+                todo.append(n)
+    joins = [n for n in own if any(e[0] in beside for e in adj[n])]
+    if not joins:
+        raise ValueError("the second track never joins ours")
+    end = joins[-1]
+    free = {n: [e for e in adj[n] if e[0] in beside or e[0] == end] for n in beside}
+    return shortest_path(free, start, end, coords)
+
+
+def run_together(pts: np.ndarray, line: np.ndarray, half_window: int) -> np.ndarray:
+    """Smooths a track along `pts` that ends on a corner of `line`, both unsmoothed. It bends
+    into the line as at a switch, and ends where it has come to lie on it."""
+    s = chainage(line)
+    at, _, _ = project(line, s, pts[-1])
+    on = at + 2.0 * np.arange(1, 2 * half_window + 1)
+    on = np.stack([np.interp(on, s, line[:, k]) for k in (0, 1)], axis=1)
+    return smooth(np.concatenate([resample(pts, 2.0), on]), half_window)[:-half_window]
 
 
 def beside_line(pts: np.ndarray, line: np.ndarray, s: np.ndarray, step: float) -> np.ndarray:
@@ -149,6 +172,14 @@ def resample(pts: np.ndarray, step: float) -> np.ndarray:
     return np.stack([np.interp(t, s, pts[:, k]) for k in range(pts.shape[1])], axis=1)
 
 
+def steps(pts: np.ndarray, step: float) -> np.ndarray:
+    """Points exactly every `step` metres along the polyline, so that they stay where they are
+    when it gets longer. What is left at the end is dropped."""
+    s = chainage(pts)
+    t = np.arange(0.0, s[-1], step)
+    return np.stack([np.interp(t, s, pts[:, k]) for k in range(pts.shape[1])], axis=1)
+
+
 def smooth(pts: np.ndarray, half_window: int) -> np.ndarray:
     """Moving average with a window that shrinks towards the ends; endpoints stay fixed."""
     out = pts.copy()
@@ -156,6 +187,21 @@ def smooth(pts: np.ndarray, half_window: int) -> np.ndarray:
     for i in range(1, n - 1):
         h = min(half_window, i, n - 1 - i)
         out[i] = pts[i - h : i + h + 1].mean(axis=0)
+    return out
+
+
+def even_out(ctrl: np.ndarray, s: np.ndarray, stretch: tuple[float, float]) -> np.ndarray:
+    """Moves the control points within `stretch` a little, so that the curve there bends evenly.
+    `s` is the chainage of each point. The others stay exactly where they are."""
+    inside = np.nonzero((s >= stretch[0]) & (s <= stretch[1]))[0]
+    around = np.arange(inside[0] - 3, inside[-1] + 4)
+    free, fixed = slice(3, -3), np.r_[0:3, len(around) - 3 : len(around)]
+    # Least squares: near the old places, but with small third differences.
+    change = np.diff(np.eye(len(around)), 3, axis=0)
+    a = (np.eye(len(around)) + EVENNESS * change.T @ change)[free]
+    old = ctrl[around]
+    out = ctrl.copy()
+    out[inside] = np.linalg.solve(a[:, free], old[free] - a[:, fixed] @ old[fixed])
     return out
 
 
@@ -284,3 +330,16 @@ def dedupe_platforms(platforms: list[dict]) -> list[dict]:
         if not clash:
             kept.append(p)
     return sorted(kept, key=lambda p: p["s0"])
+
+
+def lengthen(platform: dict, shortest: float, bridges: list[tuple[float, float]]) -> dict:
+    """A platform of at least `shortest` metres. A shorter one grows to both sides alike, or
+    more to one side if that keeps it off a bridge."""
+    s0, s1 = platform["s0"], platform["s1"]
+    more = shortest - (s1 - s0)
+    if more <= 0:
+        return platform
+    clear = lambda a: not any(a < b1 and b0 < a + shortest for b0, b1 in bridges)
+    starts = sorted(np.linspace(s0 - more, s0, 41), key=lambda a: abs(a - (s0 - more / 2)))
+    start = round(float(next(filter(clear, starts), starts[0])), 1)
+    return platform | {"s0": start, "s1": round(start + shortest, 1)}

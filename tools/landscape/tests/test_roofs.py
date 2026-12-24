@@ -10,7 +10,7 @@ from shapely.geometry import Polygon, box
 from landscape import roofs
 from landscape.features import clear_platforms
 
-FEATURES = Path(__file__).resolve().parents[3] / "assets/stavanger_sandnes/features.json"
+FEATURES = Path(__file__).resolve().parents[3] / "assets/stavanger_bryne/features.json"
 L_SHAPE = Polygon([(0, 0), (14, 0), (14, 6), (7, 6), (7, 11), (0, 11)])
 
 

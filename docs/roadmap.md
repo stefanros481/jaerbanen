@@ -4,9 +4,8 @@ What comes next. When a feature is finished it moves to "Done" in its last commi
 
 **Priority:** *high* makes the present game clearly better without much new groundwork, *medium* is worth doing but is larger or waits for something else, and *low* is large, for few players, or decoration.
 
-## Next, in order
-1. **Freight train on the other track,** with its own models and sound. *High*, as hauling freight builds on it. Left out of [the oncoming train](plan-oncoming-train.md).
-2. **Longer line past Sandnes,** to Skeiane and further south. *Medium.* Left out of [the longer line](plan-longer-line.md).
+## Next
+- **Freight train on the other track,** with its own models and sound. *High*, as hauling freight builds on it. Left out of [the oncoming train](plan-oncoming-train.md).
 
 ## Later, by priority
 ### High
@@ -23,6 +22,8 @@ What comes next. When a feature is finished it moves to "Done" in its last commi
 - **Changing weather** during a run ([weather](plan-weather.md))
 - **Richer sound:** better motors, and echo from cuttings, bridges and buildings ([sound](plan-sound.md))
 - **Hauling freight:** long, heavy trains that brake slowly. Needs the freight train.
+- **Longer line past Bryne,** to Nærbø and further south. Left out of [the line to Bryne](plan-line-to-bryne.md).
+- **Meetings on the single track:** passing loops at Ganddal, Klepp and Bryne, where one train waits for the other. Needs points and routes ([the line to Bryne](plan-line-to-bryne.md)).
 - Temporary speed limits ([signals](plan-signals.md))
 - Levers dragged with the mouse ([cab interior](plan-cab-interior.md))
 
@@ -36,9 +37,11 @@ What comes next. When a feature is finished it moves to "Done" in its last commi
 - **Live weather,** taken from the real weather on the line. Builds on changing weather.
 - Snow and thunder ([weather](plan-weather.md))
 - Passengers for the other train and on its platforms ([passengers](plan-passengers.md))
+- Decks and beams under the bridges ([the line to Bryne](plan-line-to-bryne.md))
 - Wind in the trees, balconies and doors on buildings, and reflections of what is nearby ([image quality](plan-image-quality-2.md))
 
 ## Done
+- Longer line to Bryne, and 140 km/h ([plan](plan-line-to-bryne.md))
 - Better image quality, second round: trees, building materials and window reflections ([plan](plan-image-quality-2.md))
 - Settings menu ([plan](plan-settings.md))
 - Rain on the windscreen, and wipers ([plan](plan-wipers.md))

@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use crate::lineside::Surroundings;
 use crate::mesh_data::MeshData;
 use crate::scenery::srgb;
+use crate::signal_masts::hides_a_signal;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
 
@@ -112,16 +113,23 @@ fn pivot(track: &Track, s: f32, lateral: f32) -> Vec3 {
 }
 
 impl Surroundings<'_> {
-    /// Where a post at `s` can stand, in metres to the right of the centreline: on the left
-    /// if possible, otherwise on the right, beyond the second track where there is one.
-    fn post_place(&self, s: f32) -> Option<f32> {
-        let second = self.second.map_or(0.0, |second| {
-            let p = self.track.position(s);
-            -second.nearest(p).1
-        });
-        [-LATERAL, second + LATERAL]
-            .into_iter()
-            .find(|&lateral| self.is_free(s, lateral.signum(), pivot(self.track, s, lateral)))
+    /// Where a post can stand, in metres to the right of the centreline: on the left if it can
+    /// be without hiding a signal, otherwise on the right, beyond the second track where there
+    /// is one. If only the left has room, it stands there all the same.
+    fn post_place(&self, post: &GradientPost) -> Option<f32> {
+        let s = post.s;
+        let second = self
+            .second
+            .and_then(|second| second.alongside(self.track.position(s)))
+            .map_or(0.0, |(_, ours)| -ours);
+        let is_free =
+            |lateral: &f32| self.is_free(s, lateral.signum(), pivot(self.track, s, *lateral));
+        let left = Some(-LATERAL).filter(is_free);
+        let clear =
+            |lateral: &f32| !hides_a_signal(self, s, &posts_data(self, &[(*post, *lateral)]).frame);
+        left.filter(clear)
+            .or_else(|| Some(second + LATERAL).filter(is_free))
+            .or(left)
     }
 
     /// The posts of the line that have a place to stand, each with its distance to
@@ -129,7 +137,7 @@ impl Surroundings<'_> {
     pub fn placed_posts(&self) -> Vec<(GradientPost, f32)> {
         gradient_posts(self.track)
             .into_iter()
-            .filter_map(|post| Some((post, self.post_place(post.s)?)))
+            .filter_map(|post| Some((post, self.post_place(&post)?)))
             .collect()
     }
 }
@@ -188,6 +196,7 @@ mod tests {
     use super::*;
     use crate::lineside::test_util::{assert_off_second_track, with_real};
     use crate::mesh_data::test_util::assert_valid;
+    use crate::nearby::Nearby;
     use crate::route::{Features, Platform};
     use crate::scenery::Skyline;
     use crate::terrain::Terrain;
@@ -208,6 +217,14 @@ mod tests {
             })
             .collect();
         Track::open_line(&points)
+    }
+
+    fn level(s: f32) -> GradientPost {
+        GradientPost {
+            s,
+            onward: 0.0,
+            back: 0.0,
+        }
     }
 
     #[test]
@@ -243,7 +260,7 @@ mod tests {
     fn real_line_has_a_sensible_number_of_posts() {
         with_real(|around, _| {
             let posts = gradient_posts(around.track);
-            assert!((25..=40).contains(&posts.len()), "{}", posts.len());
+            assert!((55..=70).contains(&posts.len()), "{}", posts.len());
             for w in posts.windows(2) {
                 assert!(w[1].s - w[0].s >= MIN_STRETCH, "{w:?}");
             }
@@ -294,24 +311,70 @@ mod tests {
         });
     }
 
-    /// Signals and speed boards are placed around the posts, not the other way round.
+    /// Speed boards and signals are placed around the posts.
     #[test]
     fn real_posts_stay_where_they_are() {
         let expected = [
-            310.2, 560.3, 770.4, 940.5, 1740.9, 1941.0, 2411.2, 2561.3, 3001.5, 4502.2, 4922.4,
-            5672.8, 6163.0, 6373.1, 6523.2, 7503.7, 8344.1, 9014.4, 9344.6, 9494.7, 9934.9,
-            10135.0, 10655.2, 11495.6, 12336.1, 12486.1, 12756.3, 12906.3, 13376.6, 13666.7,
+            310.0, 560.1, 770.1, 940.1, 1740.2, 1940.2, 2410.3, 2560.3, 3000.3, 4500.5, 4920.6,
+            5670.7, 6170.7, 6370.7, 6520.8, 7510.9, 8351.0, 9021.0, 9341.1, 9491.1, 9931.1,
+            10131.2, 10651.2, 11491.3, 12331.4, 12481.4, 12751.5, 12901.5, 13381.5, 13671.6,
+            15511.8, 15661.8, 16341.9, 16501.9, 17182.0, 17502.0, 17852.1, 18152.1, 18302.1,
+            19632.3, 19932.3, 20162.3, 20782.4, 21052.4, 21622.5, 22482.6, 22942.6, 23092.7,
+            23462.7, 23612.7, 24822.9, 25212.9, 25362.9, 25803.0, 25963.0, 27773.2, 28103.2,
+            28253.3, 28403.3, 28853.3, 29003.3,
         ];
         with_real(|around, _| {
             let placed = around.placed_posts();
             assert_eq!(placed.len(), expected.len());
             for ((post, lateral), s) in placed.into_iter().zip(expected) {
                 assert!((post.s - s).abs() < 0.1, "{post:?} at {s}");
-                // On the right only where there is no room on the left.
-                let right = [9014.4, 13666.7].contains(&s);
+                // On the right only where there is no room on the left, or a signal behind.
+                let no_room = [9021.0, 22482.6].contains(&s);
+                let signal = [6370.7, 16501.9, 18152.1, 20162.3].contains(&s);
+                let right = no_room || signal;
                 assert_eq!(lateral > 0.0, right, "{lateral} at {s}");
             }
         });
+    }
+
+    #[test]
+    fn on_the_right_a_post_stands_beyond_the_second_track_only_where_that_is() {
+        // It joins ours at 1000 m, from 4.5 m away.
+        let track = line(&[(0.0, 0.0), (2000.0, 0.0)]);
+        let second = Track::open_line(&[
+            Vec3::new(4.5, 0.0, 0.0),
+            Vec3::new(4.5, 0.0, -450.0),
+            Vec3::new(4.5, 0.0, -900.0),
+            Vec3::new(0.0, 0.0, -1000.0),
+        ]);
+        let terrain = Terrain::new(2, 2, 8000.0, -4000.0, -4000.0, vec![0.0; 4]);
+        let features = Features::default();
+        // No room on the left.
+        let platform = Platform {
+            s0: 0.0,
+            s1: 2000.0,
+            side: -1.0,
+            inner: 1.7,
+            outer: 6.0,
+        };
+        let around = Surroundings {
+            track: &track,
+            second: Some(&second),
+            platforms: &[platform],
+            other_platforms: &[],
+            near: &Nearby::new(&features),
+            terrain: &terrain,
+            skyline: &Skyline::from_buildings(&[], 2.0),
+        };
+        for (s, lateral) in [(400.0, 4.5 + LATERAL), (1010.0, LATERAL), (1800.0, LATERAL)] {
+            let found = around.post_place(&level(s)).unwrap();
+            assert!((found - lateral).abs() < 0.05, "{found} at {s}");
+        }
+        let joining = around.post_place(&level(950.0)).unwrap();
+        assert!(
+            (LATERAL + 1.0..LATERAL + 4.0).contains(&joining),
+            "{joining}"
+        );
     }
 
     #[test]
@@ -337,7 +400,7 @@ mod tests {
                 terrain: &terrain,
                 skyline: &skyline,
             };
-            around.post_place(500.0).map(f32::signum)
+            around.post_place(&level(500.0)).map(f32::signum)
         };
         assert_eq!(sides(&[]), Some(-1.0));
         assert_eq!(sides(&[platform(-1.0)]), Some(1.0));

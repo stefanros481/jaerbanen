@@ -11,6 +11,7 @@ use std::f32::consts::PI;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
+use bevy::camera::visibility::VisibilityRange;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::{ImageSampler, ImageSamplerDescriptor};
 use bevy::light::{EnvironmentMapLight, Skybox};
@@ -21,7 +22,7 @@ use bevy::render::render_resource::{
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 
 use crate::conditions::{CLEAR_REACH, Conditions, Look};
-use crate::mesh_data::hash01;
+use crate::mesh_data::{MeshData, hash01};
 use crate::settings::{Picture, Settings};
 use crate::trees::sun_layers;
 
@@ -33,6 +34,10 @@ const GLOW_EXPONENT: f32 = 6.0;
 pub const HAZE_END: f32 = CLEAR_REACH;
 /// Nothing is drawn this far beyond where the haze hides everything (m).
 const BEYOND_HAZE: f32 = 50.0;
+/// In no weather is anything to be seen from here on (m).
+pub const OUT_OF_SIGHT: f32 = HAZE_END + BEYOND_HAZE;
+/// Meshes are left out from a multiple of this distance on (m).
+const RANGE_STEP: f32 = 50.0;
 
 /// Side of each face of the visible sky, and of the one that is reflected, in pixels.
 const SKY_SIZE: usize = 1024;
@@ -379,6 +384,20 @@ pub fn draw_distance(look: &Look) -> f32 {
     look.reach + BEYOND_HAZE
 }
 
+/// How far away a mesh that stays where it is still has to be drawn. Bevy leaves out what
+/// is beside the view, but not what is beyond the `far` of the camera, so without this the whole
+/// line ahead would be drawn in the colour of the haze.
+pub fn within_haze(mesh: &MeshData) -> VisibilityRange {
+    let (lo, hi) = mesh.bounds();
+    let radius = lo.distance(hi) / 2.0;
+    // In steps, as Bevy keeps a list of all the different ranges.
+    let steps = ((OUT_OF_SIGHT + radius) / RANGE_STEP).ceil();
+    VisibilityRange {
+        use_aabb: true,
+        ..VisibilityRange::abrupt(0.0, steps * RANGE_STEP)
+    }
+}
+
 /// Spawns the sun and returns what the camera needs to show the sky and be lit by it.
 pub fn spawn_sky(
     commands: &mut Commands,
@@ -618,7 +637,7 @@ mod tests {
         ] {
             let conditions = Conditions::parse(None, Some(weather));
             world.insert_resource(conditions);
-            world.insert_resource(Settings::with_picture(picture));
+            world.insert_resource(Settings::for_shot(picture, default()));
             world.run_system_once(draw_as_set).unwrap();
             let msaa = *world.get::<Msaa>(camera).unwrap();
             assert_eq!(msaa == Msaa::default(), picture == Picture::High);
@@ -676,5 +695,29 @@ mod tests {
             panic!("no projection")
         };
         assert_eq!(p.far, draw_distance(&look));
+    }
+
+    #[test]
+    fn meshes_are_drawn_until_the_haze_hides_all_of_them() {
+        let furthest = Conditions::all().map(|c| c.look().reach);
+        assert!(furthest.fold(0.0, f32::max) < OUT_OF_SIGHT);
+        for (at, half) in [
+            (Vec3::ZERO, Vec3::splat(0.5)),
+            (
+                Vec3::new(4000.0, 20.0, -9000.0),
+                Vec3::new(128.0, 40.0, 128.0),
+            ),
+            (Vec3::new(-700.0, 0.0, 300.0), Vec3::new(1500.0, 0.0, 20.0)),
+        ] {
+            let mut mesh = MeshData::default();
+            mesh.push_oriented_box(at, [Vec3::X, Vec3::Y, Vec3::Z], half);
+            let range = within_haze(&mesh);
+            // Bevy measures to the middle, and only fades meshes in and out by their origin.
+            assert!(range.use_aabb && range.is_abrupt());
+            assert!(range.is_visible_at_all(0.0));
+            // Seen in the direction of a corner, which is then the nearest part.
+            assert!(range.is_visible_at_all(OUT_OF_SIGHT + half.length() - 0.1));
+            assert!(!range.is_visible_at_all(OUT_OF_SIGHT + half.length() + RANGE_STEP + 0.1));
+        }
     }
 }

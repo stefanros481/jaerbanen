@@ -3,8 +3,10 @@
 //!
 //! `TRAIN_SIM_SHOT=out.png TRAIN_SIM_HEAD_S=1300 TRAIN_SIM_VIEW=trackside cargo run --release`
 //!
+//! `TRAIN_SIM_RUN` chooses the run: `north`, `south`, `far` (Sandnes - Bryne), `whole` (Stavanger -
+//! Sandnes, the default) or `full` (Stavanger - Bryne).
 //! `TRAIN_SIM_STATE` picks the moment of the service: `running` (the default when a position
-//! is given), `doors` (boarding at Paradis) or `summary` (sample results at the end).
+//! is given), `doors` (boarding at the second station) or `summary` (sample results at the end).
 //! `TRAIN_SIM_BOARDING` lets this many seconds of boarding pass at once when the doors are open;
 //! `TRAIN_SIM_OFFSET` stops the train this far past the mark (m).
 //! `TRAIN_SIM_SITUATION` puts a signal against the train: `clear` (the default), `approach`
@@ -15,8 +17,9 @@
 //! `TRAIN_SIM_LEG=return` looks the way the return leg goes, from the last carriage; the head
 //! position is still that of the locomotive.
 //! `TRAIN_SIM_ONCOMING_S` puts the other train where its leading end is beside this distance
-//! along our line, going the way it does on that leg, and keeps it there. Otherwise it is
-//! where the clock of the service puts it.
+//! along our line, going the way it does on that leg, and keeps it there; at most as far as
+//! where its track joins ours after Skeiane. Otherwise it is where the clock of the service puts
+//! it.
 //! `TRAIN_SIM_ASPECT` (`stop`, `reduced`, `go` or `dark`) makes all signals show this, with
 //! the matching distant aspect; flashing lamps stay lit.
 //!
@@ -53,7 +56,7 @@ use crate::oncoming::{self, Pinned};
 use crate::passengers::Ahead;
 use crate::pause::Paused;
 use crate::route::Route;
-use crate::service::{Leg, Phase, Service, StopResult, score};
+use crate::service::{Leg, Phase, Section, Service, StopResult, score};
 use crate::settings::{Menu, Picture, Settings};
 use crate::signal_masts::ForcedAspect;
 use crate::signals::{DistantAspect, MainAspect, Signals, Situation, varying};
@@ -107,6 +110,17 @@ fn parse_situation(s: &str) -> Option<Situation> {
         "clear" => Some(Situation::Clear),
         "approach" => Some(Situation::OpensOnApproach(signal)),
         "held" => Some(Situation::Held(signal)),
+        _ => None,
+    }
+}
+
+fn parse_section(s: &str) -> Option<Section> {
+    match s.to_ascii_lowercase().as_str() {
+        "north" => Some(Section::North),
+        "south" => Some(Section::South),
+        "whole" => Some(Section::Whole),
+        "far" => Some(Section::Far),
+        "full" => Some(Section::Full),
         _ => None,
     }
 }
@@ -207,9 +221,12 @@ pub fn plugin(app: &mut App) {
     if let Some(setting) = env("TRAIN_SIM_WIPERS").and_then(|v| Setting::parse(&v)) {
         app.insert_resource(Wipers::switched(setting));
     }
-    if env("TRAIN_SIM_QUALITY").as_deref() == Some("fast") {
-        app.insert_resource(Settings::with_picture(Picture::Fast));
-    }
+    let picture = match env("TRAIN_SIM_QUALITY").as_deref() {
+        Some("fast") => Picture::Fast,
+        _ => Picture::default(),
+    };
+    let section = env("TRAIN_SIM_RUN").and_then(|v| parse_section(&v));
+    app.insert_resource(Settings::for_shot(picture, section.unwrap_or_default()));
     if let Some(points) = env("TRAIN_SIM_BEST").and_then(|v| v.parse().ok()) {
         app.insert_resource(BestResults::sample(points));
     }
