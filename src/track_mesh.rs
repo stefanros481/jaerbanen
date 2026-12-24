@@ -7,6 +7,7 @@ use bevy::prelude::*;
 use crate::ground_textures::{BALLAST_TILE, ballast_material, vary_colours};
 use crate::mesh_data::MeshData;
 use crate::rain::{Soaks, WET_BALLAST, WET_SLEEPERS};
+use crate::sky::within_haze;
 use crate::track::Track;
 
 pub const GAUGE: f32 = 1.435;
@@ -274,6 +275,7 @@ pub fn spawn_tracks(
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
         for part in m.split(PIECE) {
             commands.spawn((
+                within_haze(&part),
                 Mesh3d(meshes.add(part.into_mesh())),
                 MeshMaterial3d(mat.clone()),
             ));

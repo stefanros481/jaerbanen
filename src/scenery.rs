@@ -18,7 +18,7 @@ use crate::rain::{Soaks, WET_ASPHALT, WET_PAVING};
 use crate::route::{Building, Features, Lake, Platform, Road, Route};
 use crate::service::{Leg, Section, Service};
 use crate::signal_masts::{Mast, masts_data, placed_masts, sight_lines, spawn_lamps};
-use crate::sky::HAZE_END;
+use crate::sky::{HAZE_END, within_haze};
 use crate::speed_boards::{BoardsData, board_points, boards_data, placed_boards};
 use crate::terrain::Terrain;
 use crate::track::Track;
@@ -683,6 +683,7 @@ pub fn spawn_scenery(
     });
     let mut spawn = |m: MeshData, mat: &Handle<StandardMaterial>| {
         commands.spawn((
+            within_haze(&m),
             Mesh3d(meshes.add(m.into_mesh())),
             MeshMaterial3d(mat.clone()),
         ));

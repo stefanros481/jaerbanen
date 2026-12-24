@@ -11,6 +11,7 @@ use crate::lineside::Surroundings;
 use crate::mesh_data::MeshData;
 use crate::route::Platform;
 use crate::scenery::srgb;
+use crate::sky::within_haze;
 use crate::track::Track;
 use crate::track_mesh::RAIL_TOP;
 
@@ -497,11 +498,11 @@ pub fn spawn_wires(
         )
     };
     for m in data.poles {
-        commands.spawn(mesh(m));
+        commands.spawn((within_haze(&m), mesh(m)));
     }
     // Shadows of something this thin would only flicker.
     for m in data.wires {
-        commands.spawn((mesh(m), NotShadowCaster));
+        commands.spawn((within_haze(&m), mesh(m), NotShadowCaster));
     }
     for m in data.droppers {
         let near = VisibilityRange {
