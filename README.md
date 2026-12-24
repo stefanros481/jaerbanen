@@ -38,6 +38,10 @@ On the start screen, Left and Right choose the run, Up the time of day and Down 
 
 Settings and best results are saved in `~/Library/Application Support/jaerbanen` on macOS, and in `~/.local/share/jaerbanen` elsewhere.
 
+## Help out
+
+Help is welcome, also if you do not write code: trying the game on Linux or Windows is useful too. Pick something from the [roadmap](docs/roadmap.md), or open an [issue](https://github.com/stefanros481/jaerbanen/issues) with a bug or an idea. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send changes.
+
 ## Licences
 
 - **Code:** [MIT](LICENSE). One function comes from Bevy: see [THIRD_PARTY.md](THIRD_PARTY.md).
