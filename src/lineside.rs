@@ -238,12 +238,51 @@ pub mod test_util {
 
     /// Runs `check` with the committed route and everything around it.
     pub fn with_real(check: impl Fn(&Surroundings, &Route)) {
+        let (track, route) = load_route(Path::new(ASSET_DIR)).expect("route");
+        with_route(&track, &route, check);
+    }
+
+    /// Runs `check` with the committed route, and once more with a second track that joins
+    /// ours at [`JOIN`].
+    pub fn with_long_and_short(check: impl Fn(&Surroundings, &Route)) {
+        with_real(&check);
+        let (track, route) = short_second_track(JOIN);
+        with_route(&track, &route, check);
+    }
+
+    /// Where the shortened second track ends, along ours: some way beyond Gausel (m).
+    pub const JOIN: f32 = 9330.0;
+    /// The tracks come together over this distance (m).
+    const JOINING: f32 = 100.0;
+
+    /// The committed route with a second track that runs into ours at `join`.
+    pub fn short_second_track(join: f32) -> (Track, Route) {
+        let (track, mut route) = load_route(Path::new(ASSET_DIR)).expect("route");
+        let whole = route.second_track.take().expect("second track");
+        let beside = |s: f32| whole.nearest(track.position(s)).0;
+        let apart = beside(join - JOINING);
+        let mut points: Vec<Vec3> = (0..)
+            .map(|i| i as f32 * 10.0)
+            .take_while(|s| *s < apart - 5.0)
+            .map(|s| whole.position(s))
+            .collect();
+        points.extend((0..=10).map(|i| {
+            let (u, s) = (i as f32 / 10.0, join - JOINING * (1.0 - i as f32 / 10.0));
+            let nearer = u * u * (3.0 - 2.0 * u);
+            whole.position(beside(s)).lerp(track.position(s), nearer)
+        }));
+        let second = Track::open_line(&points);
+        route.other_platforms.retain(|p| p.s1 < second.length());
+        route.second_track = Some(second);
+        (track, route)
+    }
+
+    fn with_route(track: &Track, route: &Route, check: impl Fn(&Surroundings, &Route)) {
         let dir = Path::new(ASSET_DIR);
-        let (track, route) = load_route(dir).expect("route");
         let features = load_features(dir).expect("features");
         check(
             &Surroundings {
-                track: &track,
+                track,
                 second: route.second_track.as_ref(),
                 platforms: &route.platforms,
                 other_platforms: &route.other_platforms,
@@ -251,7 +290,7 @@ pub mod test_util {
                 skyline: &Skyline::from_buildings(&features.buildings, 2.0),
                 near: &Nearby::new(&features),
             },
-            &route,
+            route,
         );
     }
 

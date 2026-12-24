@@ -12,6 +12,7 @@ use crate::track::Track;
 pub const GAUGE: f32 = 1.435;
 const BALLAST_TOP: f32 = 0.30;
 const BALLAST_BASE: f32 = -0.05;
+const BED_HALF_WIDTH: f32 = 1.8;
 const SLEEPER_HEIGHT: f32 = 0.20;
 /// Height of the top of the rail head above the ground origin.
 pub const RAIL_TOP: f32 = BALLAST_TOP + SLEEPER_HEIGHT + 0.17;
@@ -70,8 +71,8 @@ fn extrude(profile: &[Vec2], track: &Track, step: f32) -> MeshData {
 
 pub fn ballast_data(track: &Track) -> MeshData {
     let profile = [
-        Vec2::new(-1.8, BALLAST_BASE),
-        Vec2::new(1.8, BALLAST_BASE),
+        Vec2::new(-BED_HALF_WIDTH, BALLAST_BASE),
+        Vec2::new(BED_HALF_WIDTH, BALLAST_BASE),
         Vec2::new(1.2, BALLAST_TOP),
         Vec2::new(-1.2, BALLAST_TOP),
     ];
@@ -143,6 +144,33 @@ pub fn buffer_stop_data(track: &Track, at_start: bool) -> (MeshData, MeshData, M
         );
     }
     (steel, red, white)
+}
+
+/// Closest that the end of a track with a buffer stop may be to another track (m): there is room
+/// for a train on that.
+const BUFFER_ROOM: f32 = 3.2;
+
+/// Whether a track runs into the `other` one at its start or end, so that no buffer stop
+/// belongs there.
+fn ends_in(track: &Track, at_start: bool, other: &Track) -> bool {
+    let end = track.position(if at_start { 0.0 } else { track.length() });
+    let nearest = other.position(other.nearest(end).0);
+    nearest.xz().distance(end.xz()) < BUFFER_ROOM
+}
+
+/// How far the bed of a track goes down where it runs into another one (m): two beds at the
+/// same height would flicker.
+const BED_SINK: f32 = 0.02;
+
+/// Lowers the `ballast` of a track where it reaches into the bed of the `other` one.
+fn sink_joining_bed(ballast: &mut MeshData, other: &Track) {
+    for v in &mut ballast.positions {
+        let p = Vec3::from_array(*v);
+        let nearest = other.position(other.nearest(p).0);
+        if nearest.xz().distance(p.xz()) < BED_HALF_WIDTH {
+            v[1] -= BED_SINK;
+        }
+    }
 }
 
 /// Simplified I-beam rail profile, symmetric about x = 0, base at y = 0.
@@ -228,6 +256,7 @@ pub fn spawn_tracks(
         perceptual_roughness: 0.6,
         ..default()
     });
+    let ours = tracks.first().copied();
     commands.spawn(Soaks::new(&ballast_mat, WET_BALLAST));
     commands.spawn(Soaks::new(&sleeper_mat, WET_SLEEPERS));
     for track in tracks {
@@ -251,13 +280,20 @@ pub fn spawn_tracks(
         }
     };
 
-    for track in tracks {
-        spawn(ballast_data(track), &ballast_mat);
+    for (i, track) in tracks.iter().enumerate() {
+        let mut ballast = ballast_data(track);
+        // The first track is ours; another one may run into it.
+        let joined =
+            |at_start: &bool| ours.is_some_and(|ours| i > 0 && ends_in(track, *at_start, ours));
+        if let Some(ours) = ours.filter(|_| [true, false].iter().any(joined)) {
+            sink_joining_bed(&mut ballast, ours);
+        }
+        spawn(ballast, &ballast_mat);
         let (mut rails, right) = rails_data(track);
         rails.append(right);
         spawn(rails, &rail_mat);
         if !track.is_closed() {
-            for at_start in [true, false] {
+            for at_start in [true, false].into_iter().filter(|at| !joined(at)) {
                 let (steel_m, red_m, white_m) = buffer_stop_data(track, at_start);
                 for (m, mat) in [(steel_m, &rail_mat), (red_m, &red), (white_m, &white)] {
                     spawn(m, mat);
@@ -330,6 +366,38 @@ mod tests {
             let beyond = (centre - end).dot(track.tangent(s)) * if at_start { -1.0 } else { 1.0 };
             assert!(beyond > 0.5 && beyond < 1.5, "beyond {beyond}");
         }
+    }
+
+    #[test]
+    fn a_track_that_runs_into_ours_ends_under_its_rails() {
+        use crate::lineside::test_util::{JOIN, short_second_track};
+        let (track, route) = short_second_track(JOIN);
+        let second = route.second_track.unwrap();
+        assert!(ends_in(&second, false, &track) && !ends_in(&second, true, &track));
+        let whole = ballast_data(&second);
+        let mut sunk = whole.clone();
+        sink_joining_bed(&mut sunk, &track);
+        assert_valid(&sunk, "joining ballast");
+        let near_ours = |v: Vec3| {
+            let (s, _) = track.nearest(v);
+            (track.position(s).xz().distance(v.xz()), track.position(s).y)
+        };
+        for (a, b) in whole.positions.iter().zip(&sunk.positions) {
+            let (away, _) = near_ours(Vec3::from_array(*b));
+            assert!(away > 1.8 || a[1] - b[1] > 0.9 * BED_SINK, "{b:?}");
+            assert!(away < 1.8 || a == b, "{b:?}");
+        }
+        let (left, right) = rails_data(&second);
+        let all = [left, right, sunk, sleepers_data(&second).0];
+        for v in all.iter().flat_map(|m| &m.positions) {
+            let v = Vec3::from_array(*v);
+            let (away, height) = near_ours(v);
+            assert!(away > 1.8 || v.y < height + RAIL_TOP + 0.01, "{v}");
+        }
+        // The committed tracks both have their buffer stops.
+        let (track, route) = crate::route::load_route(crate::route::ASSET_DIR.as_ref()).unwrap();
+        let second = route.second_track.unwrap();
+        assert!([true, false].map(|start| ends_in(&second, start, &track)) == [false; 2]);
     }
 
     fn ring_centroid(m: &MeshData, ring: usize, verts_per_ring: usize) -> Vec3 {

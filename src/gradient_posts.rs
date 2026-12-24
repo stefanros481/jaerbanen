@@ -115,10 +115,10 @@ impl Surroundings<'_> {
     /// Where a post at `s` can stand, in metres to the right of the centreline: on the left
     /// if possible, otherwise on the right, beyond the second track where there is one.
     fn post_place(&self, s: f32) -> Option<f32> {
-        let second = self.second.map_or(0.0, |second| {
-            let p = self.track.position(s);
-            -second.nearest(p).1
-        });
+        let second = self
+            .second
+            .and_then(|second| second.alongside(self.track.position(s)))
+            .map_or(0.0, |(_, ours)| -ours);
         [-LATERAL, second + LATERAL]
             .into_iter()
             .find(|&lateral| self.is_free(s, lateral.signum(), pivot(self.track, s, lateral)))
@@ -186,8 +186,9 @@ pub fn posts_data(around: &Surroundings, posts: &[(GradientPost, f32)]) -> Posts
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lineside::test_util::{assert_off_second_track, with_real};
+    use crate::lineside::test_util::{assert_off_second_track, with_long_and_short, with_real};
     use crate::mesh_data::test_util::assert_valid;
+    use crate::nearby::Nearby;
     use crate::route::{Features, Platform};
     use crate::scenery::Skyline;
     use crate::terrain::Terrain;
@@ -261,7 +262,7 @@ mod tests {
 
     #[test]
     fn real_posts_stand_free_and_in_view() {
-        with_real(|around, _| {
+        with_long_and_short(|around, _| {
             let placed = around.placed_posts();
             // Two have no room, one of them on the bridge at Jåttåvågen.
             assert!(placed.len() + 2 >= gradient_posts(around.track).len());
@@ -312,6 +313,46 @@ mod tests {
                 assert_eq!(lateral > 0.0, right, "{lateral} at {s}");
             }
         });
+    }
+
+    #[test]
+    fn on_the_right_a_post_stands_beyond_the_second_track_only_where_that_is() {
+        // It joins ours at 1000 m, from 4.5 m away.
+        let track = line(&[(0.0, 0.0), (2000.0, 0.0)]);
+        let second = Track::open_line(&[
+            Vec3::new(4.5, 0.0, 0.0),
+            Vec3::new(4.5, 0.0, -450.0),
+            Vec3::new(4.5, 0.0, -900.0),
+            Vec3::new(0.0, 0.0, -1000.0),
+        ]);
+        let terrain = Terrain::new(2, 2, 8000.0, -4000.0, -4000.0, vec![0.0; 4]);
+        let features = Features::default();
+        // No room on the left.
+        let platform = Platform {
+            s0: 0.0,
+            s1: 2000.0,
+            side: -1.0,
+            inner: 1.7,
+            outer: 6.0,
+        };
+        let around = Surroundings {
+            track: &track,
+            second: Some(&second),
+            platforms: &[platform],
+            other_platforms: &[],
+            near: &Nearby::new(&features),
+            terrain: &terrain,
+            skyline: &Skyline::from_buildings(&[], 2.0),
+        };
+        for (s, lateral) in [(400.0, 4.5 + LATERAL), (1010.0, LATERAL), (1800.0, LATERAL)] {
+            let found = around.post_place(s).unwrap();
+            assert!((found - lateral).abs() < 0.05, "{found} at {s}");
+        }
+        let joining = around.post_place(950.0).unwrap();
+        assert!(
+            (LATERAL + 1.0..LATERAL + 4.0).contains(&joining),
+            "{joining}"
+        );
     }
 
     #[test]
