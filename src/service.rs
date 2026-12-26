@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::camera::CameraRig;
 use crate::conditions::TimeOfDay;
 use crate::controls::Controls;
+use crate::input::{Action, Keyboard};
 use crate::oncoming::Timetable;
 use crate::passengers::Crowd;
 use crate::physics::DriveInput;
@@ -743,7 +744,7 @@ fn clock_seed() -> u32 {
 /// service by the step the train has just made.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_service(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keyboard,
     route: Res<Route>,
     mut step: ResMut<Step>,
     mut service: ResMut<Service>,
@@ -758,9 +759,10 @@ pub fn update_service(
         ResMut<LastDeparture>,
     ),
 ) {
-    let confirm = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
-    let whole_leg = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    if keys.just_pressed(KeyCode::Backspace)
+    let confirm = keys.active(Action::Confirm);
+    let whole_leg = keys.active(Action::WholeRun);
+    let back = keys.active(Action::GoBack);
+    if back
         && !whole_leg
         && let Some(departure) = &last.0
     {
@@ -783,7 +785,7 @@ pub fn update_service(
         rig.cut();
         return;
     }
-    if keys.just_pressed(KeyCode::Backspace) {
+    if back {
         if let Some(fresh) = Service::new(&route, service.section, service.leg) {
             last.0 = None;
             train.head_s = fresh.stop().head_s;
@@ -802,8 +804,8 @@ pub fn update_service(
         }
         return;
     }
-    let right = keys.just_pressed(KeyCode::ArrowRight);
-    if service.phase == Phase::Briefing && (right || keys.just_pressed(KeyCode::ArrowLeft)) {
+    let right = keys.active(Action::NextRun);
+    if service.phase == Phase::Briefing && (right || keys.active(Action::PreviousRun)) {
         let section = service.section.next(&Section::offered(&route), right);
         if let Some(chosen) = Service::new(&route, section, service.leg) {
             *service = chosen;
@@ -844,8 +846,8 @@ pub fn update_service(
         return;
     }
     let input = ServiceInput {
-        left: keys.just_pressed(KeyCode::KeyQ),
-        right: keys.just_pressed(KeyCode::KeyE),
+        left: keys.active(Action::LeftDoors),
+        right: keys.active(Action::RightDoors),
         confirm,
         emergency: controls.emergency,
     };

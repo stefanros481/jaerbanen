@@ -8,6 +8,7 @@ use bevy::prelude::*;
 
 use crate::cab;
 use crate::controls::Controls;
+use crate::input::{Action, Keyboard};
 use crate::physics::Reverser;
 use crate::route::Route;
 use crate::scenery::{Obstacles, Skyline};
@@ -533,7 +534,7 @@ impl CameraRig {
 
 /// C cycles views; left or right mouse drag looks/orbits; scroll zooms.
 pub fn read_camera_input(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keyboard,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
@@ -541,7 +542,7 @@ pub fn read_camera_input(
     settings: Res<Settings>,
     mut rig: ResMut<CameraRig>,
 ) {
-    if keys.just_pressed(KeyCode::KeyC) {
+    if keys.active(Action::ChangeView) {
         rig.cycle_view();
     }
     let dragging = mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right);

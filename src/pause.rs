@@ -4,6 +4,7 @@
 use bevy::prelude::*;
 use bevy::window::WindowFocused;
 
+use crate::input::{Action, Keyboard};
 use crate::service::{Phase, Service};
 use crate::settings::{Menu, read_menu};
 
@@ -33,7 +34,7 @@ pub fn plugin(app: &mut App) {
 /// run before the systems of the game, so that Backspace reaches them in the same frame.
 /// Before the start and in the results nothing can be lost, and Esc quits.
 pub fn read_pause(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keyboard,
     service: Option<Res<Service>>,
     menu: Res<Menu>,
     mut focus: MessageReader<WindowFocused>,
@@ -46,28 +47,21 @@ pub fn read_pause(
     if menu.took_keys {
         return;
     }
-    let esc = keys.just_pressed(KeyCode::Escape);
+    let cancel = keys.active(Action::Cancel);
     if paused.0 {
-        if keys.just_pressed(KeyCode::KeyQ) {
+        if keys.active(Action::Quit) {
             exit.write(AppExit::Success);
-        } else if !left
-            && (esc
-                || keys.any_just_pressed([
-                    KeyCode::Enter,
-                    KeyCode::NumpadEnter,
-                    KeyCode::Backspace,
-                ]))
-        {
+        } else if !left && (cancel || keys.active(Action::Confirm) || keys.active(Action::GoBack)) {
             paused.0 = false;
             time.unpause();
         }
         return;
     }
     let under_way = service.is_none_or(|s| !matches!(s.phase, Phase::Briefing | Phase::Finished));
-    if under_way && (esc || left) {
+    if under_way && (cancel || left) {
         paused.0 = true;
         time.pause();
-    } else if esc {
+    } else if cancel {
         exit.write(AppExit::Success);
     }
 }
