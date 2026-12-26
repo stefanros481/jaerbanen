@@ -7,6 +7,7 @@ use crate::best::{BestResults, Outcome, most_points};
 use crate::camera::{CameraRig, CameraView};
 use crate::conditions::{Conditions, TimeOfDay};
 use crate::controls::Controls;
+use crate::input::{Action, Keyboard};
 use crate::physics::Reverser;
 use crate::route::Route;
 use crate::service::{Alignment, Leg, Notice, Phase, Service, clock_text, is_speeding, stars};
@@ -588,7 +589,7 @@ pub fn spawn_service_hud(mut commands: Commands) {
 
 #[allow(clippy::too_many_arguments)]
 pub fn update_service_hud(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keyboard,
     service: Option<Res<Service>>,
     train: Res<Train>,
     controls: Res<Controls>,
@@ -605,7 +606,7 @@ pub fn update_service_hud(
             Visibility::Inherited
         });
     }
-    let wants_to_go = keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]);
+    let wants_to_go = keys.active(Action::ThrottleUp);
     for (kind, mut text, mut color, mut visibility) in &mut texts {
         let (new, tint) = match kind {
             ServiceText::Prompt if service.phase == Phase::Briefing => {

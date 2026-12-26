@@ -5,6 +5,7 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::input::{Action, Keyboard};
 use crate::physics::Grip;
 use crate::service::{Phase, Service};
 
@@ -245,18 +246,14 @@ const NIGHT: Look = Look {
 };
 
 /// Up changes the time and Down the weather, before the start only.
-pub fn choose(
-    keys: Res<ButtonInput<KeyCode>>,
-    service: Res<Service>,
-    mut conditions: ResMut<Conditions>,
-) {
+pub fn choose(keys: Keyboard, service: Res<Service>, mut conditions: ResMut<Conditions>) {
     if service.phase != Phase::Briefing {
         return;
     }
-    if keys.just_pressed(KeyCode::ArrowUp) {
+    if keys.active(Action::ChangeTime) {
         conditions.time = conditions.time.next();
     }
-    if keys.just_pressed(KeyCode::ArrowDown) {
+    if keys.active(Action::ChangeWeather) {
         conditions.weather = conditions.weather.next();
     }
 }

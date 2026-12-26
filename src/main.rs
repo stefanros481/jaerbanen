@@ -9,6 +9,7 @@ mod facade;
 mod gradient_posts;
 mod ground_textures;
 mod hud;
+mod input;
 mod lamps;
 mod lineside;
 mod mesh_data;
@@ -373,6 +374,31 @@ mod tests {
 
     fn paused(app: &App) -> bool {
         app.world().resource::<Paused>().0
+    }
+
+    #[test]
+    fn holding_keys_through_a_pause_moves_the_lever_but_does_not_change_the_view() {
+        use camera::{CameraRig, CameraView};
+        let mut app = game();
+        press(&mut app, &[KeyCode::Escape]);
+        let hold = |app: &mut App, more: &[KeyCode]| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            for key in more {
+                keys.press(*key);
+            }
+            app.update();
+        };
+        hold(&mut app, &[KeyCode::KeyW, KeyCode::KeyC]);
+        assert!(paused(&app));
+        hold(&mut app, &[KeyCode::NumpadEnter]);
+        assert!(!paused(&app));
+        // Time starts again on the next frame.
+        hold(&mut app, &[]);
+        assert!(app.world().resource::<controls::Controls>().throttle > 0.0);
+        assert_eq!(app.world().resource::<CameraRig>().view, CameraView::Chase);
+        press(&mut app, &[KeyCode::KeyC]);
+        assert_eq!(app.world().resource::<CameraRig>().view, CameraView::Cab);
     }
 
     #[test]

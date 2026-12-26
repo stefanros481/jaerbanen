@@ -3,6 +3,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keyboard};
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser};
 use crate::train::Train;
 
@@ -110,19 +111,19 @@ impl Controls {
     }
 }
 
-/// Maps keys to `Inputs`: W/Up and S/Down throttle, Space brake, B emergency, R reverser.
+/// Applies the driving actions for this frame.
 pub fn read_keyboard(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keyboard,
     time: Res<Time>,
     train: Res<Train>,
     mut controls: ResMut<Controls>,
 ) {
     let input = Inputs {
-        throttle_up: keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]),
-        throttle_down: keys.any_pressed([KeyCode::KeyS, KeyCode::ArrowDown]),
-        brake: keys.pressed(KeyCode::Space),
-        emergency_pressed: keys.just_pressed(KeyCode::KeyB),
-        reverser_pressed: keys.just_pressed(KeyCode::KeyR),
+        throttle_up: keys.active(Action::ThrottleUp),
+        throttle_down: keys.active(Action::ThrottleDown),
+        brake: keys.active(Action::Brake),
+        emergency_pressed: keys.active(Action::EmergencyBrake),
+        reverser_pressed: keys.active(Action::Reverser),
     };
     controls.update(&input, time.delta_secs(), train.speed);
 }

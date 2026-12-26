@@ -13,6 +13,7 @@ use bevy::shader::ShaderRef;
 use crate::cab::{self, Interior};
 use crate::camera::{CameraRig, CameraView};
 use crate::conditions::{Conditions, Weather};
+use crate::input::{Action, Keyboard};
 use crate::mesh_data::MeshData;
 use crate::scenery::srgb;
 use crate::train::{Train, WINDSCREEN_HALF};
@@ -284,13 +285,8 @@ fn spawn(
 }
 
 /// V switches the wiper in the cab view. It goes on wiping in the other views.
-pub fn run(
-    keys: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
-    rig: Res<CameraRig>,
-    mut wipers: ResMut<Wipers>,
-) {
-    if keys.just_pressed(KeyCode::KeyV) && rig.view == CameraView::Cab {
+pub fn run(keys: Keyboard, time: Res<Time>, rig: Res<CameraRig>, mut wipers: ResMut<Wipers>) {
+    if keys.active(Action::Wipers) && rig.view == CameraView::Cab {
         wipers.setting = wipers.setting.next();
     }
     wipers.update(time.delta_secs());

@@ -13,6 +13,7 @@ use bevy::prelude::*;
 use crate::camera::{CameraRig, CameraView, damp_factor, update_camera};
 use crate::conditions::{Conditions, Weather};
 use crate::controls::Controls;
+use crate::input::{Action, Keyboard};
 use crate::oncoming::{self, Oncoming};
 use crate::pause;
 use crate::physics::{BRAKE_INTERLOCK, DriveInput, MAX_DT, Reverser, V_MAX, curve_speed_limit};
@@ -649,7 +650,7 @@ fn setup_sound(mut commands: Commands, mut clips: ResMut<Assets<Clip>>) {
 #[allow(clippy::too_many_arguments)]
 fn update_sound(
     mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keyboard,
     time: Res<Time>,
     (track, train, step): (Res<Track>, Res<Train>, Res<Step>),
     controls: Res<Controls>,
@@ -666,8 +667,8 @@ fn update_sound(
     mut meeting: Local<Meeting>,
 ) {
     // The settings are heard at once, but have the keys to themselves.
-    let pressed = |key| !menu.took_keys && keys.just_pressed(key);
-    if pressed(KeyCode::KeyM) {
+    let pressed = |action| !menu.took_keys && keys.active(action);
+    if pressed(Action::Mute) {
         settings.on = !settings.on;
     }
     let master = if settings.on {
@@ -830,7 +831,7 @@ fn update_sound(
     if let Some(volume) = rush {
         commands.spawn(play(&shots.rush, volume / place.max(0.01)));
     }
-    if pressed(KeyCode::KeyH) && horns.is_empty() {
+    if pressed(Action::Horn) && horns.is_empty() {
         commands.spawn((Horn, play(&shots.horn, HORN)));
     }
 }

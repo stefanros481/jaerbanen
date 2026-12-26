@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::conditions::{Conditions, TimeOfDay, Weather};
 use crate::devshot;
+use crate::input::{Action, Keyboard};
 use crate::pause::{Paused, read_pause};
 use crate::saved;
 use crate::service::{Phase, Section, Service, update_service};
@@ -247,14 +248,14 @@ pub fn keys_are_free(menu: Res<Menu>) -> bool {
 /// O opens the menu on the start screen and during a pause. Has to run before all other
 /// systems that read keys.
 pub fn read_menu(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keyboard,
     service: Option<Res<Service>>,
     paused: Res<Paused>,
     mut menu: ResMut<Menu>,
     mut settings: ResMut<Settings>,
 ) {
     menu.took_keys = menu.open;
-    let toggle = keys.just_pressed(KeyCode::KeyO);
+    let toggle = keys.active(Action::Settings);
     if !menu.open {
         let briefing = service.is_some_and(|s| s.phase == Phase::Briefing);
         if toggle && (paused.0 || briefing) {
@@ -262,18 +263,18 @@ pub fn read_menu(
         }
         return;
     }
-    if toggle || keys.any_just_pressed([KeyCode::Escape, KeyCode::Enter, KeyCode::NumpadEnter]) {
+    if toggle || keys.active(Action::Cancel) || keys.active(Action::Confirm) {
         menu.open = false;
         return;
     }
-    if keys.just_pressed(KeyCode::ArrowUp) {
+    if keys.active(Action::MenuUp) {
         menu.line = menu.line.saturating_sub(1);
     }
-    if keys.just_pressed(KeyCode::ArrowDown) {
+    if keys.active(Action::MenuDown) {
         menu.line = (menu.line + 1).min(LINES.len() - 1);
     }
-    for (key, up) in [(KeyCode::ArrowLeft, false), (KeyCode::ArrowRight, true)] {
-        if keys.just_pressed(key) {
+    for (action, up) in [(Action::Decrease, false), (Action::Increase, true)] {
+        if keys.active(action) {
             settings.change(|s| LINES[menu.line].step(s, up));
         }
     }
